@@ -439,6 +439,66 @@ pub fn mutant_at(switched: &Switched, offset: usize) -> Option<usize> {
         .map(|(index, _)| *index)
 }
 
+/// Where `offset` of the switched source, which no switch holds, is in the
+/// source as written: as far after the switch before it.
+pub fn written_offset(switched: &Switched, mutants: &[JvmMutant], offset: usize) -> usize {
+    switched
+        .regions
+        .iter()
+        .map(|(index, (_, end))| (*end, mutants[*index].placement.span.1))
+        .filter(|(end, _)| *end <= offset)
+        .max()
+        .map_or(offset, |(end, written)| written + offset - end)
+}
+
+/// The placed mutants of the innermost code around `at` of the source as
+/// written that holds one: of `find(<switch>)` whose `find` the compiler no
+/// longer knows, the one it is given. Every placed mutant of the file for
+/// none.
+pub fn switches_beside(
+    switched: &Switched,
+    source: &str,
+    language: JvmLanguage,
+    mutants: &[JvmMutant],
+    at: Option<usize>,
+) -> Vec<usize> {
+    let placed = switched
+        .regions
+        .iter()
+        .map(|(index, _)| *index)
+        .collect::<std::collections::BTreeSet<_>>();
+    let within = |(start, end): Range| {
+        placed
+            .iter()
+            .copied()
+            .filter(|index| {
+                let span = mutants[*index].placement.span;
+                start <= span.0 && span.1 <= end
+            })
+            .collect::<Vec<_>>()
+    };
+    let everywhere = (0, source.len());
+    let Some(at) = at else {
+        return within(everywhere);
+    };
+    let tree = crate::jvm_instrumenter::parse(source, language).expect("a listed file parses");
+    let innermost = tree.root_node().descendant_for_byte_range(at, at);
+    std::iter::successors(innermost, |node| node.parent())
+        .map(|node| within((node.start_byte(), node.end_byte())))
+        .find(|found| !found.is_empty())
+        .unwrap_or_else(|| within(everywhere))
+}
+
+/// The 1-based line and column (in characters) of a byte offset of `text`.
+pub fn position_of(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text[..offset];
+    let line = before.rfind('\n').map_or(0, |at| at + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line..].chars().count() + 1,
+    )
+}
+
 /// The byte offset of a 1-based line and column (in characters) of `text`.
 pub fn offset_of(text: &str, line: usize, column: usize) -> Option<usize> {
     let mut start = 0;
@@ -834,6 +894,65 @@ mod tests {
             java_return(ReturnValue::Zero(Prim::Short), 3, 0, "v", None),
             format!("((short) {s}.rZ(3, 0, v))")
         );
+    }
+
+    /// Code after a switch is as far after it as written, and before the
+    /// first where it was; a line and column lead to an offset and back.
+    #[test]
+    fn code_of_a_copy_is_found_in_the_file_as_written() {
+        let source =
+            "fun f(a: Int, b: Int): Int {\n    val é = a + b; g(a - b); h()\n    return a * b\n}\n";
+        let (out, mutants) = switched(source, JvmLanguage::Kotlin);
+        assert!(out.source.len() > source.len());
+        for word in ["fun f", "val é", "; g(", "; h()", "return", "}\n"] {
+            let copy = out.source.find(word).unwrap();
+            let written = source.find(word).unwrap();
+            assert_eq!(written_offset(&out, &mutants, copy), written, "{word}");
+            for (text, at) in [(&out.source[..], copy), (source, written)] {
+                let (line, column) = position_of(text, at);
+                assert_eq!(offset_of(text, line, column), Some(at), "{word}");
+            }
+        }
+        assert_eq!(position_of(source, 0), (1, 1));
+        assert_eq!(position_of(source, source.find("; g(").unwrap()), (2, 18));
+        assert_eq!(offset_of(source, 9, 1), None);
+    }
+
+    /// The switches beside an error are those of the innermost code around it
+    /// that holds one: a call's own, then its statement's, then its
+    /// function's, then the file's.
+    #[test]
+    fn the_switches_beside_an_error_are_of_the_innermost_code_with_one() {
+        let source = "class C {\n    int f(int a) {\n        int t = g(a + 1);\n        return h(t) - 2;\n    }\n    int k(int a) { return a * 3; }\n}\n";
+        let (out, mutants) = switched(source, JvmLanguage::Java);
+        let beside = |out: &Switched, word: &str| {
+            let at = source.find(word).unwrap();
+            switches_beside(out, source, JvmLanguage::Java, &mutants, Some(at))
+                .into_iter()
+                .map(|index| mutants[index].original.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(beside(&out, "g(a"), ["a + 1"]);
+        assert_eq!(beside(&out, "t = g"), ["a + 1"]);
+        assert_eq!(beside(&out, "h(t)"), ["h(t) - 2", "h(t) - 2"]);
+        assert_eq!(beside(&out, "f(int"), ["a + 1", "h(t) - 2", "h(t) - 2"]);
+        // Without the switch the call was given, the next code around it.
+        let but = |left_out: &[&str]| {
+            let kept = (0..mutants.len())
+                .filter(|index| !left_out.contains(&mutants[*index].original.as_str()))
+                .collect::<Vec<_>>();
+            switch_source(source, JvmLanguage::Java, 3, &mutants, &kept)
+        };
+        assert_eq!(beside(&but(&["a + 1"]), "g(a"), ["h(t) - 2", "h(t) - 2"]);
+        assert_eq!(
+            beside(&but(&["a + 1", "h(t) - 2"]), "g(a"),
+            ["a * 3", "a * 3"]
+        );
+        let none = but(&["a + 1", "h(t) - 2", "a * 3"]);
+        assert_eq!(beside(&none, "g(a"), [""; 0]);
+        let every =
+            |out: &Switched| switches_beside(out, source, JvmLanguage::Java, &mutants, None).len();
+        assert_eq!((every(&out), every(&none)), (mutants.len(), 0));
     }
 
     /// A choice between an assignment and its mutant is written for where it

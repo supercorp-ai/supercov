@@ -3716,45 +3716,77 @@ mod strong_tests {
         );
     }
 
+    /// `file:line:column message` of each error read.
+    pub(super) fn read_errors(output: &str, workspace: &Path) -> Vec<String> {
+        compile_errors(output, workspace)
+            .into_iter()
+            .map(|error| {
+                format!(
+                    "{}:{}:{} {}",
+                    error.file, error.line, error.column, error.message
+                )
+            })
+            .collect()
+    }
+
+    /// javac's and kotlinc's errors as Maven, Gradle and Ant print them, in
+    /// Kotlin's old form and its new one.
     #[test]
     fn a_build_s_compiler_errors_are_read_in_every_format() {
-        let workspace = Path::new("/w/copy");
         let output = "\
 [ERROR] /w/copy/src/main/java/a/A.java:[12,34] no suitable method found for add(int,int,java.lang.String,int)
 /w/copy/src/main/java/a/B.java:7: error: incompatible types: int cannot be converted to String
         return com.supercorp.supercov.Supercov.rZ(0, 3, s);
                                                  ^
+    [javac] /w/copy/src/a/Ant.java:8: error: cannot find symbol
+    [javac]     int a = b;
+    [javac]             ^
 e: file:///w/copy/src/main/kotlin/a/C.kt:3:9 Unresolved reference 'minus'.
+[ERROR] file:///w/copy/src/main/kotlin/a/with%20space/C2.kt:3:19 Unresolved reference 'plus'.
 e: /w/copy/src/main/kotlin/a/D.kt: (4, 2): Type mismatch
+[ERROR] /w/copy/src/main/kotlin/a/D2.kt: (4, 12) Unresolved reference: it
 [ERROR] /elsewhere/E.java:[1,1] not the copy's
+[ERROR] /w/copy2/src/E.java:[1,1] not the copy's either
+w: file:///w/copy/src/main/kotlin/a/F.kt:3:9 Variable 'x' is never used
+/w/copy/src/main/java/a/F.java:7: warning: [removal] stop() is deprecated
 ";
         assert_eq!(
-            compile_errors(output, workspace),
+            read_errors(output, Path::new("/w/copy")),
             [
-                (
-                    "src/main/java/a/A.java".to_owned(),
-                    12,
-                    34,
-                    "no suitable method found for add(int,int,java.lang.String,int)".to_owned()
-                ),
-                (
-                    "src/main/java/a/B.java".to_owned(),
-                    7,
-                    50,
-                    "incompatible types: int cannot be converted to String".to_owned()
-                ),
-                (
-                    "src/main/kotlin/a/C.kt".to_owned(),
-                    3,
-                    9,
-                    "Unresolved reference 'minus'.".to_owned()
-                ),
-                (
-                    "src/main/kotlin/a/D.kt".to_owned(),
-                    4,
-                    2,
-                    "Type mismatch".to_owned()
-                ),
+                "src/main/java/a/A.java:12:34 no suitable method found for add(int,int,java.lang.String,int)",
+                "src/main/java/a/B.java:7:50 incompatible types: int cannot be converted to String",
+                "src/a/Ant.java:8:13 cannot find symbol",
+                "src/main/kotlin/a/C.kt:3:9 Unresolved reference 'minus'.",
+                "src/main/kotlin/a/with space/C2.kt:3:19 Unresolved reference 'plus'.",
+                "src/main/kotlin/a/D.kt:4:2 Type mismatch",
+                "src/main/kotlin/a/D2.kt:4:12 Unresolved reference: it",
+            ]
+        );
+    }
+
+    /// On Windows the same, with its own separators and a drive, and in the
+    /// copy's own names always `/`.
+    #[test]
+    fn a_compiler_s_windows_paths_are_the_copy_s_files() {
+        let output = "\
+[ERROR] /C:/w/copy/src/main/java/a/A.java:[12,34] cannot find symbol
+[ERROR] C:\\w\\copy\\src\\main\\java\\a\\A2.java:[13,34] cannot find symbol
+C:\\w\\copy\\src\\main\\java\\a\\B.java:7: error: incompatible types
+        return x;
+               ^
+e: file:///C:/w/copy/src/main/kotlin/a/C.kt:3:9 Unresolved reference 'minus'.
+e: C:\\w\\copy\\src\\main\\kotlin\\a\\D.kt: (4, 2): Type mismatch
+[ERROR] C:\\w\\copy\\src\\main\\kotlin\\a\\D2.kt: (4, 12) Unresolved reference: it
+";
+        assert_eq!(
+            read_errors(output, Path::new("C:\\w\\copy")),
+            [
+                "src/main/java/a/A.java:12:34 cannot find symbol",
+                "src/main/java/a/A2.java:13:34 cannot find symbol",
+                "src/main/java/a/B.java:7:16 incompatible types",
+                "src/main/kotlin/a/C.kt:3:9 Unresolved reference 'minus'.",
+                "src/main/kotlin/a/D.kt:4:2 Type mismatch",
+                "src/main/kotlin/a/D2.kt:4:12 Unresolved reference: it",
             ]
         );
     }
@@ -7116,8 +7148,11 @@ mod tests {
         let output = "\
 e: warning: no file named
 e: /w/copy/src/A.kt: (4 2): no comma
-e: /w/copy/src/A.kt: (4, 2) no close
+e: /w/copy/src/A.kt: (4, 2 no close
 e: /w/copy/src/A.kt: (x, 2): no line
+e: /w/copy/src/A.kt:4 no column
+e: /w/copy/src/A.kt:4:x no column
+e: /w/copy/src/A.kt:4:
 [ERROR] /w/copy/src/B.java:[3,4 unclosed
 [ERROR] /w/copy/src/B.java:[3] no column
 /w/copy/src/C.java:x: error: no line
@@ -7126,8 +7161,8 @@ e: /w/copy/src/A.kt: (x, 2): no line
         x^
 ";
         assert_eq!(
-            compile_errors(output, Path::new("/w/copy")),
-            [("src/D.java".to_owned(), 5, 1, "caret after code".to_owned())]
+            super::strong_tests::read_errors(output, Path::new("/w/copy")),
+            ["src/D.java:5:1 caret after code"]
         );
     }
 
@@ -7148,8 +7183,8 @@ e: /w/copy/src/A.kt: (x, 2): no line
             other = top.join("other").display()
         );
         assert_eq!(
-            compile_errors(&output, &workspace),
-            [("src/A.java".to_owned(), 2, 3, "refused".to_owned())]
+            super::strong_tests::read_errors(&output, &workspace),
+            ["src/A.java:2:3 refused"]
         );
         fs::remove_dir_all(&top).ok();
     }
@@ -7623,17 +7658,6 @@ e: /w/copy/src/A.kt: (x, 2): no line
         fs::remove_dir_all(&quiet).ok();
     }
 
-    /// The 1-based line and column of a byte offset of `text`.
-    #[cfg(unix)]
-    fn position_of(text: &str, offset: usize) -> (usize, usize) {
-        let before = &text[..offset];
-        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-        (
-            before.matches('\n').count() + 1,
-            text[line_start..offset].chars().count() + 1,
-        )
-    }
-
     /// Switches the compiler refuses are unviable, each once however many
     /// errors it has, and the build runs again without them; an error at
     /// code of a switched file that holds no switch, or at a file with
@@ -7667,7 +7691,8 @@ e: /w/copy/src/A.kt: (x, 2): no line
         );
         // An error at the start of a region, and the mutant it names.
         let at = |switched: &crate::jvm_schemata::Switched, region: usize| {
-            let (line, column) = position_of(&switched.source, switched.regions[region].1.0);
+            let (line, column) =
+                crate::jvm_schemata::position_of(&switched.source, switched.regions[region].1.0);
             let offset = crate::jvm_schemata::offset_of(&switched.source, line, column).unwrap();
             (
                 line,
@@ -7768,12 +7793,139 @@ e: /w/copy/src/A.kt: (x, 2): no line
         fs::create_dir_all(&unwritable).unwrap();
         let command = script(&unwritable, &errors);
         let request = strong_request(&root, &unwritable, &["sh", "-c", &command], &plan);
-        let failed = crate::fault::during("fs.write#jvm-run.run-strong-jvm.switched", || {
+        let failed = crate::fault::during("fs.write#jvm-run.write-switched", || {
             run_strong_jvm(&request, &mut Vec::new())
         });
         assert!(failed.is_err(), "{failed:?}");
         for out in [root.clone(), out, unexplained, unwritable] {
             fs::remove_dir_all(out).ok();
+        }
+    }
+
+    /// An error at code of a switched file that holds no switch: a switch
+    /// changed what the code around it means. The switches of the innermost
+    /// code around it get no verdict, with the error where it is in the file
+    /// as written, and the build runs again without them; a file with such
+    /// an error in a third build loses its every switch. An error in a file
+    /// with no switch says so beside them.
+    #[cfg(unix)]
+    #[test]
+    fn a_pass_goes_on_without_the_switches_beside_an_error() {
+        use crate::jvm_instrumenter::JvmLanguage;
+        let root = strong_project("strong-beside");
+        let source = "package app;\npublic class Api {\n  int a(int x) { return x + 1; } int b(int x) { return x + 2; }\n  int c(int x) { return x + 3; }\n  int d(int x) { return x + 4; }\n}\n";
+        write(&root.join(API), source).unwrap();
+        let out = root.with_extension("out");
+        fs::create_dir_all(&out).unwrap();
+        let api = listed_mutants(&root, API);
+        let other = listed_mutants(&root, OTHER);
+        let id = |(file, mutant): (&str, &crate::jvm_mutants::JvmMutant)| {
+            crate::jvm_strong::mutant_id(file, mutant)
+        };
+        let mutants = [(API, &api), (OTHER, &other)]
+            .into_iter()
+            .flat_map(|(file, listed)| {
+                listed
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, mutant)| (id((file, mutant)), file, index))
+            })
+            .collect::<Vec<_>>();
+        // Where the name of a method is in the copy without the switches of
+        // the methods before it, and in the file as written.
+        let of = |method: &str| {
+            let is = |mutant: &crate::jvm_mutants::JvmMutant| mutant.method.as_str() < method;
+            let kept = (0..api.len()).filter(|index| !is(&api[*index]));
+            let copy = crate::jvm_schemata::switch_source(
+                source,
+                JvmLanguage::Java,
+                0,
+                &api,
+                &kept.collect::<Vec<_>>(),
+            );
+            [&copy.source, source].map(|text| {
+                let at = text.find(&format!("int {method}(")).unwrap() + 4;
+                crate::jvm_schemata::position_of(text, at)
+            })
+        };
+        // The copy of the last holds the two mutants of `a`, longer than
+        // they are written.
+        let [(line, column), written] = of("a");
+        assert_eq!((line, column), written);
+        let whole = crate::jvm_schemata::switch_source(
+            source,
+            JvmLanguage::Java,
+            0,
+            &api,
+            &(0..api.len()).collect::<Vec<_>>(),
+        );
+        let b_beside_a = crate::jvm_schemata::position_of(
+            &whole.source,
+            whole.source.find("int b(").unwrap() + 4,
+        );
+        assert_ne!(b_beside_a, of("b")[1]);
+        let error = |file: &str, (line, column): (usize, usize)| {
+            format!("printf '[ERROR] %s/{file}:[{line},{column}] boom\\n' \"$W\"; ")
+        };
+        let command = format!(
+            "W=$(pwd -P)\necho run >> {out}/builds\ncase $(wc -l < {out}/builds | tr -d ' ') in\n1) {first}exit 1;;\n2) {second}exit 1;;\n3) {third}exit 1;;\nesac\n",
+            out = out.display(),
+            // Twice, as Maven does.
+            first = [
+                error(API, b_beside_a),
+                error(API, b_beside_a),
+                error("src/main/java/app/Unswitched.java", (7, 1)),
+            ]
+            .concat(),
+            second = error(API, (3, 7)),
+            third = error(API, of("c")[0]),
+        );
+        let plan = strong_plan(&mutants);
+        let request = strong_request(&root, &out, &["sh", "-c", &command], &plan);
+        let mut diagnostics = Vec::new();
+        assert_eq!(run_strong_jvm(&request, &mut diagnostics), Ok(0));
+        let refused = |line: usize, column: usize| {
+            format!("the compiler refused the copy beside it: {API}:{line}:{column}: boom")
+        };
+        let expected = api
+            .iter()
+            .map(|mutant| {
+                let reason = match mutant.method.as_str() {
+                    "a" => refused(3, 7),
+                    "b" => refused(3, 38),
+                    _ => refused(4, 7),
+                };
+                (id((API, mutant)), ("error".to_owned(), reason))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let verdicts = Results::new(&request.results)
+            .lines()
+            .into_iter()
+            .filter(|line| line["summary"] != true)
+            .map(|line| {
+                let word = |name: &str| line[name].as_str().unwrap().to_owned();
+                (word("id"), (word("status"), word("reason")))
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(verdicts, expected);
+        let diagnostics = String::from_utf8(diagnostics).unwrap();
+        for said in [
+            format!(
+                "the strong copy did not compile beside 2 mutant(s), which get no verdict; the build runs again without them:\n  {API}:3:38: boom\n  src/main/java/app/Unswitched.java:7:1: boom\n"
+            ),
+            format!(
+                "beside 4 mutant(s), which get no verdict; the build runs again without them:\n  {API}:4:7: boom\n"
+            ),
+            format!("gave no verdict for {} mutant(s)", other.len()),
+        ] {
+            assert!(diagnostics.contains(&said), "{said}\n{diagnostics}");
+        }
+        assert_eq!(
+            fs::read_to_string(out.join("builds")).unwrap(),
+            "run\n".repeat(4)
+        );
+        for directory in [root, out] {
+            fs::remove_dir_all(directory).ok();
         }
     }
 
@@ -8293,6 +8445,8 @@ fn run_strong_jvm_with(
             SupervisionOptions::from_variables(variable).map_err(|error| error.to_string())?;
         let mut exit_code = 0;
         let mut remaining = mutants.clone();
+        // In how many builds each file had an error beside its switches.
+        let mut unsettled = BTreeMap::new();
         // Each start of the build: how many mutants it was given and how
         // long it took, for the pass's summary.
         let mut builds = Vec::new();
@@ -8357,40 +8511,62 @@ fn run_strong_jvm_with(
                     signal.name()
                 ));
             }
-            let output = fs::read_to_string(&log).unwrap_or_default();
+            // A build prints in the encoding of its machine.
+            let output = String::from_utf8_lossy(&fs::read(&log).unwrap_or_default()).into_owned();
             // Switches the compiler refused: those mutants are unviable,
             // and the build runs again without them.
             let mut refused = Vec::new();
             let mut unexplained = Vec::new();
-            for (file, line, column, message) in compile_errors(&output, &workspace) {
-                let Some(switched_file) = switched.get(&file) else {
-                    unexplained.push(format!("{file}:{line}:{column}: {message}"));
-                    continue;
-                };
-                let mutant = crate::jvm_schemata::offset_of(&switched_file.source, line, column)
-                    .and_then(|offset| crate::jvm_schemata::mutant_at(switched_file, offset));
+            for error in compile_errors(&output, &workspace) {
+                let mutant = switched.get(&error.file).and_then(|switched| {
+                    crate::jvm_schemata::offset_of(&switched.source, error.line, error.column)
+                        .and_then(|offset| crate::jvm_schemata::mutant_at(switched, offset))
+                });
                 match mutant {
                     // A refused switch often has several errors: its
                     // mutant is unviable once.
                     Some(index)
                         if refused.iter().any(|(f, i, _): &(String, usize, String)| {
-                            *f == file && *i == index
+                            *f == error.file && *i == index
                         }) => {}
-                    Some(index) => refused.push((file, index, message)),
-                    None => unexplained.push(format!("{file}:{line}:{column}: {message}")),
+                    Some(index) => refused.push((error.file, index, error.message)),
+                    None if unexplained.contains(&error) => {}
+                    None => unexplained.push(error),
                 }
             }
-            // Every error at code that holds no switch: nothing to drop.
-            if refused.is_empty() && !unexplained.is_empty() {
+            // No switch was refused, and the copy does not compile: a switch
+            // changed what the code around it means to the compiler. Those
+            // beside the errors are left out, and the build runs again.
+            let mut again = !refused.is_empty();
+            if !again && !unexplained.is_empty() {
+                let (places, beside) =
+                    switches_beside_errors(&unexplained, &switched, &enumerated, &mut unsettled);
+                let places = places.join("\n  ");
+                // Every error at code that holds no switch: nothing to drop.
+                if beside.is_empty() {
+                    let _ = writeln!(
+                        diagnostics,
+                        "[supercov] the strong copy did not compile, at code that holds no switch:\n  {places}\n(build output: {})",
+                        log.display()
+                    );
+                    break;
+                }
                 let _ = writeln!(
                     diagnostics,
-                    "[supercov] the strong copy did not compile, at code that holds no switch:\n  {}\n(build output: {})",
-                    unexplained.join("\n  "),
-                    log.display()
+                    "[supercov] the strong copy did not compile beside {} mutant(s), which get no verdict; the build runs again without them:\n  {places}",
+                    beside.len()
                 );
-                break;
+                beside.into_iter().for_each(|((file, index), reason)| {
+                    let mutant = &enumerated[&file].1[index];
+                    let id = crate::jvm_strong::mutant_id(&file, mutant);
+                    results.verdict(&id, "error", &reason);
+                    placed
+                        .get_mut(&file)
+                        .expect("a switched file is placed")
+                        .retain(|placed| *placed != index);
+                });
+                again = true;
             }
-            let any_refused = !refused.is_empty();
             for (file, index, message) in refused {
                 // A refused switch is one placed in a switched file, and
                 // so one of its listed mutants.
@@ -8405,12 +8581,9 @@ fn run_strong_jvm_with(
                     &format!("the compiler refused it: {}", message.trim()),
                 );
             }
-            if any_refused {
+            if again {
                 switched = switch(&placed);
-                switched.iter().try_for_each(|(file, switched)| {
-                    // fault-site: jvm-run.run-strong-jvm.switched
-                    write(&workspace.join(file), &switched.source)
-                })?;
+                write_switched(&workspace, &switched)?;
                 continue;
             }
             results.merge_partials(&remaining, &tests);
@@ -8439,6 +8612,70 @@ fn run_strong_jvm_with(
         (Ok(code), Ok(())) => Ok(code),
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
+}
+
+/// Writes each switched file into the copy.
+fn write_switched(
+    workspace: &Path,
+    switched: &BTreeMap<String, crate::jvm_schemata::Switched>,
+) -> Result<(), String> {
+    switched.iter().try_for_each(|(file, switched)| {
+        // fault-site: jvm-run.write-switched
+        write(&workspace.join(file), &switched.source)
+    })
+}
+
+/// After this many builds with an error beside a file's switches, every
+/// switch of the file goes: the one at fault is far from where the compiler
+/// noticed.
+const WHOLE_FILE_AFTER: usize = 2;
+
+/// Where each compiler error at code that holds no switch is in the file as
+/// written, and the switches beside them, each with the reason it gets no
+/// verdict. `unsettled` counts the builds each file had such an error in.
+#[allow(clippy::type_complexity)]
+fn switches_beside_errors(
+    errors: &[CompileError],
+    switched: &BTreeMap<String, crate::jvm_schemata::Switched>,
+    enumerated: &BTreeMap<String, (String, Vec<crate::jvm_mutants::JvmMutant>)>,
+    unsettled: &mut BTreeMap<String, usize>,
+) -> (Vec<String>, BTreeMap<(String, usize), String>) {
+    let files = errors.iter().map(|error| &error.file);
+    let files = files.collect::<BTreeSet<_>>();
+    files
+        .into_iter()
+        .for_each(|file| *unsettled.entry(file.clone()).or_default() += 1);
+    let mut places = Vec::new();
+    let mut beside = BTreeMap::new();
+    errors.iter().for_each(|error| {
+        let mut at = (error.line, error.column);
+        let mut near = Vec::new();
+        if let Some(switched) = switched.get(&error.file) {
+            let (source, mutants) = &enumerated[&error.file];
+            let offset = crate::jvm_schemata::offset_of(&switched.source, at.0, at.1)
+                .map_or(0, |offset| {
+                    crate::jvm_schemata::written_offset(switched, mutants, offset)
+                });
+            at = crate::jvm_schemata::position_of(source, offset);
+            let whole = unsettled[&error.file] > WHOLE_FILE_AFTER;
+            near = crate::jvm_schemata::switches_beside(
+                switched,
+                source,
+                crate::jvm_strong::language_of(&error.file)
+                    .expect("a listed file is Java or Kotlin"),
+                mutants,
+                (!whole).then_some(offset),
+            );
+        }
+        let place = format!("{}:{}:{}: {}", error.file, at.0, at.1, error.message);
+        for index in near {
+            beside
+                .entry((error.file.clone(), index))
+                .or_insert_with(|| format!("the compiler refused the copy beside it: {place}"));
+        }
+        places.push(place);
+    });
+    (places, beside)
 }
 
 /// The class a test file declares, for a class a framework named by its
@@ -8640,100 +8877,108 @@ impl Results {
     }
 }
 
-/// The compiler errors a build printed, at files of the copy: the file
-/// relative to the copy, the line and column (1-based), and the message.
-/// javac through Maven (`[ERROR] /x/A.java:[12,34] msg`), javac through
-/// Gradle (`/x/A.java:12: error: msg`, the column from the caret line under
-/// it), and kotlinc (`e: file:///x/A.kt:12:34 msg`, `e: /x/A.kt: (12, 34):
-/// msg`).
-fn compile_errors(output: &str, workspace: &Path) -> Vec<(String, usize, usize, String)> {
-    let base = workspace.to_string_lossy().trim_end_matches('/').to_owned();
+/// A compiler error a build printed at a file of the copy: the file relative
+/// to the copy, the line and column (1-based), and the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompileError {
+    file: String,
+    line: usize,
+    column: usize,
+    message: String,
+}
+
+/// The compiler errors a build printed, at files of the copy:
+///
+/// | Compiler | Run by | Prints |
+/// | --- | --- | --- |
+/// | javac | Maven | `[ERROR] /x/A.java:[12,34] message` |
+/// | javac | Gradle | `/x/A.java:12: error: message`, a caret under the column |
+/// | javac | Ant | the same, each line after `[javac] ` |
+/// | kotlinc | Gradle | `e: file:///x/A.kt:12:34 message` |
+/// | kotlinc | Maven | `[ERROR] file:///x/A.kt:12:34 message` |
+/// | kotlinc 1.x | Gradle | `e: /x/A.kt: (12, 34): message` |
+/// | kotlinc 1.x | Maven | `[ERROR] /x/A.kt: (12, 34) message` |
+fn compile_errors(output: &str, workspace: &Path) -> Vec<CompileError> {
+    let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let base = slashed(workspace).trim_end_matches('/').to_owned();
     let relative = |path: &str| -> Option<String> {
-        let path = path.trim().trim_start_matches("file://");
-        let stripped = match path.strip_prefix(&base) {
-            Some(rest) => rest.to_owned(),
-            // A path into the copy by another way, such as a link: the
-            // part below the copy, not the path as printed.
-            None => std::fs::canonicalize(path)
-                .ok()?
-                .strip_prefix(workspace)
-                .ok()?
-                .to_string_lossy()
-                .into_owned(),
+        let path = path.trim();
+        let path = match path.strip_prefix("file://") {
+            Some(rest) => PathBuf::from(crate::support_reach::url_path(rest)),
+            None => PathBuf::from(crate::support_reach::drive_path(path)),
         };
-        Some(stripped.trim_start_matches('/').to_owned())
+        slashed(&path)
+            .strip_prefix(&base)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(str::to_owned)
+            // A path into the copy by another way, such as a link: the part
+            // below the copy, not the path as printed.
+            .or_else(|| {
+                let path = canonicalize_simplified(path).ok()?;
+                path.strip_prefix(workspace).ok().map(slashed)
+            })
     };
-    let lines = output.lines().collect::<Vec<_>>();
+    let lines = output
+        .lines()
+        .map(|line| line.split_once("[javac] ").map_or(line, |(_, rest)| rest))
+        .collect::<Vec<_>>();
     let mut errors = Vec::new();
     for (at, line) in lines.iter().enumerate() {
-        let line = line.trim_start_matches("[ERROR] ").trim();
-        // kotlinc: `e: file:///x/A.kt:12:34 message`
-        if let Some(rest) = line.strip_prefix("e: ") {
-            let rest = rest.trim_start_matches("file://");
-            if let Some((path, tail)) = rest.split_once(".kt:") {
-                let mut parts = tail.splitn(3, [':', ' ']);
-                let line_number = parts.next().and_then(|n| n.parse().ok());
-                let column = parts.next().and_then(|n| n.trim().parse().ok());
-                if let (Some(line_number), Some(column), Some(file)) =
-                    (line_number, column, relative(&format!("{path}.kt")))
-                {
-                    errors.push((
-                        file,
-                        line_number,
-                        column,
-                        parts.next().unwrap_or("").to_owned(),
-                    ));
-                    continue;
+        let line = line.trim();
+        let printed = line
+            .strip_prefix("e: ")
+            .or_else(|| line.strip_prefix("[ERROR] "));
+        let place = [".kt", ".java"].into_iter().find_map(|extension| {
+            let (path, tail) = printed
+                .unwrap_or(line)
+                .split_once(&format!("{extension}:"))?;
+            let (line, column, message) = match printed {
+                Some(_) => error_position(tail)?,
+                None => {
+                    let (line, message) = tail.split_once(": error:")?;
+                    (line, caret_column(&lines[at + 1..]).to_string(), message)
                 }
-            }
-            // kotlinc's older form: `e: /x/A.kt: (12, 34): message`
-            if let Some((path, tail)) = rest.split_once(".kt: (")
-                && let Some((position, message)) = tail.split_once("):")
-                && let Some((line_number, column)) = position.split_once(',')
-                && let (Ok(line_number), Ok(column), Some(file)) = (
-                    line_number.trim().parse(),
-                    column.trim().parse(),
-                    relative(&format!("{path}.kt")),
-                )
-            {
-                errors.push((file, line_number, column, message.trim().to_owned()));
-            }
-            continue;
-        }
-        // Maven's javac: `/x/A.java:[12,34] message`
-        if let Some((path, tail)) = line.split_once(".java:[")
-            && let Some((position, message)) = tail.split_once(']')
-            && let Some((line_number, column)) = position.split_once(',')
-            && let (Ok(line_number), Ok(column), Some(file)) = (
-                line_number.trim().parse(),
-                column.trim().parse(),
-                relative(&format!("{path}.java")),
-            )
-        {
-            errors.push((file, line_number, column, message.trim().to_owned()));
-            continue;
-        }
-        // javac itself: `/x/A.java:12: error: message`, then the line, then
-        // a caret under the column.
-        if let Some((path, tail)) = line.split_once(".java:")
-            && let Some((line_number, message)) = tail.split_once(": error:")
-            && let (Ok(line_number), Some(file)) = (
-                line_number.trim().parse::<usize>(),
-                relative(&format!("{path}.java")),
-            )
-        {
-            let column = lines
-                .iter()
-                .skip(at + 1)
-                .take(4)
-                .find_map(|caret| {
-                    let trimmed = caret.trim_end();
-                    (trimmed.ends_with('^') && trimmed.trim() == "^")
-                        .then(|| trimmed.chars().count())
-                })
-                .unwrap_or(1);
-            errors.push((file, line_number, column, message.trim().to_owned()));
-        }
+            };
+            Some(CompileError {
+                file: relative(&format!("{path}{extension}"))?,
+                line: line.trim().parse().ok()?,
+                column: column.trim().parse().ok()?,
+                message: message.trim().to_owned(),
+            })
+        });
+        errors.extend(place);
     }
     errors
+}
+
+/// The line, column and message of `[12,34] message`, ` (12, 34): message` or
+/// `12:34 message`: what a compiler prints after a file's name.
+fn error_position(tail: &str) -> Option<(&str, String, &str)> {
+    let tail = tail.trim_start();
+    let (line, column, message) = if let Some(rest) = tail.strip_prefix('[') {
+        let (position, message) = rest.split_once(']')?;
+        let (line, column) = position.split_once(',')?;
+        (line, column, message)
+    } else if let Some(rest) = tail.strip_prefix('(') {
+        let (position, message) = rest.split_once(')')?;
+        let (line, column) = position.split_once(',')?;
+        (line, column, message)
+    } else {
+        let (line, rest) = tail.split_once(':')?;
+        let end = rest
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(rest.len());
+        (line, &rest[..end], &rest[end..])
+    };
+    Some((line, column.to_owned(), message.trim_start_matches(':')))
+}
+
+/// The column (1-based) of the caret javac draws under the line it printed,
+/// among the lines after its message: the first, where it drew none.
+fn caret_column(after: &[&str]) -> usize {
+    after
+        .iter()
+        .take(4)
+        .find(|line| line.trim() == "^")
+        .map_or(1, |line| line.trim_end().chars().count())
 }
