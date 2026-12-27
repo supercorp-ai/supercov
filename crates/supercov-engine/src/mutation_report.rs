@@ -318,9 +318,8 @@ pub fn language(file: &str) -> &'static str {
         "cs" => "cs",
         "dart" => "dart",
         "c" => "c",
-        "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "ipp"
-        | "tpp" => "cpp",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        ending if crate::cpp_project::is_source_ending(ending) => "cpp",
         _ => "other",
     }
 }

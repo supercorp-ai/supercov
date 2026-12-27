@@ -351,6 +351,14 @@ pub const STRONG_RUNNERS: &[&str] = &[
     // files into one program.
     "dart-test",
     "flutter-test",
+    // C's and C++'s (`cpp_strong`): the programs the measured run built, each
+    // with only the tests that reached the mutant.
+    "program",
+    "googletest",
+    "catch2",
+    "doctest",
+    "unity",
+    "ctest",
     // Python's (`python_strong`): pytest's and unittest's tests.
     "pytest",
     "unittest",
@@ -442,6 +450,12 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "mstest",
     "phpunit",
     "pest",
+    "program",
+    "googletest",
+    "catch2",
+    "doctest",
+    "unity",
+    "ctest",
 ];
 
 /// Whether the driver of `language` (as `driver_of` names it) runs tests
@@ -458,6 +472,11 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::go_mutants::GO => runner == "go-test",
         crate::csharp_mutants::CSHARP => matches!(runner, "xunit" | "nunit" | "mstest"),
         crate::dart_mutants::DART => matches!(runner, "dart-test" | "flutter-test"),
+        #[cfg(unix)]
+        crate::cpp_mutants::CPP => matches!(
+            runner,
+            "program" | "googletest" | "catch2" | "doctest" | "unity" | "ctest"
+        ),
         // Python's and Ruby's drivers fork the loaded suite for each job,
         // which Windows cannot: there their mutants are not run.
         #[cfg(unix)]
@@ -502,6 +521,7 @@ pub fn has_driver(language: &str) -> bool {
             | crate::go_mutants::GO
             | crate::csharp_mutants::CSHARP
             | crate::dart_mutants::DART
+            | crate::cpp_mutants::CPP
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
             | crate::php_mutants::PHP
@@ -573,6 +593,7 @@ pub fn run_strong_pass(
         }
         crate::csharp_mutants::CSHARP => crate::csharp_strong::run_strong_csharp(pass, diagnostics),
         crate::dart_mutants::DART => crate::dart_strong::run_strong_dart(pass, diagnostics),
+        crate::cpp_mutants::CPP => crate::cpp_strong::run_strong_cpp(pass, diagnostics),
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
         crate::php_mutants::PHP => crate::php_strong::run_strong_php(pass, diagnostics),

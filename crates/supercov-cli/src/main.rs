@@ -99,7 +99,7 @@ Inspect a run with small, paginated answers:
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
-Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview):
+Test the tests with mutants (every language but C#):
   supercov mutants                     which mutants the tests kill, run by run
   supercov mutants --diff main         only the mutants on changed lines
 
@@ -4119,7 +4119,7 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             if soundness_violated(&output) {
                 ExitCode::from(1)
             } else {
-                if latest_summary && has_mutants(&output) {
+                if latest_summary {
                     let cli = launcher_command();
                     println!(
                         "Mutation testing for changed lines: {cli} mutants --diff main (CI guide: {cli} docs ci-mutants)"
@@ -4145,19 +4145,6 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
             ExitCode::from(2)
         }
     }
-}
-
-/// Whether `supercov mutants` reads the language of the run a summary is of.
-fn has_mutants(output: &PublicQueryOutput) -> bool {
-    use supercov_engine::indexed_query::IndexedQueryData;
-    let PublicQueryOutput::Coverage { output, .. } = output else {
-        return false;
-    };
-    let IndexedQueryData::Summary(summary) = &output.data else {
-        return false;
-    };
-    let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| scope.language != "cpp")
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects

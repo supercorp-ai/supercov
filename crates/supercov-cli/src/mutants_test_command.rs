@@ -350,7 +350,7 @@ Usage: supercov mutants [options] [-- <test command>]
 Mutation-tests the project: lists the mutants of every source the tests ran,
 as each language's established tool makes them (StrykerJS for JavaScript and
 TypeScript, cargo-mutants for Rust, PIT for Java and Kotlin, mutmut for
-Python, Infection for PHP; in preview, Gremlins for Go and mutant for Ruby),
+Python, Infection for PHP, Gremlins for Go, mutant for Ruby, Mull for C and C++),
 runs each against only the tests that run its code, and saves the verdicts (killed, survived, timeout) into the run.
 It reads the latest run, and measures one first, with the latest run's test
 command or the one after --, when there is none, the checkout changed since,
