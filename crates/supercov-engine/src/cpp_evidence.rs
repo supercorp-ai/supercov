@@ -28,23 +28,27 @@ use crate::owned_evidence::{
 /// What ran outside a program's tests is called, after the program's name.
 const OUTSIDE: &str = "#<outside every test>";
 
-/// The runners by the numbers the hooks report as, then ctest's own tests and
-/// programs that no test framework or ctest names.
-const RUNNERS: [&str; 6] = [
+/// The runners by the numbers the hooks report as, 0 for programs that nothing
+/// names a test of, then what names a program or a script as one test.
+const RUNNERS: [&str; 9] = [
     "program",
     "googletest",
     "catch2",
     "doctest",
     "unity",
+    "boost-test",
+    "cpputest",
     "ctest",
+    "automake",
 ];
-const CTEST: usize = 5;
+const CTEST: usize = 7;
+const AUTOMAKE: usize = 8;
 
 /// How the test frameworks of C and C++ attribute what they record.
 pub fn cpp_declaration() -> FrontendRunDeclaration {
     let runner = |name: &&str| {
         let mut limitations = owned_attribution_limitations(name);
-        if matches!(*name, "program" | "ctest") {
+        if matches!(*name, "program" | "ctest" | "automake") {
             limitations.push(FrontendLimitation {
                 id: format!("{name}-whole-program"),
                 scopes: vec![FrontendLimitationScope::Test],
@@ -79,7 +83,7 @@ pub fn cpp_coverage_model() -> CoverageModelDeclaration {
         measured: vec![
             "owned C and C++ statements and function entries".into(),
             "owned atomic condition vectors and decision outcomes".into(),
-            "exact per-test attribution for GoogleTest, Catch2, doctest, Unity and tests of ctest".into(),
+            "exact per-test attribution for GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity and tests of ctest".into(),
         ],
         not_measured: vec![
             "files and parts of files that no compiler of the run read, copies of other projects, and what a macro stands for".into(),
@@ -103,14 +107,21 @@ struct Test {
     reached: BTreeSet<u32>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Ancestor {
+    words: Vec<String>,
+    /// Where it runs, if that is known.
+    directory: PathBuf,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Process {
     pid: u64,
     parent: u64,
     directory: PathBuf,
     arguments: Vec<String>,
-    /// The command lines of what started it, the nearest first.
-    ancestors: Vec<Vec<String>>,
+    /// What started it, the nearest first.
+    ancestors: Vec<Ancestor>,
     began: u64,
     ended: u64,
     /// Whether it wrote that it ended.
@@ -204,7 +215,10 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 if words.last().is_some_and(String::is_empty) {
                     words.pop();
                 }
-                process.ancestors.push(words);
+                process.ancestors.push(Ancestor {
+                    words,
+                    directory: PathBuf::new(),
+                });
             }
             4 => {
                 let text = record.name.iter().position(|byte| *byte == b'\n');
@@ -240,10 +254,17 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
                 process.environment.extend(words);
             }
             9 => {
-                let place = record.name.get(1..).unwrap_or_default();
-                process.redirected |= !place.is_empty() && !place.starts_with(b"/dev/");
+                let told = String::from_utf8_lossy(record.name);
+                let of_the_command = told.len() < 2 || told[1..].starts_with("/dev/");
+                process.redirected |= !of_the_command && !crate::cpp_streams::is_ours(&told);
             }
             10 => process.directory = PathBuf::from(letters(record.name)),
+            13 => {
+                if let Some(ancestor) = process.ancestors.last_mut() {
+                    let directory = String::from_utf8_lossy(record.name);
+                    ancestor.directory = PathBuf::from(&*directory);
+                }
+            }
             11 => process.arguments = command_line(&letters(record.name)),
             12 => {
                 let letters = letters(record.name);
@@ -313,7 +334,7 @@ pub(crate) fn everything(processes: &[Process]) -> BTreeSet<u32> {
     tests.chain(rest).copied().collect()
 }
 
-/// A test ctest ran, by its `LastTest.log`.
+/// A test ctest ran, by its `LastTest.log`, or Automake.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Listed {
     pub(crate) name: String,
@@ -324,6 +345,99 @@ pub(crate) struct Listed {
     pub(crate) milliseconds: Option<u64>,
     /// The directory ctest ran it from.
     pub(crate) build: PathBuf,
+    /// What Automake ran it with.
+    driver: Option<Ancestor>,
+}
+
+impl Listed {
+    /// Whether this is what ran it, or what it ran.
+    fn started(&self, ancestor: &Ancestor) -> bool {
+        match &self.driver {
+            Some(driver) => driver == ancestor,
+            None => self.command == ancestor.words,
+        }
+    }
+
+    /// Whether this process is the test itself. libtool has one of its own
+    /// name for a program of the build.
+    fn is(&self, process: &Process) -> bool {
+        let name = |words: &[String]| {
+            let name = Path::new(words.first()?).file_name()?;
+            let name = name.to_string_lossy();
+            Some(name.strip_prefix("lt-").unwrap_or(&name).to_owned())
+        };
+        self.command == process.arguments
+            || self.driver.is_some() && name(&self.command) == name(&process.arguments)
+    }
+}
+
+/// The tests Automake ran, by what its `test-driver` was told:
+/// `--test-name t --log-file t.log --trs-file t.trs … -- ./t`.
+pub(crate) fn of_automake(processes: &[Process], workspace: &Path) -> Vec<Listed> {
+    let mut tests = Vec::<(u64, Listed)>::new();
+    for process in processes {
+        for ancestor in &process.ancestors {
+            let named = |word: &String| Path::new(word).ends_with("test-driver");
+            let Some(at) = ancestor.words.iter().position(named) else {
+                continue;
+            };
+            let mut words = ancestor.words[at + 1..].iter();
+            let mut told = BTreeMap::new();
+            let mut command = Vec::new();
+            while let Some(word) = words.next() {
+                if word.starts_with("--") && word != "--" {
+                    told.insert(word.as_str(), words.next().map_or("", String::as_str));
+                } else {
+                    command.extend((word != "--").then(|| word.clone()));
+                    command.extend(words.by_ref().cloned());
+                }
+            }
+            let of_it = |(_, test): &&mut (u64, Listed)| test.driver.as_ref() == Some(ancestor);
+            if let Some((began, _)) = tests.iter_mut().find(of_it) {
+                *began = process.began.min(*began);
+                continue;
+            }
+            let (Some(name), Some(results)) = (told.get("--test-name"), told.get("--trs-file"))
+            else {
+                continue;
+            };
+            // As one of another directory may have the same.
+            let directory = ancestor.directory.strip_prefix(workspace);
+            let name = directory.unwrap_or(Path::new("")).join(name);
+            let results = ancestor.directory.join(results);
+            // fault-site: cpp-evidence.automake
+            let said = fs::read_to_string(&results).unwrap_or_default();
+            let ended = fs::metadata(&results).and_then(|metadata| metadata.modified());
+            let ended = ended.ok().and_then(|ended| {
+                let since = ended.duration_since(std::time::SystemTime::UNIX_EPOCH);
+                u64::try_from(since.ok()?.as_millis()).ok()
+            });
+            let status = said
+                .lines()
+                .find_map(|line| line.strip_prefix(":test-result: "));
+            let status = match status {
+                Some("PASS" | "XFAIL") => "passed",
+                Some("SKIP") => "skipped",
+                _ => "failed",
+            };
+            let test = Listed {
+                name: name.to_string_lossy().replace('\\', "/"),
+                command,
+                directory: ancestor.directory.clone(),
+                status: status.into(),
+                milliseconds: ended,
+                driver: Some(ancestor.clone()),
+                ..Listed::default()
+            };
+            tests.push((process.began, test));
+        }
+    }
+    let tests = tests.into_iter().map(|(began, mut test)| {
+        let took = |ended: u64| ended.saturating_sub(began / 1_000_000);
+        test.milliseconds = test.milliseconds.map(took);
+        test
+    });
+    tests.collect()
 }
 
 /// The words of a command as ctest writes it: each in quotes.
@@ -536,6 +650,10 @@ impl Naming<'_> {
 }
 
 impl Listed {
+    fn runner(&self) -> usize {
+        self.driver.as_ref().map_or(CTEST, |_| AUTOMAKE)
+    }
+
     /// The file of its own: of the program it is, unless that is a part of
     /// the product, or where it is declared.
     fn file(&self, naming: &Naming, process: Option<&Process>) -> Option<String> {
@@ -692,15 +810,16 @@ pub(crate) fn credit(
     let mut programs = Vec::new();
     let mut again = BTreeSet::new();
     let last = roots.iter().map(|process| process.began).max();
-    let runs = |test: &Listed, words: &[String]| words == test.command.as_slice();
     for process in roots {
         let own = listed
             .iter()
-            .position(|test| runs(test, &process.arguments) && test.directory == process.directory);
+            .position(|test| test.is(&process) && test.directory == process.directory);
+        let own = own.filter(|own| listed[*own].driver.is_none());
         let own = own.or_else(|| {
             listed.iter().position(|test| {
                 let mut ancestors = process.ancestors.iter();
-                ancestors.any(|words| runs(test, words)) || runs(test, &process.arguments)
+                ancestors.any(|ancestor| test.started(ancestor))
+                    || test.driver.is_none() && test.is(&process)
             })
         });
         let own = own.or_else(|| only_wraps(&listed, &process));
@@ -711,9 +830,10 @@ pub(crate) fn credit(
         if process.framework > 0 {
             let program = naming.program(&process);
             let mut ran = Program::of(&process);
-            // ctest reads what every test prints, to show it.
-            ran.redirected &= !own.is_some_and(|own| runs(&listed[own], &ran.arguments));
-            if let Some(own) = own.filter(|_| ran.redirected) {
+            // ctest and Automake read what every test prints, to show it.
+            ran.redirected &= !own.is_some_and(|own| listed[own].is(&process));
+            let by_ctest = |own: &usize| listed[*own].driver.is_none();
+            if let Some(own) = own.filter(by_ctest).filter(|_| ran.redirected) {
                 // What reads it is a script that ctest runs.
                 let test = &listed[own];
                 ran.judged = Some((test.name.clone(), test.build.clone()));
@@ -756,7 +876,7 @@ pub(crate) fn credit(
         if let Some(own) = own {
             told[own] = true;
             let test = &listed[own];
-            // A script may have run many.
+            // A script may have run many, and what it wrote is its own.
             if again.insert(own) {
                 programs.push(Program {
                     arguments: test.command.clone(),
@@ -772,7 +892,7 @@ pub(crate) fn credit(
             let skipped = test.told.skipping.is_some() && test.told.skipping == process.exit;
             let entry = Entry {
                 file: test.file(naming, Some(&process)),
-                runner: CTEST,
+                runner: test.runner(),
                 status: if skipped {
                     "skipped".into()
                 } else {
@@ -831,7 +951,7 @@ pub(crate) fn credit(
             }
             let entry = Entry {
                 file: test.file(naming, None),
-                runner: CTEST,
+                runner: test.runner(),
                 status: test.status,
                 milliseconds: test.milliseconds,
                 ..Entry::default()
@@ -839,10 +959,10 @@ pub(crate) fn credit(
             add(".", test.name, entry);
         }
     }
-    let (tests, outcomes) = entries
-        .into_iter()
-        .map(|((package, name), entry)| written(package, name, entry, measured))
-        .unzip();
+    let entries = entries.iter().collect::<Vec<_>>();
+    let written =
+        crate::threads::parallel_map(&entries, |(key, entry)| written(key, entry, measured));
+    let (tests, outcomes) = written.into_iter().unzip();
     CppRecorded {
         evidence: OwnedEvidence {
             global: Vec::new(),
@@ -860,7 +980,11 @@ pub(crate) fn credit(
 /// is given.
 fn only_wraps(listed: &[Listed], process: &Process) -> Option<usize> {
     let wraps = |test: &Listed| {
-        let mut words = process.ancestors.iter().chain([&process.arguments]);
+        if test.driver.is_some() {
+            return false;
+        }
+        let above = process.ancestors.iter().map(|ancestor| &ancestor.words);
+        let mut words = above.chain([&process.arguments]);
         words.any(|words| !words.is_empty() && test.command.ends_with(words))
     };
     let mut found = (0..listed.len()).filter(|at| wraps(&listed[*at]));
@@ -868,38 +992,32 @@ fn only_wraps(listed: &[Listed], process: &Process) -> Option<usize> {
 }
 
 fn written(
-    package: String,
-    name: String,
-    entry: Entry,
+    (package, name): &(String, String),
+    entry: &Entry,
     measured: &Measured,
 ) -> (OwnedTestEvidence, OwnedTestOutcome) {
-    let mut probes = BTreeMap::new();
-    let mut vectors = Vec::new();
-    for number in &entry.reached {
-        for probe in measured.proven.get(number).into_iter().flatten() {
-            probes.insert(*probe, ARM_TAKEN);
-        }
-        if let Some((decision, key)) = measured.ways.get(number) {
-            vectors.push(PackedVector {
-                decision: *decision,
-                key: *key,
-            });
-        }
-    }
+    let reached = entry.reached.iter();
+    let proven = reached
+        .clone()
+        .filter_map(|number| measured.proven.get(number));
+    let probes = proven.flatten().map(|probe| (*probe, ARM_TAKEN)).collect();
+    let ways = reached.filter_map(|number| measured.ways.get(number));
+    let vectors = ways.map(|&(decision, key)| PackedVector { decision, key });
+    let vectors = vectors.collect();
     let runner = RUNNERS[entry.runner].to_owned();
     let outcome = OwnedTestOutcome {
         name: name.clone(),
         package: package.clone(),
-        file: entry.file,
+        file: entry.file.clone(),
         status: entry.status.clone(),
         runner: runner.clone(),
         attributed: true,
         setup: entry.setup,
     };
     let test = OwnedTestEvidence {
-        name,
-        package,
-        status: entry.status,
+        name: name.clone(),
+        package: package.clone(),
+        status: entry.status.clone(),
         duration_ms: entry.milliseconds,
         runner,
         tags: Vec::new(),
@@ -1094,6 +1212,7 @@ mod tests {
             status: "passed".into(),
             milliseconds: Some(5),
             build: "/w".into(),
+            driver: None,
         };
         let tests = vec![
             test("run", "/bin/bash run.sh /w/all"),

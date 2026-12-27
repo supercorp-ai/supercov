@@ -1,6 +1,6 @@
 "use strict";
 const { findSourceMap } = require("node:module");
-const { dirname, isAbsolute, resolve, sep } = require("node:path");
+const { basename, dirname, isAbsolute, join, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
 const { SYNCS_EACH_TEST, callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
@@ -424,14 +424,28 @@ function loadedAsModule(file) {
         packageTypes.set(seen, type);
     return type;
 }
-//
+// A text with each path in the copy as it is in the checkout. What is around
+// a package, the rest of its repository, is around its copy too.
+function inTheCheckout(text) {
+    let copy = process.env["SUPERCOV_PROJECT_ROOT"];
+    let project = process.env["SUPERCOV_SOURCE_PROJECT_ROOT"];
+    if (!copy || !project || copy === project)
+        return text;
+    // In a container the copy is where that has it.
+    if (basename(copy) !== basename(project))
+        return text.split(copy).join(project);
+    while (basename(copy) && basename(copy) === basename(project)) {
+        copy = dirname(copy);
+        project = dirname(project);
+    }
+    return text.split(join(copy, sep)).join(join(project, sep));
+}
 // `whereItRan` leaves each file where the stack has it: for a printer that
 // takes its working directory off a frame itself, and would not know the
 // project's.
 function stackAsWritten(stack, whereItRan = false) {
-    const copy = process.env["SUPERCOV_PROJECT_ROOT"];
     const project = whereItRan ? undefined : process.env["SUPERCOV_SOURCE_PROJECT_ROOT"];
-    const placed = (text) => copy && project && copy !== project ? text.split(copy).join(project) : text;
+    const placed = (text) => whereItRan ? text : inTheCheckout(text);
     const lines = stack.split("\n");
     const own = lines.map((line) => /^\s*at /u.test(line) && OWN_FRAME.test(line));
     const limit = Error.stackTraceLimit;
@@ -451,6 +465,7 @@ function stackAsWritten(stack, whereItRan = false) {
 module.exports = {
     __proto__: null,
     framesAbove,
+    inTheCheckout,
     placeOf,
     recordedTestId,
     registeredAs,

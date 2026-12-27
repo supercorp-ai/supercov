@@ -98,12 +98,12 @@ fn legible(text: &str) -> String {
 /// What the run has to say of a test, or of what ran outside all of them.
 #[derive(Debug, Default)]
 pub(crate) struct Record {
-    package: String,
+    pub(crate) package: String,
     class: String,
     method: String,
-    file: Option<String>,
+    pub(crate) file: Option<String>,
     pub(crate) runner: &'static str,
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     pub(crate) status: &'static str,
     pub(crate) milliseconds: Option<u64>,
     /// The probes of the whole run that it reached.
@@ -121,7 +121,7 @@ pub(crate) struct Recorded {
 
 impl Recorded {
     /// A test, by the name `swift test --filter` knows it by.
-    fn test(&mut self, name: &str, runner: &'static str) -> &mut Record {
+    pub(crate) fn test(&mut self, name: &str, runner: &'static str) -> &mut Record {
         let name = legible(name);
         self.tests.entry(name).or_insert_with_key(|name| {
             // `Module.test()`, or with the types it is in before it.
@@ -307,8 +307,8 @@ pub(crate) fn read_swift_evidence(
     bases: &[usize],
 ) -> Result<Recorded, String> {
     let mut recorded = Recorded::default();
-    for ((place, _), base) in packages.iter().zip(bases) {
-        let directory = crate::swift_build::evidence_in(place);
+    for (kept, base) in packages.iter().zip(bases) {
+        let directory = crate::swift_build::evidence_in(&kept.0);
         let unreadable = |error| format!("{}: {error}", directory.display());
         // fault-site: swift-evidence.read-dir
         let mut paths = fs::read_dir(&directory)
@@ -348,6 +348,8 @@ pub(crate) fn read_swift_evidence(
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        crate::xcode_results::add(&mut recorded, &kept.1, &ending("results"))?;
         for path in ending("events").iter().chain(&ending("elsewhere")) {
             let mut bytes = fs::read(path).unwrap_or_default();
             if path.extension() == Some("elsewhere".as_ref()) {

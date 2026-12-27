@@ -188,6 +188,7 @@ const mappings = [
   ...runtimeFiles("jvm", [
     "com/supercorp/supercov/Supercov.java",
     "com/supercorp/supercov/SupercovListener.java",
+    "com/supercorp/supercov/SupercovNames.java",
     "com/supercorp/supercov/SupercovTestNGListener.java",
     "com/supercorp/supercov/SupercovAntFormatter.java",
     "com/supercorp/supercov/SupercovStrong.java",
@@ -197,7 +198,7 @@ const mappings = [
     "com/supercorp/supercov/SupercovStrongAnt.java",
     "com/supercorp/supercov/SupercovStrongListener.java",
     "com/supercorp/supercov/SupercovStrongTestNGListener.java",
-    "com/supercorp/supercov/SupercovSwitch.kt",
+    "com/supercorp/supercov/SupercovConditions.kt",
   ]),
   ...runtimeFiles("dart", [
     "attach.dart",

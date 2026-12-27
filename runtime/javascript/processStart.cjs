@@ -415,6 +415,7 @@ function start(npm) {
     // lists what `process` holds sees none of them.
     for (const name of ["__SUPERCOV_DIRECT_RUNTIME__", "__SUPERCOV_FAILURE_OUTPUT__", "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS__",
         "__SUPERCOV_SKIPPED_COVERAGE_THRESHOLDS_NOTED__", "__SUPERCOV_DIAGNOSTIC_REPORTER__", "__SUPERCOV_VITEST_CONFIG_LOADER__", "__SUPERCOV_VITEST_PROJECTS__",
+        "__SUPERCOV_SERVE_FROM_COPY__", "__SUPERCOV_IN_COPY__",
         Symbol.for("supercov.nodeTestEntry")])
         Object.defineProperty(process, name, { value: process[name], configurable: true, writable: true, enumerable: false });
     // And for the end of the process.

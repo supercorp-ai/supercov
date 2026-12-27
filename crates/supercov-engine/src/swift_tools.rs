@@ -51,14 +51,22 @@ const SOURCES: [(&str, &str); 9] = sources![
     "rewriter/main.swift",
 ];
 
-const STAND_IN: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"\n";
+const STAND_IN: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift swift \"$@\"\n";
 
-/// On a Mac many start it by `xcrun swift`, which looks at no path.
+/// That for `xcodebuild`, which readies an Xcode project the same way.
 #[cfg(target_os = "macos")]
-const XCRUN: &str = "#!/bin/sh\nif [ \"$1\" = swift ]; then shift; exec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\"; fi\nexec /usr/bin/xcrun \"$@\"\n";
+const XCODEBUILD: &str = "#!/bin/sh\nexec \"$SUPERCOV_SWIFT_CLIENT\" __swift xcodebuild \"$@\"\n";
+
+/// On a Mac many start them by `xcrun swift`, which looks at no path.
+#[cfg(target_os = "macos")]
+const XCRUN: &str = "#!/bin/sh\ncase \"$1\" in swift|xcodebuild) exec \"$SUPERCOV_SWIFT_CLIENT\" __swift \"$@\";; esac\nexec /usr/bin/xcrun \"$@\"\n";
 
 #[cfg(target_os = "macos")]
-const STAND_INS: &[(&str, &str)] = &[("bin/swift", STAND_IN), ("bin/xcrun", XCRUN)];
+const STAND_INS: &[(&str, &str)] = &[
+    ("bin/swift", STAND_IN),
+    ("bin/xcodebuild", XCODEBUILD),
+    ("bin/xcrun", XCRUN),
+];
 #[cfg(not(target_os = "macos"))]
 const STAND_INS: &[(&str, &str)] = &[("bin/swift", STAND_IN)];
 
@@ -247,7 +255,7 @@ fn version_in(said: &str) -> (u32, u32) {
     )
 }
 
-fn run(
+pub(crate) fn run(
     environment: &[(OsString, OsString)],
     program: &str,
     arguments: &[&str],

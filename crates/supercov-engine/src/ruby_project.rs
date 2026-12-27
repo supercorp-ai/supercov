@@ -192,6 +192,13 @@ pub fn prepare_ruby_server_project(
 /// as much to tell apart as that.
 const NUMBERS_PER_BYTE: u64 = 16;
 
+/// What a file's length is rounded up to for that: an edit seldom takes it
+/// past the next step, so the files after it keep their numbers, and with
+/// them what Ruby compiled of them for an earlier run (`supercov_kept.rb`). A
+/// file's numbers so start at a block's first ([`crate::ruby_probes::RUBY_BLOCK`]).
+const LENGTH_STEP: u64 = 1024;
+const _: () = assert!(LENGTH_STEP * NUMBERS_PER_BYTE == crate::ruby_probes::RUBY_BLOCK);
+
 fn prepare(
     root: &Path,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
@@ -241,7 +248,7 @@ fn prepare(
         let path = root.join(relative);
         // fault-site: ruby-project.prepare
         let source = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let reserved = NUMBERS_PER_BYTE * (source.len() as u64 + 1);
+        let reserved = NUMBERS_PER_BYTE * (source.len() as u64 + 1).next_multiple_of(LENGTH_STEP);
         sources.push((relative, source, first_probe));
         first_probe += reserved;
     }
@@ -640,6 +647,27 @@ mod tests {
                 .get("ractors")
                 .is_none()
         );
+    }
+
+    /// What Ruby compiled of a file is kept with the numbers put into it.
+    #[test]
+    fn an_edit_leaves_the_numbers_of_the_files_after_it() {
+        let root = fixture("numbers");
+        write(&root, "lib/a.rb", "def a(x)\n  x ? 1 : 2\nend\n");
+        write(&root, "lib/b.rb", "def b = 1\n");
+        let numbers = || {
+            let plan = prepare_ruby_project(&root, None).unwrap().plan;
+            plan.files["lib/b.rb"].probe_keys
+        };
+        let before = numbers();
+        assert_eq!(before[0], crate::ruby_probes::RUBY_BLOCK);
+        write(
+            &root,
+            "lib/a.rb",
+            "def a(x)\n  x ? 1 : 2\nend\n\ndef added = 3\n",
+        );
+        assert_eq!(numbers(), before);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

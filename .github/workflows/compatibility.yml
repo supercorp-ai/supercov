@@ -530,6 +530,16 @@ jobs:
       - run: cargo build -p supercov
       - if: matrix.compiler == 'gcc-9'
         run: sudo apt-get update -q && sudo apt-get install -yq g++-9
+      # Boost.Test is all in its headers. Meson is measured on Linux and macOS.
+      - shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -q && sudo apt-get install -yq libboost-test-dev meson ninja-build ;;
+            macOS) brew install -q boost meson ninja ;;
+            Windows)
+              curl -fsSL --retry 5 --retry-all-errors https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz | tar xz -C "$RUNNER_TEMP" boost_1_86_0/boost
+              echo "BOOST_ROOT=$RUNNER_TEMP/boost_1_86_0" >> "$GITHUB_ENV" ;;
+          esac
       # Windows has one more settings script to run before `cl`.
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -550,6 +560,7 @@ jobs:
           if [ "$CC" = gcc ]; then env -u CC -u CXX cargo test -p supercov --test cpp; fi
           node scripts/cpp-coverage-integration.mjs
           node scripts/cpp-syntax-zoo.mjs
+          node scripts/cpp-odd-programs.mjs
           # What CMake makes for Visual Studio itself.
           if [ "$CC" = cl ]; then env -u CMAKE_GENERATOR -u CC -u CXX node scripts/cpp-coverage-integration.mjs program; fi
           if [ "$CC" = gcc ]; then node scripts/failure-output.mjs cpp && node scripts/side-by-side.mjs cpp; fi
@@ -831,7 +842,7 @@ jobs:
     # The Mac that has the newest Xcode is one of its own, and swift.org has
     # the older two for no Ubuntu after 24.04.
     runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.4') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.4') && 'ubuntu-24.04' || matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -864,8 +875,9 @@ jobs:
       - uses: ./.github/actions/swift-toolchain
         with:
           version: ${{ matrix.swift }}
+      # A Mac here has three slow processors, and builds Xcode projects too.
       - run: npm run test:swift
-        timeout-minutes: 18
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 18 }}
         env:
           SUPERCOV_REQUIRE_SWIFT: "1"
       # A failure here ends this commit's other runs too: no waiting on them.

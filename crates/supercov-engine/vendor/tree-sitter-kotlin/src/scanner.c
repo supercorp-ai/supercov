@@ -16,6 +16,7 @@ enum TokenType {
     SET,
     DOLLAR,
     ACCESSOR_SEMI,
+    NOT_IN,
 };
 
 #define MAX_WORD_SIZE 16
@@ -300,20 +301,13 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
             case '&':
             case '/':
                 return false;
-            // Insert a semicolon before `--` and `++`, but not before binary `+` or `-`.
-            // Insert before +/-{float}
+            // Kotlin never continues an expression with a line that starts with `+` or `-`: that is
+            // a statement of its own (`+"text"` in a builder, `-1`). An arrow is no `-`.
             case '+':
-                skip(lexer);
-                if (lexer->lookahead == '+') {
-                    return true;
-                }
-                return iswdigit(lexer->lookahead);
+                return true;
             case '-':
                 skip(lexer);
-                if (lexer->lookahead == '-') {
-                    return true;
-                }
-                return iswdigit(lexer->lookahead);
+                return lexer->lookahead != '>';
             // Don't insert a semicolon before `!=`, but do insert one before a unary `!`.
             case '!':
                 skip(lexer);
@@ -521,7 +515,7 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
         skip(lexer);
     }
 
-    if (valid_symbols[NOT_IS]) {
+    if (valid_symbols[NOT_IS] || valid_symbols[NOT_IN]) {
         if (lexer->lookahead == '!') {
             advance(lexer);
         continue_not_is_from_semi:
@@ -532,6 +526,13 @@ bool tree_sitter_kotlin_external_scanner_scan(void *payload, TSLexer *lexer, con
                     lexer->result_symbol = NOT_IS;
                     lexer->mark_end(lexer);
                     return !iswalnum(lexer->lookahead);
+                }
+                // `!initialized` is no `!in`.
+                if (lexer->lookahead == 'n' && valid_symbols[NOT_IN]) {
+                    advance(lexer);
+                    lexer->result_symbol = NOT_IN;
+                    lexer->mark_end(lexer);
+                    return !iswalnum(lexer->lookahead) && lexer->lookahead != '_';
                 }
             }
         }
@@ -565,6 +566,8 @@ q_dot_from_semi:
                 lexer->mark_end(lexer);
                 return true;
             }
+            // The `?` is read: a comment after it would take it in.
+            return false;
         }
     }
 

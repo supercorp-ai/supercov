@@ -550,10 +550,9 @@ pub(crate) fn instrument(
     parser
         .set_language(&grammar.into())
         .expect("the grammar fits the library");
-    let tree = parser
-        .parse(&masked.text, None)
-        .expect("parsing has no time limit");
     let lexed = Lexed::of(source);
+    let tree = parser.parse(lexed.to_parse(&masked.text), None);
+    let tree = tree.expect("parsing has no time limit");
     let regions = Regions::of(&lexed);
     let left_out = macros.left_out(&lexed);
     let braces = braces(&lexed);
@@ -1512,25 +1511,16 @@ impl<'s> Collector<'s> {
         }
         // What is put in front of a label's statement would be all that an
         // `if` without braces holds.
-        let labeled = matches!(node.kind(), "labeled_statement" | "case_statement");
+        let labeled = node.kind() == "labeled_statement";
         let mut numbers = reached;
-        if node.kind() == "case_statement" && is_of_a_bare_switch(node) {
-            // Braces around all it is read to hold would take in what follows.
-            let now = after(End::Unknown, Vec::new());
-            return (self.case(node, now), Vec::new());
+        if node.kind() == "case_statement" {
+            return (self.case_alone(node), Vec::new());
         }
         if (numbers.is_empty() || labeled || !first.is_empty())
             && node.kind() != "declaration"
             && self.stands_alone(node)
         {
             numbers = self.enclose(node, first);
-        }
-        if node.kind() == "case_statement" {
-            let now = Now {
-                numbers: numbers.clone(),
-                dead: false,
-            };
-            return (self.case(node, now), numbers);
         }
         if self.runs_nothing(node) {
             return (End::Through, numbers);
@@ -1662,6 +1652,9 @@ impl<'s> Collector<'s> {
             return End::Unknown;
         };
         let alternative = node.child_by_field_name("alternative");
+        // Where an `#if` has the `else`, what is behind it may be what the
+        // `if` runs.
+        let sure = alternative.is_none_or(|clause| self.together(at.0, clause.start_byte()));
         let alternative = alternative.map(|clause| statements(clause).pop().unwrap_or(clause));
         let word = |child: Node, words| self.reads(child, words);
         let mut heads = children(node).into_iter().take(3);
@@ -1701,10 +1694,12 @@ impl<'s> Collector<'s> {
                 }
                 None => Vec::new(),
             };
+            let no = if sure { no } else { Vec::new() };
             self.observed_two_way(at, "if", yes, no);
             return End::Unknown;
         };
         let [yes, no] = self.decide(at, "if", expression, Some(clause));
+        let no = if sure { no } else { Vec::new() };
         let (first, yes) = self.nested(consequence, yes, Vec::new());
         let (second, no) = match alternative {
             Some(alternative) => self.nested(alternative, no, Vec::new()),
@@ -1712,7 +1707,8 @@ impl<'s> Collector<'s> {
         };
         let first = self.as_seen_from(at.0, consequence, first);
         let second = match alternative {
-            Some(alternative) => self.as_seen_from(at.0, alternative, second),
+            Some(alternative) if sure => self.as_seen_from(at.0, alternative, second),
+            Some(_) => End::Unknown,
             None => second,
         };
         if first == End::Through && second == End::Through && self.goes_through(expression) {
@@ -1962,7 +1958,7 @@ impl<'s> Collector<'s> {
             let hidden = name == b"default" && self.masked.unread.iter().any(within);
             (hidden || self.macros.has_a_case(name)) && !switch.inside.iter().any(within)
         });
-        let guarded = self.constant && switch.arms.iter().any(|arm| arm.2 == UNOBSERVED);
+        let guarded = switch.arms.iter().any(|arm| arm.2 == UNOBSERVED);
         if !block || unread || guarded || !self.together(at.0, body.start_byte()) {
             self.limitation(
                 at,
@@ -2011,24 +2007,7 @@ impl<'s> Collector<'s> {
         };
         let past = colon.end_byte();
         if is_of_a_bare_switch(node) {
-            self.limitation(
-                (start, past),
-                "switch-not-observed",
-                true,
-                "which case a `switch` without braces chose is not observed, only what it runs",
-            );
-            let inner = statements(node);
-            let mut inner = inner.iter().filter(|inner| inner.start_byte() >= past);
-            let Some(only) = inner.next() else {
-                return End::Unknown;
-            };
-            self.nested(*only, Vec::new(), Vec::new());
-            let rest = inner.copied().collect::<Vec<_>>();
-            let now = after(End::Unknown, Vec::new());
-            return match self.sequence(&rest, now, only.end_byte(), node) {
-                End::Through => End::Unknown,
-                end => end,
-            };
+            return self.case_alone(node);
         }
         let number = self.numbers(start, 1);
         let mut hit = self.hit(number).to_vec();
@@ -2037,7 +2016,6 @@ impl<'s> Collector<'s> {
         if !now.dead {
             if self.constant {
                 chosen = UNOBSERVED;
-                reached = vec![number];
             } else {
                 let from = self.falling(start);
                 let jump = vec![text("goto __scv_"), Piece::Number(number), text(";")];
@@ -2077,6 +2055,37 @@ impl<'s> Collector<'s> {
             node,
         )
         .or_reached(reached)
+    }
+
+    /// A `case` that is all that an `if`, or a `switch` without braces, holds,
+    /// with the one statement behind it. The grammar has all that follows in
+    /// the block as this one's, so no braces can stand around it.
+    fn case_alone(&mut self, node: Node) -> End {
+        let start = node.start_byte();
+        let past = child_of_kind(node, ":").map_or(start, |colon| colon.end_byte());
+        if is_of_a_bare_switch(node) {
+            self.limitation(
+                (start, past),
+                "switch-not-observed",
+                true,
+                "which case a `switch` without braces chose is not observed, only what it runs",
+            );
+        } else if let Some(switch) = self.switches.last_mut() {
+            switch.default |= child_of_kind(node, "default").is_some();
+            switch.arms.push((String::new(), 0, UNOBSERVED));
+        }
+        let inner = statements(node);
+        let mut inner = inner.iter().filter(|inner| inner.start_byte() >= past);
+        let Some(only) = inner.next() else {
+            return End::Unknown;
+        };
+        self.nested(*only, Vec::new(), Vec::new());
+        let rest = inner.copied().collect::<Vec<_>>();
+        let now = after(End::Unknown, Vec::new());
+        match self.sequence(&rest, now, only.end_byte(), node) {
+            End::Through => End::Unknown,
+            end => end,
+        }
     }
 
     /// Where a jump into the next `case` goes: in front of what says that it
@@ -2406,9 +2415,7 @@ impl<'s> Collector<'s> {
                 _ if self.connective(node).is_some() => {
                     self.decide(at, "value", node, None);
                 }
-                "declaration"
-                    if self.has_word(node, &["constexpr", "constinit"])
-                        || !self.cpp && self.has_word(node, &["static"]) => {}
+                "declaration" if self.has_word(node, &["constexpr", "constinit"]) => {}
                 _ => left.extend(children(node).into_iter().rev()),
             }
         }

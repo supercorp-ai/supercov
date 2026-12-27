@@ -135,6 +135,7 @@ gates! {
     go_syntax_zoo => "scripts/go-syntax-zoo.mjs",
     java_syntax_zoo => "scripts/java-syntax-zoo.mjs",
     cpp_syntax_zoo => "scripts/cpp-syntax-zoo.mjs",
+    cpp_odd_programs => "scripts/cpp-odd-programs.mjs",
     shared_page => "scripts/shared-page.mjs",
     context_headers => "scripts/context-headers.mjs",
     context_cookies => "scripts/context-cookies.mjs",

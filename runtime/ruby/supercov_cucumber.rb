@@ -99,13 +99,11 @@ module Supercov
       overall = status_of(result)
       tags = test_case.tags.map { |tag| tag.name.to_s.delete_prefix("@") }.uniq rescue []
       title = test_case.name.to_s rescue nil
-      %w[setup call teardown].each do |phase|
-        status = state[:phases][phase]
-        next if status.nil?
-
+      phases = state[:phases].map do |phase, status|
         status = overall if phase == "call" && overall != "passed" && status == "passed"
-        @runtime.outcome(identity[:worker], identity[:test], 0, phase, status, false, RUNNER, source_file(test_case), tags, title)
+        [phase, status, false]
       end
+      @runtime.outcome(identity[:worker], identity[:test], 0, phases, RUNNER, source_file(test_case), tags, title)
       @runtime.switch(nil)
     end
   end

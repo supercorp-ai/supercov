@@ -94,7 +94,7 @@ module Supercov
     end
 
     def self.enter(example, phase)
-      state = (@state[example.object_id] ||= { failed: {} })
+      state = (@state[example] ||= { failed: {} })
       state[:phase] = phase
       identity = identity(example)
       identity[:phase] = phase
@@ -102,14 +102,14 @@ module Supercov
     end
 
     def self.note_exception(example)
-      state = @state[example.object_id]
+      state = @state[example]
       return unless state
 
       state[:failed][state[:phase]] = true if state[:phase]
     end
 
     def self.finish(example)
-      state = @state.delete(example.object_id)
+      state = @state.delete(example)
       return unless state
 
       identity = identity(example)
@@ -123,7 +123,7 @@ module Supercov
       xfail = example.execution_result.pending_fixed? || (status == :pending && !example.execution_result.exception.nil?)
       tags = tags(example)
       title = example.full_description rescue nil
-      %w[setup call teardown].each do |phase|
+      phases = %w[setup call teardown].map do |phase|
         outcome = if state[:failed][phase]
           "failed"
         elsif phase == "call"
@@ -131,8 +131,9 @@ module Supercov
         else
           "passed"
         end
-        @runtime.outcome(identity[:worker], identity[:test], identity[:retry], phase, outcome, xfail, RUNNER, source_file(example), tags, title)
+        [phase, outcome, xfail]
       end
+      @runtime.outcome(identity[:worker], identity[:test], identity[:retry], phases, RUNNER, source_file(example), tags, title)
       @runtime.switch(nil)
     end
   end
