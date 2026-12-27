@@ -70,6 +70,12 @@ module Supercov
   BLOCK_BITS = 14
   SLOT = (1 << BLOCK_BITS) - 1
   BLOCKS = []
+  # What was stored through a call (see hit).
+  SEEN = {}
+  # Those of the files loaded so far, and how many numbers for each make it
+  # quicker to empty them whole (see take_hits).
+  LOADED = []
+  FEW = 4
   HITS = []
 
   class Apart
@@ -83,15 +89,17 @@ module Supercov
     end
   end
 
-  # A number that only the call knows.
-  def self.hit(number)
-    slots = BLOCKS[number >> BLOCK_BITS]
-    slots[number & SLOT] ||= $__supercov_hits << number
-  end
+  # A number that only the call knows. One operator each time: a suite of
+  # test-unit loads power_assert, which redefines Ruby's own, and finding the
+  # slot took four.
+  def self.hit(number) = (SEEN[number] ||= $__supercov_hits << number)
 
   # The arrays a file's probes name, before it loads.
   def self.block(number)
-    BLOCKS[number] ||= [].tap { |slots| const_set(:"P#{number}", slots) }
+    BLOCKS[number] ||= [].tap do |slots|
+      const_set(:"P#{number}", slots)
+      LOADED << slots
+    end
   end
 
   # Evidence transport: a preallocated file of framed records, JSON (kind 0)
@@ -872,8 +880,15 @@ module Supercov
     # What was stored since the last boundary, its slots empty again.
     def take_hits
       numbers = HITS.shift(HITS.size)
-      index = 0
+      SEEN.clear
       size = numbers.size
+      # Emptying a whole array takes as long as emptying a few of its slots
+      # one by one.
+      if size > LOADED.size * FEW
+        LOADED.each { |slots| slots.fill(nil) }
+        return numbers
+      end
+      index = 0
       while index < size
         number = numbers[index]
         BLOCKS[number >> BLOCK_BITS][number & SLOT] = nil
@@ -1875,7 +1890,13 @@ module Supercov
     def self.f(key, collection) = MAIN.equal?(Ractor.current) ? $__supercov.f(key, collection) : collection
     def self.u(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.u(key, value) : value
     def self.z(key) = MAIN.equal?(Ractor.current) ? $__supercov.z(key) : nil
-    def self.t(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.t(key, value) : value
+    # Every statement of a project that starts a Ractor comes here, so it is
+    # `Supercov.hit` in this one call.
+    def self.t(key, value)
+      SEEN[key] ||= $__supercov_hits << key if MAIN.equal?(Ractor.current)
+      value
+    end
+
     def self.lp(key, inside) = MAIN.equal?(Ractor.current) ? $__supercov.lp(key, inside) : inside
     def self.l(key, left) = MAIN.equal?(Ractor.current) ? $__supercov.l(key, left) : left
     def self.pre(key) = MAIN.equal?(Ractor.current) ? $__supercov.pre(key) : nil
