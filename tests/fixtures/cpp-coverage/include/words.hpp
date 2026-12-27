@@ -1,4 +1,4 @@
-#pragma once
+#pragma once // What main() tests, in words.
 #include <string>
 
 std::string word_of(int number);

@@ -692,16 +692,21 @@ impl State {
     }
 }
 
-/// What a file with a `main` ends with, to tell the runtime which it is.
+/// What a file with a `main` ends with, to tell the runtime which it is. One
+/// that such a file includes may have another.
 fn program(source: &[u8]) -> &'static str {
-    let mut named = memmem::find_iter(source, b"main");
-    let is_called = named.any(|at| {
-        let before = at.checked_sub(1).map(|before| source[before]);
-        let after = source[at + 4..].trim_ascii_start();
-        !before.is_some_and(crate::cpp_lex::is_of_a_word) && after.starts_with(b"(")
+    // Most have no such word, in a comment or anywhere.
+    let named = memmem::find(source, b"main").is_some();
+    let lexed = named.then(|| Lexed::of(source));
+    let has = lexed.is_some_and(|lexed| {
+        (0..lexed.tokens.len()).any(|index| {
+            let close = (lexed.text(index) == b"main").then(|| lexed.arguments(index + 1));
+            let after = close.flatten().map(|close| lexed.text(close + 1));
+            after.is_some_and(|after| !matches!(after, b";" | b")" | b","))
+        })
     });
-    if is_called {
-        "\n__SCV_PROGRAM(__FILE__)\n"
+    if has {
+        "\n#ifndef __SCV_MAIN\n#define __SCV_MAIN\n__SCV_PROGRAM(__FILE__)\n#endif\n"
     } else {
         "\n"
     }
@@ -845,4 +850,21 @@ pub(crate) fn replace(path: &Path, text: &[u8]) -> Result<(), String> {
         let _ = fs::set_permissions(path, mode);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_has_a_main_only_where_it_defines_one() {
+        let has = |source: &str| program(source.as_bytes()).contains("__SCV_PROGRAM");
+        assert!(has("int main() { return 0; }"));
+        assert!(has("int\nmain (argc, argv)\nint argc; char **argv; {}"));
+        assert!(has("auto main(int n, char **v) -> int { return n; }"));
+        assert!(!has("// Takes what main() does.\nint f();"));
+        assert!(!has("int main(int, char **);"));
+        assert!(!has("int f() { return g(main(1, 0), 2) + main; }"));
+        assert!(!has("int domain() { return 0; }"));
+    }
 }
