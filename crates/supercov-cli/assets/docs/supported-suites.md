@@ -1335,9 +1335,10 @@ compiled in two ways. On 29 built with GCC 15, 89,934 lines are as gcov has them
 and 90 are not.
 
 What it costs beside them, in seconds, on 4 CPUs of one machine for each row
-(2026-12-27, medians of three; "gcov" is GCC 13's with gcovr, "Clang's" is the
-source-based coverage of Clang 18 with `llvm-cov`, both with branches and
-neither with the tests that ran each line):
+(2026-12-27; from nothing once, with nothing to build the median of three;
+"gcov" is GCC 13's with gcovr, "Clang's" is the source-based coverage of Clang
+18 with `llvm-cov`, both with branches and neither with the tests that ran each
+line):
 
 | Project | From nothing: plain | Its tool | Supercov | Nothing to build: plain | Its tool | Supercov |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
