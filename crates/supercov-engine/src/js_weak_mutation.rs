@@ -1562,7 +1562,7 @@ const SPLICED: &[&str] = &[
 /// `….slice(0, n)` to `…`. `None` where they share no start or end, or the
 /// mutant is not one of `SPLICED`.
 fn changed(mutant: &CandidateMutant) -> Option<(String, String)> {
-    if !SPLICED.contains(&mutant.mutator.as_str()) {
+    if !SPLICED.contains(&mutant.mutator.as_str()) && !crate::php_mutants::swaps(&mutant.mutator) {
         return None;
     }
     let replacement = replaced(mutant);
@@ -1709,12 +1709,14 @@ fn replaced(mutant: &CandidateMutant) -> String {
             original.get(at + length..)?
         ))
     };
+    let swapped = || {
+        let operator = mutant.operator.as_ref()?;
+        spliced(operator.at, operator.text.len(), descriptor)
+    };
     let text = match mutant.mutator.as_str() {
         "ArithmeticOperator" | "EqualityOperator" | "LogicalOperator" | "AssignmentOperator"
-        | "BinaryOperator" => mutant
-            .operator
-            .as_ref()
-            .and_then(|operator| spliced(operator.at, operator.text.len(), descriptor)),
+        | "BinaryOperator" => swapped(),
+        mutator if crate::php_mutants::swaps(mutator) => swapped(),
         "UpdateOperator" => ["++", "--"]
             .into_iter()
             .find_map(|operator| original.find(operator))
@@ -1898,6 +1900,9 @@ mod tests {
         let cases = [
             (operated("EqualityOperator", "<=", "a < b", "<"), "a <= b"),
             (operated("LogicalOperator", "||", "a && b", "&&"), "a || b"),
+            // PHP's, which names no operator where it changes none.
+            (operated("LessThan", "<=", "$a < 1", "<"), "$a <= 1"),
+            (mutant("Assignment", "=", "$a"), "="),
             (mutant("UpdateOperator", "--", "i++"), "i--"),
             (mutant("UnaryOperator", "+", "-x"), "+x"),
             (mutant("UnaryOperator", "removed", "~x"), "x"),

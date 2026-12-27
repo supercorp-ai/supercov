@@ -4,7 +4,7 @@ import { gzipSync } from "node:zlib";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { nativeTarballName } from "./native-package-names.mjs";
+import { compressedBinaryLimit, nativeTarballName } from "./native-package-names.mjs";
 import { compareVersions, glibcFloor } from "./elf-glibc-floor.mjs";
 
 const repository = resolve(import.meta.dirname, "..");
@@ -51,10 +51,9 @@ const help = spawnSync(resolve(binary), ["help"], { encoding: "utf8" });
 assert.equal(help.status, 0, help.stderr || help.stdout);
 const binaryBytes = readFileSync(binary);
 const compressedBytes = gzipSync(binaryBytes, { level: 9 }).byteLength;
-const compressedGate = 15 * 1024 * 1024;
 assert(
-  compressedBytes <= compressedGate,
-  `${rustTarget} compressed binary is ${compressedBytes} bytes, above the ${compressedGate}-byte gate`,
+  compressedBytes <= compressedBinaryLimit,
+  `${rustTarget} compressed binary is ${compressedBytes} bytes, above the ${compressedBinaryLimit}-byte gate`,
 );
 
 // A Linux binary inherits the glibc of the machine that built it as its
