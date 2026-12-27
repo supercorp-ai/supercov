@@ -299,6 +299,8 @@ def by_hand(differ):
         one |= {"original": row["original"], "replacement": row["replacement"], "by hand": []}
         try:
             open(path, "wb").write(source[:begin] + row["replacement"].encode() + source[end:])
+            # A build on top of another misses the callers of some changed functions.
+            shutil.rmtree(os.path.join(SRC, scratch[1]), ignore_errors=True)
             if run(f"hand-{number}-build", ["swift", "build", "--build-tests", *scratch]) != 0:
                 one["by hand"].append("does not compile")
                 continue
