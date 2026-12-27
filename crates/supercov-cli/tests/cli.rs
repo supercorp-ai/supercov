@@ -2541,6 +2541,48 @@ fn supercov_test_reads_the_test_command_from_the_projects_files() {
             vec!["spec/a.spec.js"],
             Err("No test command found here"),
         ),
+        // Dart: Melos's script where a repository has many packages, and the
+        // Flutter that FVM says.
+        (
+            "a Dart package",
+            vec!["pubspec.yaml=name: a", "test/a_test.dart"],
+            Ok(("dart test", "from pubspec.yaml and test/")),
+        ),
+        (
+            "a Flutter app",
+            vec![
+                "pubspec.yaml=dependencies:\n  flutter:\n    sdk: flutter",
+                "test/a_test.dart",
+            ],
+            Ok(("flutter test", "which depends on flutter")),
+        ),
+        (
+            "a Flutter app with FVM",
+            vec![
+                "pubspec.yaml=dev_dependencies:\n  flutter_test:\n    sdk: flutter",
+                ".fvmrc",
+                "test/a_test.dart",
+            ],
+            Ok(("fvm flutter test", "and .fvmrc")),
+        ),
+        (
+            "Melos",
+            vec!["melos.yaml=scripts:\n  # All.\n  test: melos exec -- dart test"],
+            Ok(("melos run test", "from the test script in melos.yaml")),
+        ),
+        (
+            "Melos in pubspec.yaml",
+            vec![
+                "pubspec.yaml=melos:\n  scripts:\n    test:\n      run: dart test",
+                "test/a",
+            ],
+            Ok(("melos run test", "from the test script in pubspec.yaml")),
+        ),
+        (
+            "a Dart package without tests",
+            vec!["pubspec.yaml=name: a"],
+            Err("No test command found here"),
+        ),
         // PHP: the project's own script, then the program its framework or
         // Composer installs.
         (

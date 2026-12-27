@@ -235,6 +235,11 @@ does not measure. The limit names the tests it ended during. PHP cannot run
 code when a signal ends it, `SIGTERM` included, unless the program handles the
 signal (`pcntl_signal`) and exits by itself: do that, or let the process end.
 
+`dart-test-did-not-report` is a Dart or Flutter test that began and never said
+it ended: its process was killed, or the test or the code it runs called
+`exit`. The limit names up to three such tests. Take the call to `exit` out of
+the way of the test, or run that code in a process of its own (`Process.run`).
+
 ## Coverage is aggregate instead of per test
 
 Aggregate coverage still shows which source ran, but Supercov cannot truthfully

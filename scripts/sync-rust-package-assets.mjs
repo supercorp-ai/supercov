@@ -179,6 +179,16 @@ const mappings = [
     "com/supercorp/supercov/SupercovStrongTestNGListener.java",
     "com/supercorp/supercov/SupercovConditions.kt",
   ]),
+  ...runtimeFiles("dart", [
+    "attach.dart",
+    "engines.dart",
+    "hybrid.dart",
+    "mutants.dart",
+    "record.dart",
+    "record_none.dart",
+    "runner.dart",
+    "supercov.dart",
+  ]),
   ...runtimeFiles("php", [
     "supercov_runtime.php",
     "supercov_phpunit.php",
