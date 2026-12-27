@@ -1589,3 +1589,30 @@ void f(int a) {HIT switch (a) {default:HITbreak; case 1:HIT if (((a)?__SCV_T(2):
 void f(int a) { if (a) int b = g(); else int d = 1; for (;;) int c = g(); while (a) T x(1); switch (a) int e = g(); }
 @=
 void f(int a) {HIT if (((a)?__SCV_T(1):__SCV_F(2))) int b = g(); else int d = 1; HITfor (;;) int {HITc = g();} HITwhile (((a)?__SCV_T(6):__SCV_F(7))) T x(1); switch (a) int e = g(); } __SCV_MARK(8) !loop-without-condition !statement-not-observed
+@@ C++
+void f(int a) { switch (a) { case 1: g();
+#ifdef X
+    h();
+#endif
+    FALL_THROUGH; case 2: h();
+#ifdef Y
+    FALL_THROUGH;
+#endif
+    case 3: k(); } }
+@=
+void f(int a) {HIT switch (a) {default:HITbreak; case 1:HIT g();
+#ifdef X
+    HITh();
+#endif
+    HITgoto __scv_4;FALL_THROUGH; case 2:HIT__scv_4:; HITh();
+#ifdef Y
+    HITFALL_THROUGH;
+#endif
+    goto __scv_7;case 3:HIT__scv_7:; HITk(); } } __SCV_MARK(10)
+#ifdef X
+__SCV_MARK(11)
+#endif
+#ifdef Y
+__SCV_MARK(12)
+#endif
+#line 9
