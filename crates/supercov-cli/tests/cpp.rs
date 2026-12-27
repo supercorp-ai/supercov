@@ -274,6 +274,56 @@ fn what_a_compiler_like_visual_studio_s_refuses_is_taken_out() {
     }
 }
 
+/// The program is a compiler only where it is started as one of the tools of a
+/// copy, by its path or through `PATH`.
+#[cfg(unix)]
+#[test]
+fn a_compiler_is_known_by_its_name_and_place() {
+    use std::os::unix::process::CommandExt;
+    let project = Project::empty("cpp-tools");
+    let program = std::path::PathBuf::from(env!("CARGO_BIN_EXE_supercov"));
+    for file in ["place.json", "none/place.json", "tools/a", "none/tools/a"] {
+        project.write(file, "{}");
+    }
+    project.write("real/gcc", "no program");
+    project.write("real/cc", "no program");
+    for tool in ["tools/cc", "tools/gcc", "tools/supercov-cl", "other/cc"] {
+        let tool = project.root.join(tool);
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&program, tool).unwrap();
+    }
+    let run = |name: &str, paths: &str, compiling: bool| {
+        let paths = paths.split(':').map(|path| project.root.join(path));
+        let mut command = std::process::Command::new(&program);
+        command.arg0(name.replace('@', &project.root.to_string_lossy()));
+        command.args(["-c", "a.c"]).current_dir(&project.root);
+        command.env("PATH", std::env::join_paths(paths).unwrap());
+        if compiling {
+            command.env("SUPERCOV_CPP_COMPILING", "1");
+        }
+        let ran = command.output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+        (ran.status.code().unwrap(), said)
+    };
+    let missing = "no such program in PATH";
+    for (name, paths, compiling, code, says) in [
+        ("@/tools/cc", "tools", false, 127, missing),
+        ("@/tools/supercov-cl", "tools", false, 127, missing),
+        // It is there and cannot be started.
+        ("@/tools/gcc", "tools:real", false, 127, "/real/gcc: "),
+        ("@/tools/gcc", "tools:real", true, 127, "/real/gcc: "),
+        ("cc", "real:none/tools:tools", false, 127, "/real/cc: "),
+        // Supercov itself, by whatever name.
+        ("cc", "real:other", false, 2, ""),
+        ("@/other/cc", "tools", false, 2, ""),
+        ("supercov", "tools", false, 2, ""),
+    ] {
+        let (ended, said) = run(name, paths, compiling);
+        assert_eq!(ended, code, "{name} {paths}: {said}");
+        assert!(said.contains(says), "{name} {paths}: {said}");
+    }
+}
+
 /// Whether the run made to fail at `place` did: a fault nothing reaches
 /// would leave the run to pass for any reason.
 fn fired_at(stderr: &str, place: &str) -> bool {
