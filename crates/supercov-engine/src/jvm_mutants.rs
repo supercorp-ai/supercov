@@ -4850,8 +4850,16 @@ impl Enumerator<'_> {
                 Ty::Str => Some("Str".to_owned()),
                 _ => None,
             }),
+            // A function held in a parameter or a local is not the project's
+            // of that name.
+            _ if self.lookup(&name).is_some_and(|var| var.local) => return,
             _ => self.classes.last().map(|class| class.name.clone()),
         };
+        // A data class's `copy`, which no source declares, gives a value;
+        // another class's of that name may not.
+        if name == "copy" && receiver.is_none() {
+            return;
+        }
         if self.index.void_call(&name, arguments, receiver.as_deref()) != Some(true) {
             return;
         }
@@ -8903,6 +8911,34 @@ fun long(b: Buffer, n: Int): Int = b.length + n
             .map(|mutant| mutant.start)
             .collect::<Vec<_>>();
         assert_eq!(compared, [(7, 16), (7, 16)]);
+    }
+
+    /// `!` negates a call with a type argument whole.
+    #[test]
+    fn a_kotlin_call_with_a_type_argument_is_negated_whole() {
+        let source = "package a\n\nfun f(x: Node): Boolean {\n    if (!x.has<A>() && !x.any<B> { it.on }) return true\n    return !x.c::class.has<C>()\n}\n";
+        let negated = enumerated("a/N.kt", source)
+            .into_iter()
+            .filter(|mutant| mutant.mutator == Mutator::NegateConditionals)
+            .map(|mutant| mutant.original)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            negated,
+            ["x.has<A>()", "x.any<B> { it.on }", "x.c::class.has<C>()"]
+        );
+    }
+
+    /// A call that gives a value, or runs a function held in a parameter, is
+    /// not the project's `Unit` function of the same name.
+    #[test]
+    fn a_kotlin_call_is_not_taken_for_a_unit_function_of_its_name() {
+        let source = "package a\n\nclass Task {\n    fun copy(n: Int) {}\n    fun execute(n: Int) {}\n}\n\nfun <R> f(task: Task, execute: (Int) -> R): R {\n    val moved = at().let { place -> place.copy(1) }\n    task.copy(2)\n    task.execute(3)\n    return use { execute(4) }\n}\n";
+        let removed = enumerated("a/T.kt", source)
+            .into_iter()
+            .filter(|mutant| mutant.mutator == Mutator::VoidMethodCall)
+            .map(|mutant| mutant.start.0)
+            .collect::<Vec<_>>();
+        assert_eq!(removed, [10, 11]);
     }
 
     /// Kotlin loggers PIT's filter knows: a property of an imported logger
