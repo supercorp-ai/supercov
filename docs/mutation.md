@@ -17,15 +17,18 @@ counts and verdicts can be compared with that tool's:
 | Rust | cargo-mutants 27.1.0 | Full, under `cargo test` (libtest and doctests) and cargo-nextest |
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
+| C# | Stryker.NET 5.2.0, its Standard level | Full, under xUnit, NUnit and MSTest, on .NET 5 and later |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
+| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
 On Windows, Python's and Ruby's mutants are listed and the weak report reads them, but
 the strong pass does not run them: their drivers fork the loaded suite, which
-Windows cannot, so each is counted "not run" under its runner.
+Windows cannot, so each is counted "not run" under its runner. C and C++ are not measured
+on Windows yet.
 
 ```sh supercov-example
 npx supercov mutants -- npm test
@@ -62,7 +65,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust, Go and Dart); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go, C# and Dart); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -613,9 +616,11 @@ no mutants shows none of this.
 | Rust | `cargo test` (libtest and doctests), cargo-nextest; wasm in Node, under WASI and in Chrome |
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
+| C# | xUnit 2, 3 and 4, NUnit, MSTest, with VSTest or Microsoft.Testing.Platform |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
+| C, C++ | GoogleTest, Catch2, doctest, Unity, `ctest`, any other test program |
 
 ### JavaScript and TypeScript
 
@@ -922,6 +927,21 @@ own.
 Limits: floating-point operations have no value probe. On Windows, the
 command's flags are read only from a `go test` the command names itself.
 
+### C#
+
+The project is compiled once with every mutant in it, each behind a switch,
+and one process runs its tests with one mutant after another, through xUnit's,
+NUnit's or MSTest's own runner. A mutant that a test fails on counts as killed
+only if that test passes without it. One in code that runs once, such as a
+static field's value, is tried with every test. `// Stryker disable` comments
+leave mutants out, as in Stryker.NET.
+
+Limits: tests have to run on .NET 5 or later, and a project built for several
+frameworks is tried on the newest one its tests have. Settings that a
+`.runsettings` file or the command gives the tests are not passed on. Where
+the tests of a web application cannot be set up twice in one process, a mutant
+often needs a process of its own, which takes longer.
+
 ### Ruby
 
 The pass runs once the suite has loaded: one fork of the loaded process per
@@ -994,6 +1014,38 @@ Limits: the Dart VM runs the tests, whatever `--platform` says, so tests that
 need a browser or a device have their mutants recorded `error`. Dart records
 no values during a measured run, so the weak report tells reached from
 not reached and no more.
+
+### C and C++
+
+The mutants are Mull's default ones, arithmetic (`a + b` to `a - b`),
+comparisons (`a < b` to `a <= b` and `a >= b`) and `++` to `--`, and five
+kinds Mull leaves off or does not have: `&&` to `||` and back, `+=` to `-=`, a
+removed unary `-`, a removed `!`, and a removed call whose result nobody uses
+(`docs/design/cpp-mutation.md`).
+
+One build holds every mutant, each behind a switch. It is the build that
+measured the run, so nothing is compiled again: each mutant runs in the test
+programs that reached it, with only the tests that did, and stops at the first
+that fails. It works with GCC as with Clang, and needs no change to a build
+file.
+
+- **A kill is checked**: it counts only if the same tests pass in the same
+  place without the mutant.
+- **A folder of its own**: several mutants run at once, each in a folder that
+  shows the project's files, so a file one leaves behind is not another's. A
+  program that fails there without a mutant runs in the copy itself, one
+  mutant at a time.
+- **Limits**: ten times the processor time the tests take, at least 200 ms,
+  past which the mutant is a `timeout`; and, on Linux, 4 GB of memory.
+- **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
+  `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
+  test runs whole.
+
+Limits: arithmetic between objects of a class, pointer minus integer and
+operators given as a macro's argument are not mutated, nor is what a macro's
+definition says, nor a global's initializer. C++98 sources have no mutant but
+removed `!` and calls. A mutant in code this build did not compile
+(`#ifdef _WIN32`) is not listed.
 
 ## Compared with the established tools
 
@@ -1265,6 +1317,108 @@ mutant has no test-unit or Cucumber integration; on ostruct 0.6.3 (test-unit,
 824 mutants run) and json_test_data 1.2.0 (Cucumber, 1,313, checked in eight
 shares, one a runner) every mutant the pass ran was run again by hand with
 the whole suite, with no disagreement.
+
+### Dart and Flutter, against mutant 0.1.0, dart_mutant 0.2.2 and mutation_test 1.8.1
+
+On GitHub's `ubuntu-latest` runners (4 CPUs, Dart 3.14.4 and Flutter 3.50.4),
+2026-12-26 and 27, every tool of a row on the same machine. The first time is a
+clean checkout, the second a run of one file after an edit to it. Supercov's
+includes its measured run:
+
+| Project | Supercov | mutant | mutant, `-j 4` | dart_mutant | mutation_test |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bloc | 20.7 / 14.4 s | 925.5 / 345.9 s | | 486.8 / 219.4 s | |
+| shelf | 14.4 / 7.3 s | 1,150.5 / 291.5 s | | | |
+| flutter_bloc | 36.6 / 19.7 s | 139.5 / 45.7 s | 117.7 / 41.3 s | | 718.3 / 173.6 s |
+| fl_chart, 3 files | 92.5 / 36.8 s | 374.4 / 87.1 s | 435.6 / 86.5 s | 717.8 / 160.5 s | |
+| dio, 3 files | 116.0 / 33.2 s | | | 318.2 / 67.4 s | |
+
+An empty cell was not measured on that machine. The tools make different
+mutants, so the times are for each tool's own set. Supercov follows mutant's
+rules, and these are the mutants both make:
+
+| Project | mutant's mutants | Joined | Same verdict | Invalid in mutant alone |
+| --- | ---: | ---: | ---: | ---: |
+| bloc | 101 | 99 | 98 | 1 |
+| shelf | 225 | 216 | 199 | 17 |
+| flutter_bloc | 91 | 83 | 83 | 0 |
+| fl_chart, 3 files | 242 | 237 | 237 | 0 |
+
+None is a soundness violation. A test catches each of the 18 in the last
+column; mutant could not load its wrapper around shelf's tests for those of
+shelf. The rest of mutant's are mostly return values and calls Supercov leaves
+out or changes differently.
+
+dart_mutant changes other things, so fewer of its mutants are the same change.
+Of bloc's 63 and dio's 56 every verdict agrees. Of fl_chart's 186, 178 agree,
+and `pie_chart_painter_test.dart` catches the other 8 here: dart_mutant was
+given the test file that belongs to each source file, as its plan is meant to
+be used, and that one belongs to another.
+
+### PHP, against Infection 0.35.16 and Pest
+
+On GitHub's `ubuntu-latest` runners (4 CPUs, PHP 8.5, PCOV for the other
+tools' coverage, 4 threads for each tool), 2026-12-27, medians of three rounds
+with the order of the tools turned each round
+(`.github/workflows/mutation-php.yml`). The times hold the measured run and
+every mutant:
+
+| Project | Joined | The same | Infection | Supercov | |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| guzzle/psr7 (PHPUnit) | 3,733 | 3,695 | 204.4 s | 82.1 s | 2.5x |
+| nikic/PHP-Parser (PHPUnit) | 6,514 | 6,493 | 372.7 s | 85.6 s | 4.4x |
+| laravel/pennant (PHPUnit) | 654 | 653 | 182.7 s | 72.5 s | 2.5x |
+
+| Project | `pest --mutate` | with `--parallel` | Supercov | |
+| --- | ---: | ---: | ---: | ---: |
+| spatie/period | 333.3 s | 133.4 s | 51.5 s | 2.6x |
+| nunomaduro/termwind | 230.8 s | 86.2 s | 23.3 s | 3.7x |
+
+The last column is how many times as long the other tool took, for Pest with
+`--parallel`. Pest makes a smaller set of mutants, and names none it caught, so
+its verdicts are not joined.
+
+Every mutant was also put into a plain copy of its project by hand, and the
+project's own command run with it. Supercov's verdict is the same in all but
+four of 12,980 places, and those four are explained in the
+[design record](design/php-mutation.md#validation). Infection's differ mostly
+because it runs only the tests whose `@covers` names the class: a mutant
+another test catches is `escaped`, as nearly all of psr7's 38 are. One of
+Pennant's is caught only with the tests in another order.
+
+sebastian/diff is not in the table. PHPUnit itself uses that package, and
+Infection let through 505 of 847 mutants there that fail the project's own
+command by hand, among them mutants of `Chunk` under `Chunk`'s own tests: what
+ran was not the mutated file. Supercov's verdicts there are those by hand. It
+took 40 minutes, since nearly 4,000 tests reach the innermost loop and a mutant
+that survives there runs them all.
+
+### C#, against Stryker.NET 5.2.0
+
+On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
+one after the other on one machine, Stryker.NET with as many tests at once as
+it was fastest with. Supercov's time is its measured run and the pass, builds
+included, the first time and then again:
+
+| Project | Mutants | Stryker.NET | Supercov, first / again |
+| --- | ---: | ---: | ---: |
+| GuardClauses (xUnit) | 225 | 81.2 s | 20.3 / 11.3 s |
+| MoreLINQ (NUnit) | 2,198 | 240.8 s | 89.9 / 70.2 s |
+| FluentValidation (xUnit) | 4,744 | 2,028.5 s | 115.6 / 105.4 s |
+| Polly.Core (xUnit) | 1,047 | 1,097.6 s | 196.5 / 178.5 s |
+| Serilog (xUnit) | 2,087 | 651.7 s | 301.1 / 287.3 s |
+
+Of the mutants both tools judged, GuardClauses' 225 and MoreLINQ's 2,091 got
+the same verdict from both, and so did 4,546 of FluentValidation's 4,553, 989
+of Polly's 990 and 1,921 of Serilog's 2,034. The others were written into the
+source, one at a time, and the project's own tests run on it. They gave
+Supercov's verdict on all but one, which does not compile when written out.
+Stryker.NET counts 112 of Serilog's as killed by a test that compares compiled
+code, which any mutant switch changes; five of FluentValidation's are in a file
+that its test project compiles into itself.
+
+Where the tests of a web application cannot be set up twice in one process,
+Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
 
 ## Cost, and turning it off
 

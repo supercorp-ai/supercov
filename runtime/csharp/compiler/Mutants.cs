@@ -22,6 +22,14 @@ sealed class Mutant
     /// <summary>Whether it is in what sets a type up, which runs once.</summary>
     public bool Static;
 
+    // In a build with switches: its number, how far out the choice is made (0 around an expression, 1 a statement, 2 a block),
+    // around what, and why it is not in the build.
+    public int Number, Level;
+    public SyntaxNode? Host;
+    public string? Dropped;
+
+    public bool Removes => Text is "{}" or ";";
+
     /// <summary>Whether it is in a query, which runs when what it finds is asked for and not where it is written.</summary>
     public bool Deferred => Node.Ancestors().TakeWhile(a => a is not (MemberDeclarationSyntax or AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)).Any(a => a is QueryExpressionSyntax);
 

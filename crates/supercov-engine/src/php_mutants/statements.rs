@@ -4,8 +4,8 @@
 use mago_span::HasSpan;
 use mago_syntax::ast::{
     Call, Clone, DoWhile, Expression, ExpressionStatement, For, Foreach, Hint, Instantiation,
-    Literal, Match, MatchArm, Method, Modifier, Node, Return, Statement, Switch, Throw, Try,
-    UnaryPrefixOperator, While,
+    Literal, Match, MatchArm, Method, Modifier, Node, PartialApplication, Return, Statement,
+    Switch, Throw, Try, UnaryPrefixOperator, While,
 };
 
 use super::tree::{function_name, is_single_operand, tight, tightness, variable_name};
@@ -149,7 +149,8 @@ impl<'ast, 'arena> Walker<'_, 'ast, 'arena> {
             return;
         }
         let nothing = match written {
-            Expression::Call(Call::Function(_)) => "FunctionCall",
+            Expression::Call(Call::Function(_))
+            | Expression::PartialApplication(PartialApplication::Function(_)) => "FunctionCall",
             Expression::Instantiation(Instantiation {
                 class:
                     Expression::Identifier(_)

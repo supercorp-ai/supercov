@@ -1,0 +1,1 @@
+- **Mutation testing for C and C++.** `supercov mutants -- ctest --test-dir build` changes your code one operator at a time and says which changes no test notices. All mutants go into one build, the one that measured the run, and each runs only the tests that reached it. It works with GCC and Clang, on Linux and macOS, without touching a build file.

@@ -22568,7 +22568,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.file_type@1",
             "fs.read@4",
             "fs.read_dir@5",
-            "fs.symlink_metadata@15",
+            "fs.symlink_metadata#python-evidence.read-evidence-directory-with.entry-metadata",
             "fs.open@5",
             "fs.read@10",
             "fs.read@6 => source-capture.capture.read",
@@ -38345,10 +38345,9 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
             &project.supercov(help).succeeds(),
             &[
                 "Usage: supercov mutants [options] [-- <test command>]",
-                // Every language with mutants is named, with its tool, and
-                // the ones in preview say so.
+                // Every language with mutants is named, with its tool.
                 "StrykerJS",
-                "in preview",
+                "Mull for C and C++",
                 "mutmut",
                 "cargo-mutants",
                 "Gremlins",
@@ -38372,18 +38371,15 @@ fn mutants_test_names_each_mistake_in_its_options_before_it_reads_a_run() {
     contains_all(
         &weak_help,
         &[
-            "in preview",
             "cargo-mutants",
             "PIT for\nJava and Kotlin",
             "Gremlins",
-            "mutant for Ruby",
+            "mutant\nfor Ruby",
         ],
     );
     let overview = project.supercov(&["--help"]).succeeds();
     assert!(
-        overview.contains(
-            "Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview)"
-        ),
+        overview.contains("Test the tests with mutants (every language but C#):"),
         "{overview}"
     );
 
