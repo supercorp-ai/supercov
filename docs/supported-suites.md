@@ -33,7 +33,7 @@ npx supercov -- ctest --test-dir build
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
 | C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
-| C and C++ | Available | `npx supercov -- ctest --test-dir build` | Not yet |
+| C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
 | Zig | Coming soon | — | — |
 
 The npm-distributed CLI requires Node.js 22 or newer for every language.
@@ -43,9 +43,9 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go,
-Ruby, PHP and Dart are fully supported (Python's and Ruby's strong pass on Linux and
-macOS), each validated against its tool on public projects. The
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
+PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
+C++ on Linux and macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
@@ -1251,12 +1251,12 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Not yet |
-| Catch2 2 and 3 | Exact per test case; its sections count together | — | Not yet |
-| doctest 2.4 or newer | Exact per test case; its subcases count together | — | Not yet |
-| Unity | Exact per test | — | Not yet |
-| Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Not yet |
-| Any other program your command runs | Exact per program | — | Not yet |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Yes |
+| Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
+| doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
+| Unity | Exact per test | — | Yes |
+| Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
+| Any other program your command runs | Exact per program | — | Yes |
 
 Linux and macOS. Windows is not supported yet.
 
@@ -1300,3 +1300,6 @@ A few places allow no probe, and the run names each:
 Not measured yet: C++20 modules, builds that call a compiler by its full path
 from a hand-written makefile, and builds by Bazel, Meson or MSBuild. A test
 that compares the text of your source files sees the probes.
+
+`supercov mutants -- ctest --test-dir build` runs Mull's mutants, and a few
+more, in the programs that run built. See [Mutation testing](mutation.md#c-and-c).

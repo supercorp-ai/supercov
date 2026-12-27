@@ -11,7 +11,7 @@ SCENARIO_TEST(inside)
 
 SCENARIO_TEST(total)
 {
-    const int numbers[] = {1, 13, 2};
+    const int numbers[] = {1, 13, 2, 40};
     SAME(total_of(numbers, 3), 3);
 }
 
