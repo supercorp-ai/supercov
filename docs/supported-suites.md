@@ -970,6 +970,13 @@ with its line and why it was left alone. A source file the parser cannot read
 is declared there too, so a hole in the denominator stays visible after the
 build log is gone.
 
+Where the build stops at a compile error in a file that holds Supercov's
+probes, it runs again with that file as you wrote it. If that was why, the run
+goes on without the file, names it, and declares it in the same way; an error of
+your own is there again, and the run fails as your build does. On Windows, a run
+on a terminal does not see the build's errors and fails as before: redirect its
+output, as CI does.
+
 ```sh
 npx supercov -- mvn test
 npx supercov -- ./gradlew test
