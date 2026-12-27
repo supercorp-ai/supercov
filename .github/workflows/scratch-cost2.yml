@@ -1,0 +1,23 @@
+name: scratch cost of a repository around a package, round by round
+on:
+  push:
+    branches: [scratch/cost2]
+concurrency: { group: scratch-cost2, cancel-in-progress: true }
+permissions: { actions: read, contents: read }
+jobs:
+  cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "cost-*", path: out, merge-multiple: true, run-id: 52025274198, github-token: "${{ github.token }}" }
+      - run: |
+          set +e
+          which strace || (sudo apt-get update -q && sudo apt-get install -y -q strace) > /dev/null 2>&1
+          chmod +x out/base out/new
+          mkdir -p $RUNNER_TEMP/w
+          TRACED="hoisted0 pnpm0 pnpm3" python3 -I st/cost.py $RUNNER_TEMP/w 11 base=$GITHUB_WORKSPACE/out/base new=$GITHUB_WORKSPACE/out/new
