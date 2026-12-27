@@ -32,7 +32,7 @@ npx supercov -- swift test
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
-| C# | Available | `npx supercov -- dotnet test` | Not yet |
+| C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
 | Swift | Available | `npx supercov -- swift test` | Muter 17's mutants |
@@ -1107,10 +1107,10 @@ npx supercov mutants -- vendor/bin/phpunit
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Not yet |
-| NUnit 3 to 5 | Exact per test, each case its own | — | Not yet |
-| MSTest 2 to 4 | Exact per test, each row of data its own | — | Not yet |
-| TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
+| xUnit 2, 3 and 4 | Exact per test, each row of a theory its own | .NET 8 SDK or newer | Yes, on .NET 5 or later |
+| NUnit 3 to 5 | Exact per test, each case its own | — | Yes, on .NET 5 or later |
+| MSTest 2 to 4 | Exact per test, each row of data its own | — | Yes, on .NET 5 or later |
+| TUnit, another framework, or a program of your own | Aggregate: its coverage counts run-wide | — | No |
 
 Supercov runs your own command in an isolated copy of the project, and
 compiles the C# there in the compiler's place: the same sources and options,

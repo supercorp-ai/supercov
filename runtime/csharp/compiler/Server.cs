@@ -26,12 +26,20 @@ static class Server
         return 0;
     }
 
-    /// <summary>A project to compile, or `mutants` and where to list those of one that was.</summary>
+    /// <summary>
+    /// A project to compile, whose request starts with a directory; or `mutants` and where to list those of one that was; or
+    /// `switch`, and what one is to be compiled with them by.
+    /// </summary>
     static (int, string) Work(string home, string copy, List<string> parts)
     {
-        if (parts[0] != "mutants") return new Compile(home, copy, parts).Run();
-        var project = new Compile(home, copy, parts[2..]);
-        return project.Try(() => project.List(parts[1]));
+        var own = parts[0] switch { "mutants" => 2, "switch" => 5, _ => 0 };
+        var project = new Compile(home, copy, parts[own..]);
+        return own switch
+        {
+            2 => project.Try(() => project.List(parts[1])),
+            5 => project.Try(() => project.Switch(parts[1], parts[2], parts[3], parts[4])),
+            _ => project.Run(),
+        };
     }
 
     /// <summary>With room for code nested as deep as generated code is.</summary>

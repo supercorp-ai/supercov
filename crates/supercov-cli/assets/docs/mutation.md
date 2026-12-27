@@ -17,6 +17,7 @@ counts and verdicts can be compared with that tool's:
 | Rust | cargo-mutants 27.1.0 | Full, under `cargo test` (libtest and doctests) and cargo-nextest |
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
+| C# | Stryker.NET 5.2.0, its Standard level | Full, under xUnit, NUnit and MSTest, on .NET 5 and later |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
@@ -66,7 +67,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust, Go, Dart and Swift); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go, C#, Dart and Swift); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -617,6 +618,7 @@ no mutants shows none of this.
 | Rust | `cargo test` (libtest and doctests), cargo-nextest; wasm in Node, under WASI and in Chrome |
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
+| C# | xUnit 2, 3 and 4, NUnit, MSTest, with VSTest or Microsoft.Testing.Platform |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 | PHP | PHPUnit 8 to 13, Pest, ParaTest, `php artisan test` |
 | Dart | `dart test`, `flutter test` |
@@ -927,6 +929,21 @@ own.
 
 Limits: floating-point operations have no value probe. On Windows, the
 command's flags are read only from a `go test` the command names itself.
+
+### C#
+
+The project is compiled once with every mutant in it, each behind a switch,
+and one process runs its tests with one mutant after another, through xUnit's,
+NUnit's or MSTest's own runner. A mutant that a test fails on counts as killed
+only if that test passes without it. One in code that runs once, such as a
+static field's value, is tried with every test. `// Stryker disable` comments
+leave mutants out, as in Stryker.NET.
+
+Limits: tests have to run on .NET 5 or later, and a project built for several
+frameworks is tried on the newest one its tests have. Settings that a
+`.runsettings` file or the command gives the tests are not passed on. Where
+the tests of a web application cannot be set up twice in one process, a mutant
+often needs a process of its own, which takes longer.
 
 ### Ruby
 
@@ -1414,6 +1431,33 @@ command by hand, among them mutants of `Chunk` under `Chunk`'s own tests: what
 ran was not the mutated file. Supercov's verdicts there are those by hand. It
 took 40 minutes, since nearly 4,000 tests reach the innermost loop and a mutant
 that survives there runs them all.
+
+### C#, against Stryker.NET 5.2.0
+
+On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
+one after the other on one machine, Stryker.NET with as many tests at once as
+it was fastest with. Supercov's time is its measured run and the pass, builds
+included, the first time and then again:
+
+| Project | Mutants | Stryker.NET | Supercov, first / again |
+| --- | ---: | ---: | ---: |
+| GuardClauses (xUnit) | 225 | 81.2 s | 20.3 / 11.3 s |
+| MoreLINQ (NUnit) | 2,198 | 240.8 s | 89.9 / 70.2 s |
+| FluentValidation (xUnit) | 4,744 | 2,028.5 s | 115.6 / 105.4 s |
+| Polly.Core (xUnit) | 1,047 | 1,097.6 s | 196.5 / 178.5 s |
+| Serilog (xUnit) | 2,087 | 651.7 s | 301.1 / 287.3 s |
+
+Of the mutants both tools judged, GuardClauses' 225 and MoreLINQ's 2,091 got
+the same verdict from both, and so did 4,546 of FluentValidation's 4,553, 989
+of Polly's 990 and 1,921 of Serilog's 2,034. The others were written into the
+source, one at a time, and the project's own tests run on it. They gave
+Supercov's verdict on all but one, which does not compile when written out.
+Stryker.NET counts 112 of Serilog's as killed by a test that compares compiled
+code, which any mutant switch changes; five of FluentValidation's are in a file
+that its test project compiles into itself.
+
+Where the tests of a web application cannot be set up twice in one process,
+Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
 
 ## Cost, and turning it off
 

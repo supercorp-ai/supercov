@@ -37,6 +37,8 @@ namespace Supercov
     {
         /// <summary>Where this process writes what it measured; null where nobody asked.</summary>
         static readonly string Folder = Environment.GetEnvironmentVariable("SUPERCOV_CSHARP_RUN");
+        /// <summary>Who is told of each test instead, in a process that runs the tests with mutants in the code.</summary>
+        public static Action<string[], int, double, long, int[]> Sink;
         static readonly int Size = Probes();
         static readonly Holder Outside = Watched();
         static readonly AsyncLocal<Holder> Flow = new AsyncLocal<Holder>(Changed);
@@ -54,6 +56,8 @@ namespace Supercov
         /// </summary>
         static int Probes()
         {
+            int mutants;
+            if (int.TryParse(Environment.GetEnvironmentVariable("SUPERCOV_CSHARP_MUTANTS"), out mutants)) return mutants + 1;
             var copy = Environment.GetEnvironmentVariable("SUPERCOV_CSHARP_COPY");
             if (Folder != null && copy != null)
             {
@@ -78,7 +82,7 @@ namespace Supercov
 
         static void Changed(AsyncLocalValueChangedArgs<Holder> change) { here = change.CurrentValue; }
 
-        static byte[] Fresh() { return Folder == null ? Outside.Hits : new byte[Size]; }
+        static byte[] Fresh() { return Folder == null && Sink == null ? Outside.Hits : new byte[Size]; }
 
         // ---- probes
 
@@ -111,6 +115,56 @@ namespace Supercov
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static T W<T>(int id, int started, T value, bool ran, byte[] own) { if (!ran) own[id + 1] = 1; return value; }
+
+        // ---- mutants: each is behind `M(its number)`, and one is active, or none, or all are noted as they are reached
+
+        /// <summary>The number of the active mutant, 0 for none, or -1 to note each that is reached as a probe is.</summary>
+        public static int Active;
+        /// <summary>How often loops may turn in one test, and how often they still may in this one.</summary>
+        public static long Limit = long.MaxValue;
+        static long turns = long.MaxValue;
+        /// <summary>Whether a test ran out of turns.</summary>
+        public static bool Spent;
+
+        /// <summary>Above zero, a type is being set up on this thread.</summary>
+        [ThreadStatic] static int once;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool M(int id)
+        {
+            var active = Active;
+            return active >= 0 ? active == id : Note(id);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool Note(int id)
+        {
+            // What sets a type up runs once, for whichever test comes first, and is every test's.
+            if (once > 0) Outside.Hits[id] = 1;
+            (here ?? Outside).Hits[id] = 1;
+            return false;
+        }
+
+        /// <summary>Each turn of a loop: a mutant may have made it endless.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void L() { if (--turns < 0) Stop(); }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void Stop()
+        {
+            Spent = true;
+            throw new TurnsSpent();
+        }
+
+        /// <summary>Each call of a function: one that never ends fails its test, and not the process.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void F() { RuntimeHelpers.EnsureSufficientExecutionStack(); }
+
+        // What sets a type up: `Out(In(), value)`, or between `In()` and `Out()`.
+
+        public static int In() { once++; return 0; }
+        public static T Out<T>(int started, T value) { once--; return value; }
+        public static void Out() { once--; }
 
         // ---- tests, as a framework's hook tells of them
 
@@ -153,6 +207,7 @@ namespace Supercov
             var group = Flow.Value;
             // A new array for each: work a test left behind may still write to the one before.
             var hits = Fresh();
+            turns = Limit;
             if (own || group == null) Flow.Value = new Holder { Hits = hits, Name = group == null ? "" : group.Name };
             else
             {
@@ -217,6 +272,7 @@ namespace Supercov
 
         static void Write(byte kind, string[] names, byte status, double seconds, byte[] hits)
         {
+            if (Sink != null) { Tell(kind, names, status, seconds, hits); return; }
             if (Folder == null) return;
             var id = Array.IndexOf(hits, (byte)1);
             if (id < 0 && kind != (byte)'T') return;
@@ -263,6 +319,23 @@ namespace Supercov
             }
         }
 
+        static void Tell(byte kind, string[] names, byte status, double seconds, byte[] hits)
+        {
+            var sink = Sink;
+            var spent = Limit - turns;
+            var reached = new List<int>();
+            for (var id = Array.IndexOf(hits, (byte)1); id >= 0; id = Array.IndexOf(hits, (byte)1, id + 1))
+            {
+                hits[id] = 0;
+                reached.Add(id);
+            }
+            lock (Gate)
+            {
+                if (kind != (byte)'O') Kept.GetValue(hits, Keep);
+                if (sink != null) sink(names, status, seconds, spent, reached.ToArray());
+            }
+        }
+
         static void Number(byte[] into, int at, int number)
         {
             for (var i = 0; i < 4; i++) into[at + i] = (byte)(number >> (8 * i));
@@ -275,6 +348,12 @@ namespace Supercov
             Array.Copy(frame, 0, larger, 0, at);
             return larger;
         }
+    }
+
+    /// <summary>What a loop that a mutant made endless is stopped with.</summary>
+    public sealed class TurnsSpent : Exception
+    {
+        public TurnsSpent() : base("SUPERCOV_MUTANT_TIMEOUT: a loop turned far more often than without the mutant") { }
     }
 }
 

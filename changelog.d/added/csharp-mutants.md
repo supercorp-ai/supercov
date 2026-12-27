@@ -1,1 +1,1 @@
-- **C#: the mutants of a run.** `supercov runs latest mutants` lists the changes that Stryker.NET 5.2.0 would make to what a C# run measured, with no build, and says which of them no test reached. `// Stryker disable` comments count. Running the tests against them is not there yet.
+- **C#: the mutants of a run.** `supercov runs latest mutants` lists the changes that Stryker.NET 5.2.0 would make to what a C# run measured, with no build, and says which of them no test reached. `// Stryker disable` comments count.
