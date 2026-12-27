@@ -186,7 +186,7 @@ impl Tree {
 }
 
 /// `path` and each directory it is in, the root (an empty path) last.
-fn upwards(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn upwards(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |at| {
         (!at.is_empty()).then(|| at.rsplit_once('/').map_or("", |(outer, _)| outer))
     })
@@ -713,6 +713,7 @@ pub(crate) fn loading(workspace: &Path, file: &str) -> String {
          elseif(\\is_file(__DIR__.'{beside}'))require __DIR__.'{beside}';\
          else eval('final class PHPUnit_Supercov{{\
          public static $h=[];public static $w=[];\
+         public static $m=0;public static $n=\\PHP_INT_MAX;\
          static function f($a,$b,$c,&$d){{return $a;}}\
          static function m($a,$b,$c,&$d){{return $a;}}\
          static function watch(){{}}\
