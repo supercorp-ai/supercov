@@ -828,6 +828,65 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
     assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
 }
 
+/// What Automake runs is a test each: a script by what it returns, whatever
+/// its programs write and whoever reads it, as only `test-driver` knows.
+#[cfg(unix)]
+#[test]
+fn a_test_of_automake_is_one_and_judges_its_mutants() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-automake",
+        &[
+            (
+                "Makefile",
+                "check: tool\n\tcd tests && for t in said.sh kept.sh skipped.sh; do \\\n\t  sh ../config/test-driver \\\n\t    --test-name $$t --log-file $$t.log --trs-file $$t.trs --color-tests no -- ./$$t; \\\n\tdone; ! grep FAIL *.trs\ntool: src/w.c src/main.c\n\t$(CC) -o $@ $^\n.PHONY: check\n",
+            ),
+            (
+                "config/test-driver",
+                "log=$4 trs=$6\nshift 9\n\"$@\" > $log 2>&1\ncase $? in 0) r=PASS;; 77) r=SKIP;; *) r=FAIL;; esac\necho \":test-result: $r\" > $trs\n",
+            ),
+            (
+                "src/w.c",
+                "int two(int n) { return n == 2; }\nint more(int n) { return n > 2; }\n",
+            ),
+            (
+                "src/main.c",
+                "#include <stdio.h>\n#include <stdlib.h>\nint two(int);\nint more(int);\nint main(int count, char **words) {\n  int n = atoi(words[1]);\n  (void)count;\n  puts(two(n) ? \"two\" : more(n) ? \"more\" : \"less\");\n  return 0;\n}\n",
+            ),
+            (
+                "tests/said.sh",
+                "#!/bin/sh\ntest \"$(../tool 2)\" = two && ../tool 1 | grep less\n",
+            ),
+            (
+                "tests/kept.sh",
+                "#!/bin/sh\n../tool 3 > kept.txt\ngrep more kept.txt\n",
+            ),
+            ("tests/skipped.sh", "#!/bin/sh\n../tool 5\nexit 77\n"),
+        ],
+    );
+    for script in ["said.sh", "kept.sh", "skipped.sh"] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(project.root.join("tests").join(script), mode).unwrap();
+    }
+    let ran = project.supercov(&["mutants", "--file", "src/w.c", "--", "make", "check"]);
+    contains_all(&ran.stderr(), &["3 test(s) across 2 source file(s)"]);
+    let said = verdicts(&project);
+    let expected = [
+        "src/main.c:8 puts(two(n) ? \"two\" : more(n) ? \"more\" : \"less\") -> removed: not run",
+        "src/w.c:1 n == 2 -> n != 2: killed",
+        "src/w.c:2 n > 2 -> n <= 2: killed",
+        "src/w.c:2 n > 2 -> n >= 2: survived",
+    ];
+    assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
+    let found = project.supercov(&["runs", "latest", "line", "src/w.c:1"]);
+    contains_all(
+        &found.stdout(),
+        &["tests/said.sh", "tests/kept.sh", "tests/skipped.sh"],
+    );
+}
+
 /// A pass that cannot read its plan or write what it found, or whose build
 /// fails, says so; what it only tidies up may fail.
 #[test]

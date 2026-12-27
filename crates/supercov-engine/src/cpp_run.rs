@@ -15,7 +15,7 @@ use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recor
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
     CppRecorded, Declared, Naming, changes, cpp_coverage_model, cpp_declaration, credit, declared,
-    everything, listed, name_kinds, read_processes,
+    everything, listed, name_kinds, of_automake, read_processes,
 };
 use crate::cpp_manifest::{Measured, compiled, measure};
 use crate::cpp_mutants::{BuiltMutants, of_the_build};
@@ -532,6 +532,7 @@ impl InCopy<'_> {
                 tests.extend(ran);
             }
         }
+        tests.extend(of_automake(&processes, &workspace));
         let ran = everything(&processes);
         let dropped = state.json::<Dropped>(DROPPED);
         let compiled = compiled(&state);

@@ -1022,7 +1022,9 @@ file.
   memory.
 - **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
   `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
-  test runs whole.
+  test runs whole. So does a script of Automake's `TESTS`. Elsewhere, a program
+  whose output something else reads has its mutants judged by your whole
+  command.
 
 Limits: arithmetic between objects of a class, pointer minus integer and
 operators given as a macro's argument are not mutated, nor is what a macro's

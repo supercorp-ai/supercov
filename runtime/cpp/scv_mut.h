@@ -112,9 +112,6 @@ extern int __scv_fcntl(int, int, ...) __SCV_NAMED("fcntl");
 extern long __scv_lseek(int, long, int) __SCV_NAMED("lseek");
 extern int __scv_isatty(int) __SCV_NAMED("isatty");
 #endif
-#ifdef __linux__
-extern long __scv_readlink(const char *, char *, unsigned long) __SCV_NAMED("readlink");
-#endif
 
 /* Which mutant is on, by its number, and where to say what runs. */
 __SCV_SHARED void __scv_switch(void) {

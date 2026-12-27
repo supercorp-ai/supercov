@@ -1280,6 +1280,7 @@ and include the exact command and runner output when opening an issue.
 | CppUTest 3.8 or newer | Exact per test | — | Yes |
 | Unity | Exact per test | — | Yes |
 | Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Yes |
+| Any other program, or a script, that Automake's `make check` runs | Exact per test of `TESTS` | Automake 1.12 or newer | Yes |
 | Any other program your command runs | Exact per program | — | Yes |
 
 A program of Qt Test, CppUnit, cmocka, Criterion or Check is one test, or as
@@ -1309,6 +1310,9 @@ How the copy is built depends on your command:
 - A command that builds by itself (`make test`, `cmake -B build && …`) does so
   in the copy. The compiler it calls, `cc`, `g++-14`, `clang++` or what `CC`
   and `CXX` name, is called through Supercov.
+- With Autotools, `make check` goes on from what your own build made, in the
+  source directory or one beside it, and does not run `configure` again.
+  `./configure && make check` as one command works too.
 - What CMake's `FetchContent` has downloaded is used again and not measured.
 
 A second run compiles only what changed since the last.

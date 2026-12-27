@@ -111,6 +111,12 @@ extern int __scv_getpid(void) __SCV_NAMED("getpid");
 extern int __scv_getppid(void) __SCV_NAMED("getppid");
 extern int __scv_clock(int, void *) __SCV_NAMED("clock_gettime");
 extern char *__scv_getcwd(char *, unsigned long) __SCV_NAMED("getcwd");
+extern long __scv_readlink(const char *, char *, unsigned long) __SCV_NAMED("readlink");
+#ifdef __APPLE__
+extern int __scv_munmap(void *, unsigned long) __SCV_NAMED("munmap");
+extern int __scv_sysctl(int *, unsigned, void *, unsigned long *, void *, unsigned long) __SCV_NAMED("sysctl");
+extern int __scv_pidinfo(int, int, __scv_wide, void *, int) __SCV_NAMED("proc_pidinfo");
+#endif
 
 __SCV_SHARED __scv_wide __scv_now(int clock) {
     long t[2];
@@ -196,7 +202,8 @@ extern void __scv_settled(char);
 #endif
 
 #ifdef __linux__
-/* The command lines of what started this process: a test may be a script. */
+/* The command lines of what started this process, each with where it runs: a
+   test may be a script. */
 __SCV_SHARED void __scv_ancestors(void) {
     char path[64], text[4096];
     int pid = __scv_getppid(), depth, file;
@@ -216,6 +223,11 @@ __SCV_SHARED void __scv_ancestors(void) {
         if (length < 0) return;
         __scv_flush(2, text, (unsigned)length);
         at = to;
+        for (prefix = "/cwd"; *prefix;) path[at++] = *prefix++;
+        path[at] = 0;
+        length = __scv_readlink(path, text, sizeof text);
+        __scv_flush(13, text, length > 0 ? (unsigned)length : 0);
+        at = to;
         for (prefix = "/stat"; *prefix;) path[at++] = *prefix++;
         path[at] = 0;
         file = __scv_open(path, 0x80000);
@@ -229,6 +241,32 @@ __SCV_SHARED void __scv_ancestors(void) {
             pid = pid * 10 + (text[length] - '0');
         }
     }
+}
+#elif defined(__APPLE__)
+__SCV_SHARED void __scv_ancestors(void) {
+    /* What a process may be given, which is told whole or not at all. */
+    const unsigned long most = 1 << 20;
+    char *text = (char *)__scv_mmap(0, most, 3, 0x1002, -1, 0);
+    char place[2352];
+    int pid = __scv_getppid(), depth;
+    if ((long)text == -1) return;
+    for (depth = 0; depth < 12 && pid > 1; depth++) {
+        int of[3] = {1, 49, 0}, count;
+        unsigned long length = most, at = sizeof count, from;
+        of[2] = pid;
+        if (__scv_sysctl(of, 3, text, &length, 0, 0) || length < at) break;
+        count = *(int *)(void *)text;
+        /* The program's path and what fills up its last word come first. */
+        while (at < length && text[at]) at++;
+        while (at < length && !text[at]) at++;
+        for (from = at; at < length && count > 0; at++) count -= !text[at];
+        __scv_flush(2, text + from, at - from < 4096 ? (unsigned)(at - from) : 4096);
+        at = __scv_pidinfo(pid, 9, 0, place, sizeof place) > 0 ? 152 : 0;
+        __scv_flush(13, place + 152, at ? __scv_length(place + 152) : 0);
+        if (__scv_pidinfo(pid, 13, 0, place, 64) <= 0) break;
+        pid = ((int *)(void *)place)[1];
+    }
+    __scv_munmap(text, most);
 }
 #endif
 
@@ -401,8 +439,10 @@ __attribute__((weak, visibility("default"), __SCV_FIRST(constructor))) void __sc
 #ifdef __SCV_MUTANTS
     __scv_again(environment);
 #endif
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     __scv_ancestors();
+#endif
+#ifdef __linux__
     if (__scv_on_exit) __scv_on_exit(__scv_exits, 0);
 #endif
 }
