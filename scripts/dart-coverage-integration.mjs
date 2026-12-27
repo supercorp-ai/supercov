@@ -192,7 +192,7 @@ function dart() {
 
   // What runs in a program or an isolate that a test starts is that test's.
   measured(project, ['dart', 'test', 'suites/processes_test.dart']);
-  assert.deepEqual(outcomes(project), { passed: 3, failed: 0, skipped: 0 });
+  assert.deepEqual(outcomes(project), { passed: 4, failed: 0, skipped: 0 });
   assert.deepEqual(testsOf(project, 'bin/greet.dart:4'), ['a program of the project']);
   assert.deepEqual(testsOf(project, 'lib/shapes.dart:22'), ['an isolate']);
   assert.deepEqual(testsOf(project, 'lib/greeting.dart:6'), ['here']);

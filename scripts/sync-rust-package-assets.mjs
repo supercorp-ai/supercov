@@ -182,6 +182,7 @@ const mappings = [
   ...runtimeFiles("dart", [
     "attach.dart",
     "engines.dart",
+    "hybrid.dart",
     "mutants.dart",
     "record.dart",
     "record_none.dart",

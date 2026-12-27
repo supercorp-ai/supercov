@@ -33,6 +33,9 @@ class TestFile {
   final Function? wrap;
 }
 
+/// What the tests of a file ask the program that runs them on, if they can.
+Object Function(String path)? channel;
+
 /// Runs the tests of one job and reports how they came out. [tell] gets a port
 /// first: each time it is asked, it checks whether the tests still do anything.
 void work(List<TestFile> files, Json job, bool engine, void Function(Object) tell, void Function(Json) done) {
@@ -218,7 +221,10 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
         () => Invoker.guard(() async {
               passed = await walk(suite.group, const []);
             }),
-        zoneValues: {#test.declarer: declarer});
+        zoneValues: {
+          #test.declarer: declarer,
+          if (channel != null) #test.runner.test_channel: channel!(file.path),
+        });
     // A test can still fail after it ended.
     for (final live in lives) {
       if (passed && live.state.result.isFailing) {

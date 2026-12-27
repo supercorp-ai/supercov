@@ -28,10 +28,14 @@ use crate::strong_driver::StrongPass;
 use crate::strong_plan::Verdict;
 use crate::workspace::file_url;
 
-const RUNTIME: [(&str, &str); 3] = [
+const RUNTIME: [(&str, &str); 4] = [
     (
         "engines.dart",
         include_str!("../runtime-assets/dart/engines.dart"),
+    ),
+    (
+        "hybrid.dart",
+        include_str!("../runtime-assets/dart/hybrid.dart"),
     ),
     (
         "mutants.dart",
@@ -507,14 +511,24 @@ impl Pass<'_> {
 }
 
 /// The source of the program that holds `files`, each with the file that wraps
-/// the tests of its folder, if there is one.
-fn main_of(runtime: &Path, flutter: bool, files: &[(PathBuf, Option<PathBuf>)]) -> String {
+/// the tests of its folder, if there is one. `hybrid` says whether the tests
+/// can ask for servers.
+fn main_of(
+    runtime: &Path,
+    (flutter, hybrid): (bool, bool),
+    files: &[(PathBuf, Option<PathBuf>)],
+) -> String {
     let import =
         |path: &Path, name: &str| format!("import {} as {name};\n", dart_string(&file_url(path)));
     let mut text = String::from("// @dart=3.0\n");
     text += &import(&runtime.join("runner.dart"), "r");
     if flutter {
         text += &import(&runtime.join("engines.dart"), "e");
+    }
+    let mut first = "";
+    if hybrid {
+        text += &import(&runtime.join("hybrid.dart"), "h");
+        first = "  r.channel = h.channel;\n";
     }
     let mut listed = String::new();
     for (number, (file, wrap)) in files.iter().enumerate() {
@@ -527,7 +541,7 @@ fn main_of(runtime: &Path, flutter: bool, files: &[(PathBuf, Option<PathBuf>)]) 
         }
         listed += "),\n";
     }
-    text += &format!("\nList<r.TestFile> files() => [\n{listed}];\n\n");
+    text += &format!("\nList<r.TestFile> files() {{\n{first}  return [\n{listed}  ];\n}}\n\n");
     text += if flutter {
         "@pragma('vm:entry-point')\nvoid child() => e.child(files());\n\nvoid main() => e.run(files());\n"
     } else {
@@ -586,10 +600,16 @@ impl<'a> Pass<'a> {
             let wrap = wraps.find(|wrap| flutter && wrap.is_file());
             (self.workspace.join(file), wrap)
         });
+        let known = configuration["packages"].as_array();
+        let has = |name: &str| known.into_iter().flatten().any(|at| at["name"] == name);
+        let hybrid = !flutter
+            && ["async", "stream_channel", "test_core"]
+                .into_iter()
+                .all(has);
         let main = work.join("main.dart");
         let text = main_of(
             &self.work.join("runtime"),
-            flutter,
+            (flutter, hybrid),
             &wrapped.collect::<Vec<_>>(),
         );
         // fault-site: dart-strong.build.write-main
