@@ -150,6 +150,10 @@ Where the time goes:
 | The same, written out by the measured process | Ruby 3.4+ refuses to write out what it compiles with Coverage on, and the program's `Warning.warn` had to be watched | Dropped for a program of its own after the tests |
 | Decisions recorded once per test, no allocation per condition (#367) | rack 2.25× → 1.98× | Kept |
 | Batch decision records | A test whose process ended mid-test lost its decisions | Dropped (inexact) |
+| A probe reads its slot of an array (`P0[3] \|\| (P0[3] = $hits << 3; true)`) where it stored into a Hash each time; one binary record a phase, its numbers packed by Ruby in C; an open evaluation as one integer | The test process of i18n above a plain one: 2,625 → 1,626 million instructions, its evidence 4.4 → 2.5 MB. On Linux after an edit, 15 paired rounds: i18n 1.28 → 1.12 s, liquid 0.94 → 0.91, money 0.43 → 0.42. Every answer and every record of the evidence the same | Kept |
+| The same through a method (projects that start a Ractor), finding the block and the slot of a number there | csv 0.83 → 0.93 s: test-unit loads power_assert, which redefines `>>`, `&` and `[]`, so each of the four operators cost a call | One Hash read instead: 10% fewer instructions than before |
+| A file's numbers start at a multiple of 16,384, by its length in steps of 1 KB | One edit had moved the numbers of every file after it, so 44 of i18n's 46 kept files were compiled again | Kept |
+| The recorder itself loaded as Ruby compiled it | 2.5 ms of a process | Not done |
 
 ### Python
 

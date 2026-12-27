@@ -649,6 +649,27 @@ mod tests {
         );
     }
 
+    /// What Ruby compiled of a file is kept with the numbers put into it.
+    #[test]
+    fn an_edit_leaves_the_numbers_of_the_files_after_it() {
+        let root = fixture("numbers");
+        write(&root, "lib/a.rb", "def a(x)\n  x ? 1 : 2\nend\n");
+        write(&root, "lib/b.rb", "def b = 1\n");
+        let numbers = || {
+            let plan = prepare_ruby_project(&root, None).unwrap().plan;
+            plan.files["lib/b.rb"].probe_keys
+        };
+        let before = numbers();
+        assert_eq!(before[0], crate::ruby_probes::RUBY_BLOCK);
+        write(
+            &root,
+            "lib/a.rb",
+            "def a(x)\n  x ? 1 : 2\nend\n\ndef added = 3\n",
+        );
+        assert_eq!(numbers(), before);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn separates_sources_tests_and_tooling() {
         let root = fixture("discover");
