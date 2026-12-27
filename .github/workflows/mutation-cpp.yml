@@ -2,7 +2,7 @@ name: C and C++ mutation validation
 
 # Mull 0.40.0 with Clang 22 against Supercov with Clang 22 and GCC 15, on the
 # public projects of benchmarks/mutation-cpp/compare.py: one project per
-# runner, the tools in turns.
+# runner, the tools in turns, each from a checkout to its last verdict.
 
 on:
   push:
