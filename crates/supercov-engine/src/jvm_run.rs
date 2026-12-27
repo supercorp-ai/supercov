@@ -2345,6 +2345,7 @@ fn instrument_workspace(
                     .join("target/test-classes")
                     .join(FILTER_SERVICES_FILE),
             );
+            // fault-site: jvm-run.instrument-workspace.services
             write(
                 &resources.join(SERVICES_FILE),
                 &format!("{LISTENER_CLASS}\n"),
@@ -5549,6 +5550,11 @@ mod tests {
             "import io.kotest.core.spec.style.StringSpec\n\nclass ApiTest : StringSpec({})\n";
         for (named, test, vintage) in [
             ("io.kotest:kotest-assertions-core:5.9.1", &*asserted, true),
+            (
+                "junit:junit:4.13.2\")\n    testImplementation(\"io.kotest:kotest-assertions-core:5.9.1",
+                &*asserted,
+                true,
+            ),
             ("io.kotest:kotest-runner-junit5:5.9.1", spec, false),
             (
                 "junit:junit:4.13.2\")\n    testImplementation(\"io.kotest:kotest:4.0",
@@ -6329,6 +6335,7 @@ mod tests {
             "jvm-run.instrument-workspace.write-3",
             "jvm-run.instrument-workspace.write-4",
             "jvm-run.instrument-workspace.write-5",
+            "jvm-run.instrument-workspace.services",
             "jvm-run.instrument-workspace.kotlin-conditions",
             "jvm-run.instrument-workspace.jvm-target",
         ] {
@@ -6627,6 +6634,26 @@ mod tests {
         assert!(resources("both", SERVICES_FILE));
         assert!(resources("both", TESTNG_SERVICES_FILE));
         assert!(!resources("named", SERVICES_FILE));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A Maven module without tests is measured, and its pom left alone.
+    #[test]
+    fn a_maven_module_without_tests_keeps_its_pom() {
+        let root = temporary_root("maven-no-tests");
+        let pom = "<project><artifactId>a</artifactId></project>";
+        write(&root.join("pom.xml"), pom).unwrap();
+        write(
+            &root.join("src/main/java/app/A.java"),
+            "package app;\n\nclass A {\n    int f(int x) {\n        return x;\n    }\n}\n",
+        )
+        .unwrap();
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &[], false, None, None)
+                .expect("instrument");
+        assert_eq!(instrumented.project.instrumented.len(), 1);
+        assert!(instrumented.added_launcher.is_empty());
+        assert_eq!(fs::read_to_string(root.join("pom.xml")).unwrap(), pom);
         fs::remove_dir_all(&root).ok();
     }
 
