@@ -60,7 +60,7 @@ if [ "$tool" = infection ]; then
     && composer config allow-plugins.infection/extension-installer true \
     && composer require -q infection/infection:0.35.16)
   jq -n --arg source "$source" --argjson excludes "$excludes" \
-    '{source: {directories: [$source], excludes: $excludes}, mutators: {"@default": true}}' > infection.json
+    '{source: ({directories: [$source]} + if $excludes == [] then {} else {excludes: $excludes} end), mutators: {"@default": true}}' > infection.json
 fi
 mkdir "$work/pcov"
 printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$PWD/$source" > "$work/pcov/90.ini"
@@ -89,6 +89,8 @@ infection() {
   seconds infection "$1" mutants "$out/infection-$1.log" env TMPDIR="$fresh/tmp" php "$work/infection/vendor/bin/infection" \
     --configuration=infection.json --threads="$jobs" --skip-initial-tests --coverage="$fresh/coverage" \
     --no-progress --no-interaction --logger-github=false --logger-json="$out/infection-$1.json"
+  # It ends with 0 or, below a score, with 1: what it writes says that it ran.
+  [ -s "$out/infection-$1.json" ] || { tail -40 "$out/infection-$1.log" >&2; exit 1; }
 }
 
 pest() {
