@@ -508,15 +508,7 @@ impl Pass<'_> {
 
     /// The assets `flutter test` built for the package, if it has any.
     fn assets(&self, package: &str) -> Option<PathBuf> {
-        let kept = self.root.join(".supercov/workspaces/workspace");
-        // fault-site: dart-strong.assets
-        let copies = fs::read_dir(kept).into_iter().flatten().flatten();
-        let copies = copies.map(|copy| copy.path());
-        let mut places = copies.chain([self.root.clone()]);
-        let built = places.find_map(|place| {
-            let assets = place.join(package).join("build/unit_test_assets");
-            assets.is_dir().then_some(assets)
-        })?;
+        let built = built_assets(&self.root, package)?;
         let ours = self.workspace.join(package).join("build/unit_test_assets");
         let nothing = DartFiles::default();
         let mut files = Vec::new();
@@ -542,6 +534,21 @@ impl Pass<'_> {
         let local = path.strip_prefix(&self.workspace).ok()?;
         Some(local.to_string_lossy().replace('\\', "/"))
     }
+}
+
+/// The assets that `flutter test` built last for the package at `package`: in one
+/// of the copies its runs were in, or else in the project.
+fn built_assets(root: &Path, package: &str) -> Option<PathBuf> {
+    let copies = (1..=COPIES).filter_map(|copy| crate::workspace::copy_path(root, copy).ok());
+    let built = |place: PathBuf| {
+        let assets = place.join(package).join("build/unit_test_assets");
+        // fault-site: dart-strong.built-assets
+        let time = fs::metadata(&assets).ok()?.modified().ok()?;
+        Some((time, assets))
+    };
+    let last = copies.filter_map(built).max();
+    last.or_else(|| built(root.to_path_buf()))
+        .map(|(_, assets)| assets)
 }
 
 /// The source of the program that holds `files`, each with the file that wraps
@@ -583,6 +590,10 @@ fn main_of(
     };
     text
 }
+
+/// In how many copies of the project Flutter's assets are looked for: runs side
+/// by side have one each.
+const COPIES: usize = 16;
 
 /// How often the compiler is asked before the pass gives up on a program.
 const ROUNDS: usize = 16;
@@ -1036,6 +1047,26 @@ pub fn run_strong_dart(pass: &StrongPass, diagnostics: &mut dyn Write) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_assets_are_those_of_the_last_run_also_below_the_repository_s_top() {
+        let top = tempfile::tempdir().unwrap();
+        let top = crate::workspace::canonicalize_simplified(top.path()).unwrap();
+        let root = top.join("packages/app");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(built_assets(&root, ""), None);
+        crate::workspace::ensure_container(&root).unwrap();
+        let mut places = vec![root.clone()];
+        places.extend([2, 1].map(|copy| crate::workspace::copy_path(&root, copy).unwrap()));
+        for (age, place) in places.into_iter().enumerate() {
+            let assets = place.join("build/unit_test_assets");
+            std::fs::create_dir_all(&assets).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(age as u64 * 100);
+            crate::workspace::give_time(&assets, time).unwrap();
+            assert_eq!(built_assets(&root, ""), Some(assets));
+        }
+    }
 
     #[test]
     fn a_mutant_no_probe_stands_at_is_for_the_tests_that_load_its_file() {
