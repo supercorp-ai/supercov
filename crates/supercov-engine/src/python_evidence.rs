@@ -1588,13 +1588,16 @@ impl<'a> SlotIds<'a> {
     /// The ids `positions` name or imply, and the decision vectors among
     /// them, each once and in order.
     fn read(&self, positions: &[u32]) -> (Vec<u32>, Vec<ObservedVector<'a>>) {
-        let positions = ascending(positions);
-        let mut hits = Vec::with_capacity(positions.len());
+        let mut reached = Marks::new(positions.iter().max().map_or(0, |last| last + 1) as usize);
+        positions
+            .iter()
+            .for_each(|position| reached.mark(*position));
+        let mut hits = Marks::new(self.ids.len());
         let mut vectors = Vec::new();
-        for position in positions {
+        for position in reached.ordered() {
             let position = position as usize;
             if let Some(rank) = self.obligations.get(position) {
-                hits.push(*rank);
+                hits.mark(*rank);
                 continue;
             }
             let ids =
@@ -1602,21 +1605,20 @@ impl<'a> SlotIds<'a> {
             let (values, outcome) = ids.decision.vector(position - ids.start);
             // What the runtime's harvest adds for a vector: the outcome hit,
             // and each logical operator's alternative the vector decided.
-            hits.push(if outcome {
+            hits.mark(if outcome {
                 ids.outcome_true
             } else {
                 ids.outcome_false
             });
             let evaluated = |leaves: &[usize]| leaves.iter().any(|leaf| values[*leaf].is_some());
-            hits.extend(ids.decision.logical.iter().zip(&ids.logical).filter_map(
-                |(logical, (right, short))| {
-                    if evaluated(&logical.operand_leaves) {
-                        Some(*right)
-                    } else {
-                        evaluated(&logical.previous_leaves).then_some(*short)
-                    }
-                },
-            ));
+            let logical = ids.decision.logical.iter().zip(&ids.logical);
+            logical.for_each(|(logical, (right, short))| {
+                if evaluated(&logical.operand_leaves) {
+                    hits.mark(*right);
+                } else if evaluated(&logical.previous_leaves) {
+                    hits.mark(*short);
+                }
+            });
             vectors.push((ids.order, values, outcome, ids.decision));
         }
         vectors.sort_unstable_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
@@ -1624,26 +1626,35 @@ impl<'a> SlotIds<'a> {
             .into_iter()
             .map(|(_, values, outcome, decision)| (decision.id.as_str(), values, outcome))
             .collect();
-        (ascending(&hits), vectors)
+        (hits.ordered(), vectors)
     }
 }
 
-/// `places`, each once and in order. They are places in a list, many of them
-/// next to each other, so marking them costs less than sorting them.
-fn ascending(places: &[u32]) -> Vec<u32> {
-    let end = places.iter().max().map_or(0, |last| last / 64 + 1);
-    let mut marks = vec![0_u64; end as usize];
-    places
-        .iter()
-        .for_each(|place| marks[(place / 64) as usize] |= 1 << (place % 64));
-    let mut ordered = Vec::with_capacity(places.len());
-    (0..end).zip(marks).for_each(|(word, mut marks)| {
-        while marks != 0 {
-            ordered.push(word * 64 + marks.trailing_zeros());
-            marks &= marks - 1;
-        }
-    });
-    ordered
+/// Places in a list, each once and in order: a phase names many, next to each
+/// other, so marking them costs less than sorting them.
+struct Marks(Vec<u64>);
+
+impl Marks {
+    /// None of `length` places.
+    fn new(length: usize) -> Self {
+        Self(vec![0; length.div_ceil(64)])
+    }
+
+    fn mark(&mut self, place: u32) {
+        self.0[place as usize / 64] |= 1 << (place % 64);
+    }
+
+    fn ordered(self) -> Vec<u32> {
+        let marked = self.0.iter().map(|marks| marks.count_ones() as usize);
+        let mut places = Vec::with_capacity(marked.sum());
+        (0_u32..).zip(self.0).for_each(|(word, mut marks)| {
+            while marks != 0 {
+                places.push(word * 64 + marks.trailing_zeros());
+                marks &= marks - 1;
+            }
+        });
+        places
+    }
 }
 
 /// A decision's id with one vector it was observed with.
@@ -1697,7 +1708,7 @@ fn snapshot(
         vectors.dedup();
     }
     let decisions = vectors
-        .chunk_by_mut(|(id, ..), (next, ..)| id == next)
+        .chunk_by_mut(|(id, ..), (next, ..)| id.as_ptr() == next.as_ptr() || id == next)
         .map(|vectors| {
             let id = vectors[0].0;
             let Some(meta) = index.decisions.get(id) else {
