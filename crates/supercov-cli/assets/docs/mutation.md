@@ -1288,7 +1288,8 @@ the whole suite, with no disagreement.
 On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
 one after the other on one machine, Stryker.NET with as many tests at once as
 it was fastest with. Supercov's time is its measured run and the pass, builds
-included, the first time and then again:
+included, the first time and then again
+(`.github/workflows/mutation-csharp.yml`):
 
 | Project | Mutants | Stryker.NET | Supercov, first / again |
 | --- | ---: | ---: | ---: |
