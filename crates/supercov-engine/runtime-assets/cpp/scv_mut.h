@@ -122,8 +122,9 @@ __SCV_SHARED void __scv_again(char **environment) {
         if (i > 0) {
             long same = 0;
             while (same < i && theirs == i && above[same] == path[1 + same]) same++;
-            /* As the one that started it has it. */
-            length += same == i ? 0 : i;
+            /* A pipe as the one that started it has it. Supercov gives a command
+               no file, and a shell may have sent its own output to one first. */
+            length += same == i && path[1] != '/' ? 0 : i;
         }
 #endif
         path[0] = (char)('0' + stream);
