@@ -78,7 +78,7 @@ pub(crate) fn workers(names: &[&str], variable: impl Fn(&str) -> Option<String>)
 /// `text` with each path of the project in it as the copy's. Supercov's own
 /// files are the project's.
 fn in_copy(text: &OsStr, root: &str, copy: &str) -> OsString {
-    let Some(mut rest) = text.to_str().filter(|text| text.contains(root)) else {
+    let Some(mut rest) = text.to_str() else {
         return text.to_owned();
     };
     let mut said = String::new();
@@ -118,9 +118,8 @@ impl Command<'_> {
             diagnostics,
             "[supercov] the tests write in the project ({wrote}): mutants run in copies of it"
         );
-        let mut counts = vec![self.workers.min(self.mutants), 1];
-        counts.dedup();
-        for count in counts {
+        let mut count = self.workers.min(self.mutants);
+        loop {
             match self.in_copies(&supervisor, &shared, (count, &limit), diagnostics) {
                 Ok(ran) => return Ok(ran),
                 Err(why) => {
@@ -135,6 +134,10 @@ impl Command<'_> {
                     );
                 }
             }
+            if count == 1 {
+                break;
+            }
+            count = 1;
         }
         let _ = writeln!(
             diagnostics,

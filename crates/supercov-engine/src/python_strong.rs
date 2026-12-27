@@ -220,9 +220,9 @@ pub fn run_strong_python(
         linked: &[],
         options: SupervisionOptions::from_environment().map_err(|error| error.to_string())?,
     };
-    let execution =
-        crate::python_run::uninterrupted(command.run(diagnostics)?, "this pass saved no verdicts")?;
-    Ok(execution.exit_code)
+    let uninterrupted = |ran| crate::python_run::uninterrupted(ran, "this pass saved no verdicts");
+    let ran = command.run(diagnostics).and_then(uninterrupted);
+    ran.map(|ran| ran.exit_code)
 }
 
 #[cfg(test)]
@@ -325,6 +325,12 @@ mod tests {
         assert_eq!(run_strong_python(&pass, &mut said), Ok(4));
         assert!(String::from_utf8_lossy(&said).contains("printed"));
         assert!(!work.join("python.log").exists());
+        // A project that is not found ends the pass, and a supervisor that cannot
+        // listen for a stop.
+        for fault in ["fs.canonicalize#python-strong.root", "signal-install"] {
+            let refused = crate::fault::during(fault, || run_strong_python(&pass, &mut Vec::new()));
+            assert!(refused.is_err(), "{fault}");
+        }
         // Each file the pass writes that cannot be written ends it.
         for blocked in ["schemata.json", "strong-files.json"] {
             std::fs::remove_file(work.join(blocked)).unwrap();
