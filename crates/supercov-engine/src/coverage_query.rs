@@ -5265,7 +5265,7 @@ mod tests {
                     id: decision().id,
                     vectors: vec![vector],
                 }],
-                hits: Vec::new(),
+                hits: Default::default(),
                 events: Vec::new(),
                 logicals: Vec::new(),
                 ..Default::default()
@@ -5866,10 +5866,10 @@ mod tests {
         };
         let vector = |values: Vec<Option<bool>>, outcome| McdcVector { values, outcome };
         let mut unit = result("unit-a", vector(vec![Some(true), None], true));
-        unit.runtime[0].hits.push("one".into());
+        unit.runtime[0].hits.edit(|names| names.push("one".into()));
         let mut e2e = result("e2e-b", vector(vec![Some(false), Some(false)], false));
         e2e.runtime[0].decisions.clear();
-        e2e.runtime[0].hits.push("two".into());
+        e2e.runtime[0].hits.edit(|names| names.push("two".into()));
         e2e.provenance.runner = "playwright".into();
         e2e.provenance.kind = "e2e".into();
         e2e.test_file = Some("tests/two.spec.js".into());
@@ -5890,7 +5890,9 @@ mod tests {
         let decided = result("decided", vector(vec![Some(false), Some(true)], true));
         let mut arm = result("arm", vector(vec![Some(false), Some(true)], true));
         arm.runtime[0].decisions.clear();
-        arm.runtime[0].hits.push("arm-taken".into());
+        arm.runtime[0]
+            .hits
+            .edit(|names| names.push("arm-taken".into()));
         let mut background = result("background", vector(vec![None, None], false));
         background.runtime[0].decisions.clear();
         background.role = "background".into();
@@ -6329,7 +6331,7 @@ mod tests {
             },
         );
         setup.runtime[0].decisions.clear();
-        setup.runtime[0].hits.push("two".into());
+        setup.runtime[0].hits.edit(|names| names.push("two".into()));
         setup.role = "setup".into();
         setup.test_file = None;
         request.raw_results.push(setup);
@@ -6735,11 +6737,13 @@ mod tests {
         };
         let mut teardown = result("teardown", nothing.clone());
         teardown.runtime[0].decisions.clear();
-        teardown.runtime[0].hits.push("one".into());
+        teardown.runtime[0]
+            .hits
+            .edit(|names| names.push("one".into()));
         teardown.role = "teardown".into();
         let mut setup = result("fixtures", nothing);
         setup.runtime[0].decisions.clear();
-        setup.runtime[0].hits.push("one".into());
+        setup.runtime[0].hits.edit(|names| names.push("one".into()));
         setup.role = "setup".into();
         setup.test_file = Some("tests/fixtures.js".into());
         request.raw_results.extend([teardown, setup]);
@@ -6796,7 +6800,7 @@ mod tests {
                 raw.runtime[0].hits = covering
                     .iter()
                     .filter(|(_, tests)| tests.contains(&test))
-                    .map(|(point, _)| (*point).into())
+                    .map(|(point, _)| String::from(*point))
                     .collect();
                 raw
             })
@@ -6900,7 +6904,7 @@ mod tests {
         request.manifest.branches.clear();
         for raw in &mut request.raw_results {
             raw.runtime[0].decisions.clear();
-            raw.runtime[0].hits.clear();
+            raw.runtime[0].hits = Default::default();
         }
         let report = analyze_coverage_results(&request).unwrap();
         let (_root, container) = index_of(&report);

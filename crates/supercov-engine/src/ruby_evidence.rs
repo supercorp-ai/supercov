@@ -9,6 +9,8 @@
 //! into the shared frontend protocol; the runtime never computes a verdict.
 
 use crate::fault_fs as fs;
+use crate::hits::Hits;
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -1174,15 +1176,15 @@ impl<'a, T: Ord> Ordered<'a, T> {
         }
     }
 
-    /// Those at `places`, in order, each once.
-    fn of(&self, places: &[u32]) -> impl Iterator<Item = &'a T> {
+    /// The ranks of those at `places`, in order, each once.
+    fn ranks(&self, places: &[u32]) -> Vec<u32> {
         let mut ranks = places
             .iter()
             .map(|place| self.ranks[*place as usize])
             .collect::<Vec<_>>();
         ranks.sort_unstable();
         ranks.dedup();
-        ranks.into_iter().map(|rank| self.seen[rank as usize])
+        ranks
     }
 }
 
@@ -1206,14 +1208,31 @@ fn known(manifest: &CoverageManifest, names: &Names) -> Result<(), RubyEvidenceE
         })
 }
 
+/// The ids of hits, in order, and which of them each place in [`Names`] is.
+struct OrderedNames<'a> {
+    order: Ordered<'a, String>,
+    names: Arc<[String]>,
+}
+
+impl<'a> OrderedNames<'a> {
+    fn new(names: &'a Names) -> Self {
+        let order = Ordered::new(names);
+        Self {
+            names: order.seen.iter().copied().cloned().collect(),
+            order,
+        }
+    }
+}
+
 fn snapshot(
-    names: &Ordered<'_, String>,
+    names: &OrderedNames<'_>,
     vectors: &Ordered<'_, (String, Vector)>,
     observations: &Observations,
     phase: &str,
 ) -> RuntimeSnapshot {
     let mut decisions = Vec::<DecisionSnapshot>::new();
-    for (id, (values, outcome)) in vectors.of(&observations.vectors) {
+    for rank in vectors.ranks(&observations.vectors) {
+        let (id, (values, outcome)) = vectors.seen[rank as usize];
         let vector = McdcVector {
             values: values.clone(),
             outcome: *outcome,
@@ -1242,7 +1261,7 @@ fn snapshot(
     // record.
     RuntimeSnapshot {
         decisions,
-        hits: names.of(&observations.hits).cloned().collect(),
+        hits: Hits::at(&names.names, names.order.ranks(&observations.hits)),
         events: Vec::new(),
         logicals: Vec::new(),
         comparisons,
@@ -1536,7 +1555,7 @@ fn build_from_evidence(
     let mut manifest = manifest.clone();
     known(&manifest, &names)?;
     let index = ManifestIndex::new(&manifest);
-    let names = Ordered::new(&names);
+    let names = OrderedNames::new(&names);
     let vectors = Ordered::new(&vectors);
 
     let mut raw_results = Vec::new();
@@ -2910,7 +2929,7 @@ pub(crate) mod tests {
                 .runtime
                 .iter()
                 .filter(|snapshot| snapshot.phase_id.as_deref() == Some(phase.id.as_str()))
-                .flat_map(|snapshot| snapshot.hits.iter().cloned())
+                .flat_map(|snapshot| snapshot.hits.iter().map(str::to_owned))
                 .collect()
         };
         assert_eq!(hits_of("assertion"), [statements[0].clone()]);
@@ -2969,7 +2988,7 @@ pub(crate) mod tests {
                 .runtime
                 .iter()
                 .filter(|snapshot| snapshot.phase_id.as_deref() == Some(phase))
-                .flat_map(|snapshot| snapshot.hits.iter().cloned())
+                .flat_map(|snapshot| snapshot.hits.iter().map(str::to_owned))
                 .collect()
         };
 
@@ -3233,7 +3252,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let seen = snapshot(
-            &Ordered::new(&names),
+            &OrderedNames::new(&names),
             &Ordered::new(&vectors),
             &observations,
             "p",

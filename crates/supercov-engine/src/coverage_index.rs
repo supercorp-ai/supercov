@@ -5542,7 +5542,7 @@ mod tests {
                             outcome: false,
                         }],
                     }],
-                    hits: vec!["point".into()],
+                    hits: vec!["point".into()].into(),
                     events: Vec::new(),
                     logicals: Vec::new(),
                     ..Default::default()

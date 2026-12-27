@@ -353,7 +353,8 @@ fn create_analyzable_run(
                 "statement".into(),
                 "branch:true".into(),
                 "branch:false".into(),
-            ],
+            ]
+            .into(),
             events: vec![],
             logicals: vec![],
             ..Default::default()
@@ -377,7 +378,7 @@ fn create_analyzable_run(
         // Named, with its real outcome, and credited with nothing.
         parallel.runtime = vec![RuntimeSnapshot {
             decisions: vec![],
-            hits: vec![],
+            hits: Default::default(),
             events: vec![],
             logicals: vec![],
             ..Default::default()
