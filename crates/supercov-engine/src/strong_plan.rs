@@ -393,17 +393,38 @@ pub fn list_run_mutants(
     Ok(listed_or_list(request, root, listed, &points)?.1)
 }
 
+/// Whether `supercov mutants` can plan from the run at `archive_path` as it
+/// is: it recorded the values its mutants' probes see, or is of a language
+/// that has no such probes and records the same for a plain run.
+pub fn plans_as_it_is(archive_path: &std::path::Path) -> bool {
+    run_recorded_mutant_values(archive_path) || {
+        let mut php = false;
+        let _ = crate::evidence_archive::read_archive_each(
+            archive_path,
+            |path| path == "frontend.json",
+            |entry| {
+                let declared = serde_json::from_slice::<serde_json::Value>(&entry.contents);
+                php =
+                    declared.is_ok_and(|declared| declared["language"] == crate::php_mutants::PHP);
+                Ok(())
+            },
+        );
+        php
+    }
+}
+
 /// Whether the run at `archive_path` listed its mutants as it measured, and
-/// so recorded the values their probes see: a run `supercov mutants` can
-/// plan from as it is. A plain run's mutants, listed after it, have no
-/// values, and their plan runs more tests.
+/// so recorded the values their probes see. A plain run's mutants, listed
+/// after it, have no values, and their plan runs more tests. PHP's have none
+/// either way: listed after it, they are as good.
 pub fn run_recorded_mutant_values(archive_path: &std::path::Path) -> bool {
     let listed_after = archive_path.with_file_name(crate::coverage_report::LISTED_MUTANTS_FILE);
     if let Ok(bytes) = std::fs::read(&listed_after)
         && let Ok(listed) = serde_json::from_slice::<MutantsFile>(&bytes)
     {
         // An empty list there marks a run that had its own.
-        return listed.mutant_set.is_none();
+        return listed.mutant_set.is_none()
+            || listed.mutant_sets.keys().eq([crate::php_mutants::PHP]);
     }
     let mut listed = false;
     let _ = crate::evidence_archive::read_archive_each(
@@ -485,9 +506,9 @@ fn failed(raw: &RawTestResult) -> bool {
     }
 }
 
-/// A Python, Go or Ruby test the measured run skipped: it still runs in a
-/// strong pass, as mutmut, `go test` and the mutant gem run it, since a
-/// mutant can turn a skip into a failure (a subtest skipped before an
+/// A Python, Go, Ruby or PHP test the measured run skipped: it still runs in
+/// a strong pass, as mutmut, `go test`, the mutant gem and Infection run it,
+/// since a mutant can turn a skip into a failure (a subtest skipped before an
 /// assertion that fails, a Go test whose `t.Skip` depends on what the code
 /// under test says, a Minitest test that asserts and then skips). Its
 /// baseline in the pass says whether it passes without the mutant; a skip
@@ -498,6 +519,7 @@ fn skipped_but_runs(raw: &RawTestResult) -> bool {
         && !raw.flaky
         && (crate::python_strong::RUNNERS.contains(&runner)
             || runner == GO_TEST_RUNNER
+            || crate::php_evidence::RUNNERS.contains(&runner)
             || crate::ruby_run::RUBY_STRONG_RUNNERS.contains(&runner))
 }
 
@@ -2368,6 +2390,9 @@ mod tests {
             &[
                 skipped("p", "pytest"),
                 skipped("u", "unittest"),
+                skipped("h", "phpunit"),
+                skipped("g", "go-test"),
+                skipped("r", "rspec"),
                 skipped("v", "vitest"),
                 failed,
                 flaky,
@@ -2384,6 +2409,9 @@ mod tests {
             [
                 ("p", true),
                 ("u", true),
+                ("h", true),
+                ("g", true),
+                ("r", true),
                 ("v", false),
                 ("f", false),
                 ("k", false)
@@ -3050,6 +3078,45 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// PHP has no probe that sees a value, so a run of it is as good as any
+    /// to plan from, also where its mutants were listed after it.
+    #[test]
+    fn a_run_of_php_is_planned_from_as_it_is() {
+        let javascript = archive("as-it-is", Vec::new());
+        let path = &javascript.archive_path;
+        assert!(!plans_as_it_is(path));
+        let list = |language: &str| {
+            let listed = MutantsFile::listed(language, "set@1", BTreeMap::new());
+            std::fs::write(beside(&javascript), serde_json::to_vec(&listed).unwrap()).unwrap();
+        };
+        list("go");
+        assert!(!plans_as_it_is(path));
+        list(crate::php_mutants::PHP);
+        assert!(plans_as_it_is(path));
+        std::fs::remove_file(beside(&javascript)).unwrap();
+        let model = crate::coverage_report::PersistedCoverageModel::from_declaration(
+            &crate::coverage_report::javascript_coverage_model(),
+        );
+        let entries = [
+            (
+                "manifest.json",
+                br#"{"decisions": [], "points": [], "branches": []}"#.to_vec(),
+            ),
+            (
+                "coverage-model.json",
+                serde_json::to_vec(&model.unwrap()).unwrap(),
+            ),
+            ("frontend.json", br#"{"language": "php"}"#.to_vec()),
+        ];
+        let entries = entries.map(|(path, contents)| EvidenceArchiveEntry {
+            path: path.into(),
+            contents,
+        });
+        write_archive(entries.into(), path).unwrap();
+        assert!(plans_as_it_is(path));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// A note beside the archive that does not read says nothing: the run's
