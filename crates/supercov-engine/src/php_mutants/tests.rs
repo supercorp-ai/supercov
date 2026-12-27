@@ -121,6 +121,16 @@ fn made(source: &str) -> Vec<String> {
     made.collect()
 }
 
+/// `f(...)` and `$a->b(...)` are calls where Infection looks for one.
+#[test]
+fn a_function_taken_as_a_value_is_a_call() {
+    let made = made(
+        "<?php function a($b) { return ['k' => $b->c(...)]; } function d() { return e(...); }",
+    );
+    let of = |mutator: &str| made.iter().filter(|made| made.starts_with(mutator)).count();
+    assert_eq!((of("ArrayItem "), of("FunctionCall ")), (1, 1), "{made:?}");
+}
+
 /// What `yield` is given ends before an `and`, and every place is the file's.
 #[test]
 fn a_yield_ends_before_a_low_operator() {
