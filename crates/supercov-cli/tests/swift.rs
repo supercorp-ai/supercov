@@ -1,0 +1,1144 @@
+//! A Swift command's run, from the command line: what it says, what it
+//! refuses, and how it ends when a step of its own fails. Most commands here
+//! run a program of the package's, which is built fastest;
+//! `scripts/swift-coverage-integration.mjs` runs the test libraries.
+mod common;
+
+use common::{Project, contains_all};
+
+/// Whether Swift is here. Without it the tests have nothing to run and pass,
+/// unless `SUPERCOV_REQUIRE_SWIFT` says that it is to be.
+fn swift_is_here() -> bool {
+    let asked = std::process::Command::new("swift")
+        .arg("--version")
+        .output();
+    let is_here = cfg!(unix) && asked.is_ok_and(|asked| asked.status.success());
+    assert!(
+        is_here || std::env::var_os("SUPERCOV_REQUIRE_SWIFT").is_none(),
+        "SUPERCOV_REQUIRE_SWIFT is set, but `swift --version` does not work here"
+    );
+    is_here
+}
+
+const MANIFEST: &str = r#"// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Shop",
+    targets: [
+        .target(name: "Shop"),
+        .executableTarget(name: "checks", dependencies: ["Shop"]),
+    ]
+)
+"#;
+
+const PRICE: &str = "public func double(_ n: Int) -> Int {\n    if n > 0 {\n        return n * 2\n    }\n    return 0\n}\n";
+
+/// A library of one function, and the program that tries it, committed.
+fn project(label: &str, files: &[(&str, &str)]) -> Project {
+    let project = Project::empty(label);
+    project.write("Package.swift", MANIFEST);
+    project.write("Sources/Shop/Price.swift", PRICE);
+    project.write(
+        "Sources/checks/main.swift",
+        "import Foundation\nimport Shop\n\nexit(double(2) == 4 ? 0 : 1)\n",
+    );
+    project.write(".gitignore", ".build/\n.supercov/\n");
+    for (file, text) in files {
+        project.write(file, text);
+    }
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    project
+}
+
+const CHECKS: [&str; 4] = ["--", "swift", "run", "checks"];
+
+/// Whether the run made to fail at `place` did: a fault nothing reaches
+/// would leave the run to pass for any reason.
+fn fired_at(said: &str, place: &str) -> bool {
+    let mut lines = said.lines();
+    lines.any(|line| line.contains("test fault at") && line.contains(place))
+}
+
+/// Everything a run said.
+fn all(ran: &common::Ran) -> String {
+    format!("{}{}", ran.stdout(), ran.stderr())
+}
+
+/// What the latest run has to say of `line`.
+fn summary(project: &Project) -> String {
+    project.supercov(&["runs", "latest"]).succeeds()
+}
+
+/// What a program reached is the run's: no test library says which test it
+/// was for. What the program wrote in the copy is in the project afterwards,
+/// and nothing of the build is.
+#[test]
+fn a_swift_program_s_run_counts_as_a_whole() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-program",
+        &[(
+            "Sources/checks/main.swift",
+            "import Foundation\nimport Shop\n\ntry \"\\(double(4))\".write(toFile: \"report.txt\", atomically: true, encoding: .utf8)\n",
+        )],
+    );
+    let ran = project.supercov(&CHECKS);
+    contains_all(
+        &ran.stderr(),
+        &[
+            "[supercov] detected Swift; instrumenting 2 source file(s)",
+            "[supercov] building the copy with probes",
+            "[supercov] synced 1 file(s) the command created or changed back to the project: report.txt",
+            "[supercov] Swift coverage: 0 test(s) across 2 source file(s)",
+        ],
+    );
+    ran.succeeds();
+    assert_eq!(project.read("report.txt"), "8");
+    assert_eq!(
+        project.git(&["status", "--porcelain"]).trim(),
+        "?? report.txt"
+    );
+    contains_all(
+        &summary(&project),
+        &["Lines      80.00% (4/5)", "Branches   50.00% (1/2)"],
+    );
+    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
+    let said = assessed.stderr();
+    assert!(
+        said.contains("assertions are not assessed for Swift yet"),
+        "{said}"
+    );
+    assessed.exits(2);
+    // The report is a file of the package too, the next time.
+    project.supercov(&CHECKS).succeeds();
+    let again = project.supercov(&CHECKS);
+    assert!(!again.stderr().contains("building the copy"));
+    again.succeeds();
+}
+
+/// Two runs become one of what either reached, which is up to date for as
+/// long as the code is.
+#[test]
+fn runs_of_two_swift_commands_add_up() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-merged",
+        &[(
+            "Sources/checks/main.swift",
+            "import Shop\n\nprint(double(Int(CommandLine.arguments[1])!))\n",
+        )],
+    );
+    let runs = ["2", "0"].map(|argument| {
+        let command = [&CHECKS[..], &[argument]].concat();
+        project.supercov(&command).succeeds();
+        contains_all(&summary(&project), &["Branches   50.00% (1/2)"]);
+        project.latest()
+    });
+    project.supercov(&["merge", &runs[0], &runs[1]]).succeeds();
+    let read = summary(&project);
+    contains_all(
+        &read,
+        &["command: supercov merge", "Branches   100.00% (2/2)"],
+    );
+    assert!(!read.contains("STALE"), "{read}");
+    project.edit("Sources/Shop/Price.swift", "n * 2", "2 * n");
+    contains_all(
+        &summary(&project),
+        &["[STALE: instrumented source changed]"],
+    );
+}
+
+/// The command's exit code is the run's, and what ran in one that failed is
+/// no evidence that anything works.
+#[test]
+fn a_swift_program_that_fails_proves_nothing() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project("swift-fails", &[]);
+    project.edit("Sources/checks/main.swift", "== 4", "== 5");
+    project.supercov(&CHECKS).exits(1);
+    contains_all(
+        &summary(&project),
+        &["status: wrapped command exited 1 — coverage below is diagnostic and cannot gate"],
+    );
+}
+
+/// A run that leaves branches out answers for lines as a full run does.
+#[test]
+fn a_swift_run_of_lines_leaves_branches_out() {
+    if !swift_is_here() {
+        return;
+    }
+    let source = "public func every(_ all: [Int?], up: Int?) -> Int {\n    guard let up, up > 0 else { return 0 }\n    var sum = 0\n    for one in all where one != nil {\n        sum += one ?? 0\n        if sum > up { break }\n    }\n    while sum > 100 || sum == 7 { sum -= 1 }\n    repeat { sum += 1 } while sum < 3\n    switch sum {\n    case 3: return up > 4 ? 1 : 2\n    default: return sum\n    }\n}\n\npublic func only(_ a: Bool) {\n    guard a else { return }\n}\n";
+    let project = project(
+        "swift-lines",
+        &[
+            ("Sources/Shop/Every.swift", source),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(every([1, nil], up: 5))\nonly(true)\n",
+            ),
+        ],
+    );
+    let line = |metric: &[&str], kind: &str| {
+        project.supercov(&[metric, &CHECKS].concat()).succeeds();
+        let read = summary(&project);
+        let mut lines = read.lines().map(str::trim_start);
+        lines
+            .find(|line| line.starts_with(kind))
+            .unwrap()
+            .to_owned()
+    };
+    let lines = ["--metric", "lines"];
+    let branches = ["--metric", "branches"];
+    assert_eq!(line(&lines, "Lines "), line(&[], "Lines "));
+    assert!(line(&lines, "Branches ").contains("not measured in this run"));
+    assert_eq!(line(&branches, "Branches "), line(&[], "Branches "));
+}
+
+/// So many conditions that no probe can tell of all of them at once.
+#[test]
+fn a_decision_too_wide_keeps_its_outcome() {
+    if !swift_is_here() {
+        return;
+    }
+    let conditions = (0..25).map(|at| format!("n != {}", at + 5));
+    let source = format!(
+        "public func none(_ n: Int) -> Bool {{\n    if {} {{ return true }}\n    return false\n}}\n",
+        conditions.collect::<Vec<_>>().join(" && ")
+    );
+    let project = project(
+        "swift-wide",
+        &[
+            ("Sources/Shop/Wide.swift", &source),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(none(2), none(29))\n",
+            ),
+        ],
+    );
+    project.supercov(&CHECKS).succeeds();
+    contains_all(
+        &summary(&project),
+        &["Branches   50.00% (2/4)", "nothing to measure (0/0)"],
+    );
+    let file = [
+        "runs",
+        "latest",
+        "file",
+        "Sources/Shop/Wide.swift",
+        "--json",
+    ];
+    let file = project.supercov(&file).json()["data"].to_string();
+    contains_all(
+        &file,
+        &["swift-decision-too-wide", "more than 24 conditions"],
+    );
+}
+
+/// Which code of a file is compiled its target says: by the names it defines,
+/// everywhere or on one system, in one configuration or with one trait; by
+/// the version of the language; and by the modules there are. What is not
+/// compiled is not measured, and what is not said stays as it is.
+#[test]
+fn only_the_code_that_is_compiled_is_measured() {
+    if !swift_is_here() {
+        return;
+    }
+    let manifest = r#"// swift-tools-version: 6.1
+import PackageDescription
+
+let package = Package(
+    name: "Shop",
+    traits: [
+        .default(enabledTraits: ["Loud"]),
+        .trait(name: "Loud", enabledTraits: ["Tall"]),
+        "Tall",
+        "Quiet",
+    ],
+    targets: [
+        .target(name: "Chars"),
+        .target(name: "Shop", dependencies: ["Chars"], swiftSettings: [
+            .define("ALWAYS"),
+            .define("HERE", .when(platforms: [.macOS, .linux])),
+            .define("ELSEWHERE", .when(platforms: [.windows])),
+            .define("SHIPPED", .when(configuration: .release)),
+            .define("WHISPERED", .when(traits: ["Quiet"])),
+            .enableUpcomingFeature("ExistentialAny"),
+            .enableExperimentalFeature("Extern"),
+            .unsafeFlags(["-DUNSAFE", "-Xcc", "-DNOT", "-warn-concurrency"]),
+            .swiftLanguageMode(.v5),
+        ]),
+        .executableTarget(name: "checks", dependencies: ["Shop"]),
+    ]
+)
+"#;
+    let names = [
+        ("ALWAYS", "always"),
+        ("HERE", "here"),
+        ("ELSEWHERE", "elsewhere"),
+        ("SHIPPED", "shipped"),
+        ("DEBUG", "tried"),
+        ("WHISPERED", "whispered"),
+        ("Loud", "loud"),
+        ("Tall", "tall"),
+        ("Quiet", "quiet"),
+        ("UNSAFE", "unsafely"),
+        ("NOT", "never"),
+        ("ASKED", "asked"),
+        ("swift(>=6)", "newer"),
+        ("canImport(Chars)", "imports"),
+        ("canImport(Nothing)", "nowhere"),
+        ("hasFeature(ExistentialAny)", "featured"),
+    ];
+    let functions = names.map(|(when, name)| {
+        format!("#if {when}\npublic func {name}() -> Int {{\n    1\n}}\n#endif\n")
+    });
+    let project = project(
+        "swift-conditions",
+        &[
+            ("Package.swift", manifest),
+            ("Sources/Shop/Conditions.swift", &functions.concat()),
+            ("Sources/Chars/include/chars.h", "int chars(void);\n"),
+            (
+                "Sources/Chars/chars.c",
+                "#include \"chars.h\"\nint chars(void) { return 1; }\n",
+            ),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(double(2))\n",
+            ),
+        ],
+    );
+    let measured = |options: &[&str]| {
+        // A build runs nothing: what it was of is read from a program's run.
+        let options = options.join(" ");
+        let script =
+            format!("swift build {options} && $(swift build --show-bin-path {options})/checks");
+        project.supercov(&["--", "sh", "-c", &script]).succeeds();
+        let gaps = project.supercov(&[
+            "runs",
+            "latest",
+            "file",
+            "Sources/Shop/Conditions.swift",
+            "--json",
+            "--limit",
+            "500",
+        ]);
+        let gaps = gaps.json()["data"].to_string();
+        let found = names.map(|(_, name)| name);
+        found
+            .into_iter()
+            .filter(|name| gaps.contains(&format!("\"{name}\"")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        measured(&[]),
+        [
+            "always", "here", "tried", "loud", "tall", "unsafely", "imports", "featured"
+        ]
+    );
+    assert_eq!(
+        measured(&[
+            "-c",
+            "release",
+            "--traits",
+            "Quiet,default",
+            "-Xswiftc",
+            "-DASKED"
+        ]),
+        [
+            "always",
+            "here",
+            "shipped",
+            "whispered",
+            "loud",
+            "tall",
+            "quiet",
+            "unsafely",
+            "asked",
+            "imports",
+            "featured"
+        ]
+    );
+    assert_eq!(
+        measured(&["--disable-default-traits", "--scratch-path=out"]),
+        ["always", "here", "tried", "unsafely", "imports", "featured"]
+    );
+    assert_eq!(
+        measured(&[
+            "--enable-all-traits",
+            "--build-system",
+            "native",
+            "-Xswiftc",
+            "-D",
+            "-Xswiftc",
+            "ASKED"
+        ]),
+        [
+            "always",
+            "here",
+            "tried",
+            "whispered",
+            "loud",
+            "tall",
+            "quiet",
+            "unsafely",
+            "asked",
+            "imports",
+            "featured"
+        ]
+    );
+    assert_eq!(
+        project.git(&["status", "--porcelain"]).trim(),
+        "",
+        "what a build made stays in the copy"
+    );
+}
+
+/// A compiler older than Swift 6.3 does not list what it answers to `#if`,
+/// and is asked for each thing: what it says is what a newer one lists.
+#[test]
+fn a_compiler_that_lists_nothing_is_asked() {
+    if !swift_is_here() {
+        return;
+    }
+    let names = [
+        ("os(macOS) || os(Linux)", "here"),
+        ("os(Windows)", "elsewhere"),
+        ("arch(arm64) || arch(x86_64)", "wide"),
+        ("_pointerBitWidth(_64) && _endian(little)", "usual"),
+        ("_hasAtomicBitWidth(_64)", "atomic"),
+        ("compiler(>=6) && swift(>=6)", "newer"),
+        ("hasFeature(Macros)", "featured"),
+        ("hasFeature(Nothing)", "unheard"),
+        ("$Macros", "marked"),
+        ("hasAttribute(main)", "attributed"),
+        ("DEBUG", "tried"),
+    ];
+    let functions = names.map(|(when, name)| {
+        format!("#if {when}\npublic func {name}() -> Int {{\n    1\n}}\n#endif\n")
+    });
+    let project = project(
+        "swift-older",
+        &[("Sources/Shop/Conditions.swift", &functions.concat())],
+    );
+    let old = Project::empty("swift-older-compiler");
+    old.write_script(
+        "swiftc",
+        "#!/bin/sh\ncase \"$*\" in *-print-static-build-config*) echo \"error: unknown argument\" >&2; exit 1 ;; esac\nPATH=${PATH#*:}\nexec \"$(command -v swiftc)\" \"$@\"\n",
+    );
+    let path = std::env::var("PATH").unwrap();
+    let older = format!("{}:{path}", old.root.display());
+    let measured = |path: &str| {
+        project.supercov_with(&CHECKS, &[("PATH", path)]).succeeds();
+        let gaps = project.supercov(&[
+            "runs",
+            "latest",
+            "file",
+            "Sources/Shop/Conditions.swift",
+            "--json",
+        ]);
+        let gaps = gaps.json()["data"].to_string();
+        let found = names.map(|(_, name)| name).into_iter();
+        let found = found.filter(|name| gaps.contains(&format!("\"{name}\"")));
+        found.collect::<Vec<_>>()
+    };
+    let expected = [
+        "here",
+        "wide",
+        "usual",
+        "atomic",
+        "newer",
+        "featured",
+        "marked",
+        "attributed",
+        "tried",
+    ];
+    assert_eq!(measured(&older), expected);
+    // The sources ask for one more thing now.
+    project.edit("Sources/Shop/Conditions.swift", "Nothing", "Actors");
+    let more = measured(&older);
+    assert!(more.contains(&"unheard"), "{more:?}");
+    // What it is asked with cannot be written.
+    project.edit("Sources/Shop/Conditions.swift", "Actors", "Nothing");
+    let ran = project.supercov_with(
+        &CHECKS,
+        &[
+            ("PATH", &older),
+            ("SUPERCOV_TEST_FAULT", "fs.write#swift-facts.questions"),
+        ],
+    );
+    let said = all(&ran);
+    assert!(fired_at(&said, "swift-facts.questions"), "{said}");
+    contains_all(&said, &["is built as it is, and not measured: "]);
+    assert_eq!(measured(&path), expected);
+}
+
+/// A package below the project's root is found where the command looks for
+/// it, and one the command makes elsewhere is left alone.
+#[test]
+fn a_package_is_measured_where_the_command_finds_it() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = Project::empty("swift-below");
+    for (directory, name) in [("one", "One"), ("two", "Two")] {
+        project.write(
+            &format!("{directory}/Package.swift"),
+            &format!("// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(name: \"{name}\", targets: [.executableTarget(name: \"{directory}\")])\n"),
+        );
+        project.write(
+            &format!("{directory}/Sources/{directory}/main.swift"),
+            "print(\"here\")\n",
+        );
+    }
+    let outside = Project::empty("swift-outside");
+    outside.write("Package.swift", "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(name: \"Out\", targets: [.executableTarget(name: \"out\")])\n");
+    outside.write("Sources/out/main.swift", "print(\"outside\")\n");
+    let script = format!(
+        "set -e\n(cd one/Sources && swift run one)\nswift build --package-path two\ntwo/.build/debug/two\nswift run --package-path {}\nswift --version\nif swift test; then exit 1; fi\n",
+        outside.root.display()
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    let ran = project.supercov(&["--", "sh", "-c", &script]);
+    let said = all(&ran);
+    ran.succeeds();
+    contains_all(&said, &["here", "outside", "across 2 source file(s)"]);
+    contains_all(&summary(&project), &["Lines      100.00% (2/2)"]);
+    assert!(!outside.root.join(".supercov-swift").exists());
+}
+
+/// What the compiler refuses of the probes is taken out again and named, and
+/// that is remembered for as long as the file is the same.
+#[test]
+fn a_probe_that_the_compiler_refuses_is_left_out() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-refused",
+        &[
+            (
+                "Sources/Shop/Table.swift",
+                "@resultBuilder public enum Rows {\n    public static func buildBlock(_ rows: [String]...) -> [String] { rows.flatMap { $0 } }\n    public static func buildExpression(_ row: String) -> [String] { [row] }\n    public static func buildArray(_ rows: [[String]]) -> [String] { rows.flatMap { $0 } }\n}\n\npublic func table(@Rows _ rows: () -> [String]) -> [String] { rows() }\n\npublic func names(_ all: [String]) -> [String] {\n    table {\n        \"names\"\n        for name in all {\n            name\n        }\n    }\n}\n",
+            ),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(names([\"a\"]).count + double(1))\n",
+            ),
+        ],
+    );
+    let ran = project.supercov(&CHECKS);
+    let said = all(&ran);
+    ran.succeeds();
+    assert!(said.contains("4\n"), "{said}");
+    let limits = || {
+        let file = project.supercov(&[
+            "runs",
+            "latest",
+            "file",
+            "Sources/Shop/Table.swift",
+            "--json",
+            "--limit",
+            "500",
+        ]);
+        file.json()["data"]["gapLines"].to_string()
+    };
+    let first = limits();
+    contains_all(&first, &["swift-unprobed", "\"line\":12"]);
+    // A change of another file builds with what was learned of this one.
+    project.edit("Sources/Shop/Price.swift", "n * 2", "2 * n");
+    project.supercov(&CHECKS).succeeds();
+    assert_eq!(limits(), first);
+    // Another text is asked about anew.
+    project.edit("Sources/Shop/Table.swift", "        \"names\"\n", "");
+    project.supercov(&CHECKS).succeeds();
+    contains_all(&limits(), &["swift-unprobed", "\"line\":11"]);
+}
+
+/// Each step of a run failing alone ends the run saying so. The next run is
+/// clean.
+#[test]
+fn a_swift_run_whose_own_step_fails_says_so() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-own-step",
+        &[(
+            "Sources/checks/main.swift",
+            "import Foundation\nimport Shop\n\ntry \"\\(Date())\".write(toFile: \"report.txt\", atomically: true, encoding: .utf8)\nexit(double(2) == 4 ? 0 : 1)\n",
+        )],
+    );
+    project.supercov(&CHECKS).succeeds();
+    for fault in [
+        "fs.canonicalize@1",
+        "fs.create_dir_all@1",
+        "fs.create_dir_all#lifecycle.recover-abandoned-runs",
+        "fs.read_dir#swift-project.walk.read-dir",
+        "fs.file_type#swift-project.walk.file-type",
+        "fs.read#source-capture.capture.read",
+        "fs.open#integrity.digest-paths",
+        "fs.read_dir#workspace.recover-cached-workspace",
+        "fs.create_dir_all#workspace.walk.create-dir-all",
+        "fs.rename#swift-run.copied",
+        "fs.read_dir#workspace.walk-output-files.read-dir",
+        "spawn",
+        "fs.copy#workspace.bring-back.copy",
+        "fs.read#swift-map.measured",
+        "fs.read_dir#swift-evidence.read-dir",
+        "report-request",
+        "fs.create_dir_all#evidence-archive.write-entries.create-dir-all",
+        "fs.create_dir_all#lifecycle.publish-run-with-fault.create-dir-all",
+        "fs.create_dir_all#swift-run.finalize-published-run",
+        "copy-release",
+    ] {
+        let ran = project.supercov_with(&CHECKS, &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = ran.stderr();
+        assert_ne!(ran.code(), 0, "{fault}: {said}");
+        let place = fault.split(['#', '@']).nth(1).unwrap_or(fault);
+        let place = if place.parse::<u32>().is_ok() {
+            fault.split('@').next().unwrap()
+        } else {
+            place
+        };
+        let place = place.strip_prefix("fs.").unwrap_or(place);
+        assert!(fired_at(&said, place), "{fault} at {place}: {said}");
+        assert!(!said.contains("panicked at"), "{fault}: {said}");
+    }
+    // Where Supercov's part is written, it is there from the runs before.
+    let fresh = common::Project::empty("swift-own-home");
+    fresh.write("Package.swift", MANIFEST);
+    fresh.write("Sources/Shop/Price.swift", PRICE);
+    let fault = "fs.write#swift-tools.home";
+    let ran = fresh.supercov_with(&CHECKS, &[("SUPERCOV_TEST_FAULT", fault)]);
+    assert!(fired_at(&ran.stderr(), "swift-tools.home"));
+    ran.exits(1);
+    project.supercov(&CHECKS).succeeds();
+}
+
+/// Where a package cannot be readied it is built as it is, which the run
+/// says, and nothing was measured.
+#[test]
+fn a_package_that_cannot_be_readied_is_built_as_it_is() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project("swift-unready", &[]);
+    let run = |fault: &str| {
+        let ran = project.supercov_with(&CHECKS, &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = all(&ran);
+        let place = fault.split(['#', '@']).nth(1).unwrap();
+        assert!(fired_at(&said, place), "{fault}: {said}");
+        assert_eq!(ran.code(), 1, "{fault}: {said}");
+        said
+    };
+    for fault in [
+        "fs.read#swift-build.bytes",
+        "fs.create_dir_all#swift-build.write",
+        // The toolchain, a question about the package, and the rewriter.
+        "spawn#swift-tools.run@1",
+        "spawn#swift-tools.run@3",
+        "spawn#swift-tools.run@5",
+        "spawn#swift-build.build",
+    ] {
+        let said = run(fault);
+        contains_all(
+            &said,
+            &[
+                "[supercov] this is built as it is, and not measured: ",
+                "Build ",
+                "no run was published",
+            ],
+        );
+        assert!(!said.contains("panicked at"), "{fault}: {said}");
+        // What was rewritten and put back is not the command's.
+        assert!(!said.contains("back to the project"), "{fault}: {said}");
+    }
+    project.supercov(&CHECKS).succeeds();
+}
+
+/// A run refuses source roots that name nothing, lead elsewhere or are links,
+/// and a limit that is no number, before it runs anything.
+#[test]
+fn a_swift_run_refuses_what_it_cannot_use() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project("swift-refuses", &[]);
+    let cases = [
+        ("SUPERCOV_SOURCE_ROOTS", "missing", "missing"),
+        (
+            "SUPERCOV_COMMAND_TIMEOUT_MS",
+            "soon",
+            "SUPERCOV_COMMAND_TIMEOUT_MS",
+        ),
+    ];
+    for (name, value, named) in cases {
+        let ran = project.supercov_with(&CHECKS, &[(name, value)]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 1, "{name}={value}: {said}");
+        assert!(said.contains(named), "{name}={value}: {said}");
+        assert!(!said.contains("panicked at"), "{name}={value}: {said}");
+    }
+    let runs = project.supercov(&["runs", "--json"]).json();
+    assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
+    // One that names a part measures that part, and one that has none of the
+    // source is refused once the command has run.
+    let roots = |roots: &str| project.supercov_with(&CHECKS, &[("SUPERCOV_SOURCE_ROOTS", roots)]);
+    let ran = roots("Sources/Shop");
+    let said = ran.stderr();
+    ran.succeeds();
+    assert!(said.contains("across 1 source file(s)"), "{said}");
+    project.write("notes/readme.txt", "none");
+    let ran = roots("notes");
+    let said = ran.stderr();
+    assert_eq!(ran.code(), 1, "{said}");
+    assert!(said.contains("notes"), "{said}");
+}
+
+/// What is not measured is said before anything runs, and is no Swift's
+/// where there is none.
+#[test]
+fn a_swift_package_without_source_of_its_own_says_so() {
+    for files in [
+        &["Tests/ShopTests/A.swift"][..],
+        &["Plugins/Make/A.swift", "Snippets/A.swift"],
+        &["Examples/One/A.swift", "Sources/readme.txt"],
+    ] {
+        let project = Project::empty("swift-none");
+        project.write("Package.swift", MANIFEST);
+        for file in files {
+            project.write(file, "let a = 1\n");
+        }
+        let ran = project.supercov(&["--", "swift", "test"]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 1, "{said}");
+        let named = if cfg!(windows) {
+            "not on Windows yet"
+        } else {
+            "no Swift source files were found to measure"
+        };
+        assert!(said.contains(named), "{said}");
+    }
+}
+
+/// A command that builds no package, or runs none of the measured source, has
+/// nothing to publish.
+#[test]
+fn a_swift_command_that_runs_no_source_publishes_nothing() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-nothing",
+        &[
+            (
+                "Examples/One/Package.swift",
+                "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(name: \"Tools\", targets: [.executableTarget(name: \"one\")])\n",
+            ),
+            ("Examples/One/Sources/one/main.swift", "print(1)\n"),
+        ],
+    );
+    for (command, named) in [
+        (
+            &["--", "swift", "build"][..],
+            "it ran none of the source files Supercov measures; no run was published",
+        ),
+        (
+            &["--", "swift", "run", "--package-path", "Examples/One"],
+            "the command built a Swift package that has no source files Supercov measures",
+        ),
+        (
+            &["--", "swift", "--version"],
+            "no Swift package was built in Supercov's copy of the project",
+        ),
+        (
+            &["--", "swift", "test"],
+            "before any test reported an outcome",
+        ),
+    ] {
+        let ran = project.supercov(command);
+        let said = all(&ran);
+        assert_eq!(ran.code(), 1, "{command:?}: {said}");
+        assert!(said.contains(named), "{command:?}: {said}");
+    }
+}
+
+/// A query recomputes what a run was of to judge whether it is current. Where
+/// it cannot, the run reads as stale.
+#[test]
+fn a_swift_run_whose_inputs_cannot_be_read_again_is_stale() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project("swift-stale", &[]);
+    project.supercov(&CHECKS).succeeds();
+    let read = |environment: &[(&str, &str)]| {
+        all(&project.supercov_with(&["runs", "latest"], environment))
+    };
+    assert!(!read(&[]).contains("stale run"));
+    for (fault, place) in [
+        (
+            "fs.canonicalize#swift-run.current-swift-integrity",
+            "swift-run.current-swift-integrity",
+        ),
+        (
+            "fs.read_dir#swift-project.walk.read-dir",
+            "swift-project.walk.read-dir",
+        ),
+        ("fs.open#integrity.digest-paths", "integrity.digest-paths"),
+    ] {
+        let said = read(&[("SUPERCOV_TEST_FAULT", fault)]);
+        assert!(fired_at(&said, place), "{fault}: {said}");
+        assert!(said.contains("stale run"), "{fault}: {said}");
+    }
+    project.edit("Sources/Shop/Price.swift", "n * 2", "n + n");
+    assert!(read(&[]).contains("stale run"));
+}
+
+/// A run in the command of another has its own copy and its own `swift`.
+#[test]
+fn a_swift_run_within_another_is_its_own() {
+    if !swift_is_here() {
+        return;
+    }
+    let (outer, inner) = (project("swift-outer", &[]), project("swift-inner", &[]));
+    let script = format!(
+        "set -e\n(cd {} && {} -- swift run checks)\nswift run checks\n",
+        inner.root.display(),
+        env!("CARGO_BIN_EXE_supercov")
+    );
+    outer.write("both.sh", &script);
+    outer.supercov(&["--", "sh", "both.sh"]).succeeds();
+    for project in [&outer, &inner] {
+        contains_all(&summary(project), &["Branches   50.00% (2/4)"]);
+    }
+}
+
+/// Where no `swift` is on the path the command says so itself.
+#[cfg(unix)]
+#[test]
+fn a_machine_without_swift_says_so() {
+    let project = project("swift-missing", &[]);
+    let ran = project.supercov_with(&CHECKS, &[("PATH", "/nowhere")]);
+    let said = all(&ran);
+    assert_ne!(ran.code(), 0, "{said}");
+    contains_all(&said, &["swift", "no run was published"]);
+}
+
+/// Ctrl-C ends the run as the signal does, and leaves none behind.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_a_swift_run_publishes_nothing() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-interrupt",
+        &[(
+            "Sources/checks/main.swift",
+            "import Foundation\nimport Shop\n\nFileHandle.standardOutput.write(Data(\"\\(double(4)) waiting now\\n\".utf8))\nsleep(60)\n",
+        )],
+    );
+    let mut terminal = common::OnTerminal::start(&project, &CHECKS);
+    terminal.wait_for("waiting now");
+    terminal.press("\u{3}");
+    let (code, seen) = terminal.finish();
+    assert_eq!(code, 130, "{seen}");
+    assert!(
+        seen.contains("the test command was interrupted by SIGINT; no run was published"),
+        "{seen}"
+    );
+    let runs = project.supercov(&["runs", "--json"]).json();
+    assert_eq!(runs["data"]["runs"].as_array().map(Vec::len), Some(0));
+}
+
+/// How the latest run's mutants fared, each as `line name: status`, in the
+/// order of the code.
+fn fared(project: &Project) -> Vec<String> {
+    let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+    let listed = listed.json();
+    let mutants = listed["data"]["mutants"].as_array().unwrap().iter();
+    let mut found = mutants
+        .map(|mutant| {
+            let line = mutant["span"]["start"][0].as_u64().unwrap();
+            let name = mutant["mutator"].as_str().unwrap().to_owned();
+            let status = mutant["strong"]["status"].as_str().unwrap_or("none");
+            (line, name, status.to_owned())
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    let found = found.into_iter();
+    found
+        .map(|(line, name, status)| format!("{line} {name}: {status}"))
+        .collect()
+}
+
+const TESTED: &str = r#"// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Stock",
+    targets: [
+        .target(name: "Stock"),
+        .testTarget(name: "StockTests", dependencies: ["Stock"], swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "More-Tests", dependencies: ["Stock"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    ]
+)
+"#;
+
+/// Every way a mutant can fare: noticed by a test of either library, by a
+/// crash, by never ending, or only by the command as a whole; refused by the
+/// compiler; and missed.
+#[test]
+fn a_swift_package_s_mutants_are_judged_by_its_tests() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-mutants",
+        &[
+            ("Package.swift", TESTED),
+            ("Sources/checks/main.swift", ""),
+            ("Sources/Shop/Price.swift", ""),
+            (
+                "Sources/Stock/Stock.swift",
+                r#"import Dispatch
+
+public func larger(_ a: Int, _ b: Int) -> Int {
+    a > b ? a : b
+}
+public func last(_ values: [Int]) -> Int {
+    values[values.count - 1]
+}
+public func rounds(_ n: Int) -> Int {
+    var at = 0
+    while at != n { at = at + 1 }
+    return at
+}
+public func greeting(_ name: String) -> String {
+    "hi " + name
+}
+public func unused() -> Bool {
+    true
+}
+public func inTime(_ n: Int, _ tell: @escaping @Sendable (Bool) -> Void) {
+    DispatchQueue.global().async { tell(n > 2) }
+}
+public func ready() -> Bool {
+    true
+}
+public func fresh() -> Bool {
+    true
+}
+public func even(_ n: Int) -> Bool {
+    n % 2 == 0
+}
+"#,
+            ),
+            (
+                "Tests/StockTests/StockTests.swift",
+                r#"import Testing
+import XCTest
+@testable import Stock
+
+final class StockTests: XCTestCase {
+    static var isReady = false
+    func testAFirst() { Self.isReady = true }
+    func testBReady() { XCTAssertTrue(Self.isReady && ready()) }
+    func testLast() { XCTAssertEqual(last([1, 2]), 2) }
+    func testRounds() { XCTAssertEqual(rounds(3), 3) }
+    func testInTime() {
+        let told = expectation(description: "told")
+        inTime(3) { if $0 { told.fulfill() } }
+        wait(for: [told], timeout: 1)
+    }
+}
+
+var isWarm = false
+final class AFreshTests: XCTestCase {
+    func testWarms() { isWarm = fresh() }
+}
+final class BFreshTests: XCTestCase {
+    func testCools() { isWarm = false }
+}
+final class CFreshTests: XCTestCase {
+    func testIsFresh() { XCTAssertTrue(fresh() && !isWarm) }
+}
+
+@Suite struct Larger {
+    @Test func ofTwo() { #expect(larger(2, 1) == 2) }
+    @Test func ofOthers() { #expect(larger(1, 2) == 2) }
+    @Test func greets() { #expect(greeting("you") == "hi you") }
+}
+"#,
+            ),
+            (
+                "Tests/More-Tests/More.swift",
+                "import Testing\n@testable import Stock\n\n@Test func isEven() { #expect(even(4)) }\n",
+            ),
+        ],
+    );
+    // What the first time decided the second leaves as it is.
+    let twice = ["mutants", "--", "sh", "-c", "swift test && swift test"];
+    let said = project.supercov(&twice).succeeds();
+    contains_all(&said, &["mutation score 76.9%", "unviable      1"]);
+    assert_eq!(
+        fared(&project),
+        [
+            "4 ConditionalBoundaryReplacement: survived",
+            "4 RelationalOperatorReplacement: killed",
+            "4 SwapTernary: killed",
+            "7 ArithmeticOperatorReplacement: killed",
+            "11 ArithmeticOperatorReplacement: timeout",
+            "11 RelationalOperatorReplacement: killed",
+            "15 ArithmeticOperatorReplacement: unviable",
+            "18 SwapBooleanLiteral: no-coverage",
+            "21 ConditionalBoundaryReplacement: survived",
+            "21 RelationalOperatorReplacement: killed",
+            "21 RemoveSideEffects: killed",
+            "24 SwapBooleanLiteral: killed",
+            "27 SwapBooleanLiteral: killed",
+            "30 RelationalOperatorReplacement: killed",
+        ]
+    );
+    let summary = summary(&project);
+    contains_all(&summary, &["weak score — ", "mutation score 76.9%"]);
+    // One that a crash showed names the test that ran.
+    let last = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+    let last = last.json()["data"]["mutants"].to_string();
+    contains_all(&last, &["StockTests/testLast", "the compiler refused it: "]);
+}
+
+/// A test that fails now and then notices nothing by it, and what it does
+/// notice has to come back every time. A pass that a step of its own fails, or
+/// whose command never gets to its tests, says so for every mutant.
+#[test]
+fn a_swift_test_that_fails_now_and_then_is_asked_again() {
+    if !swift_is_here() {
+        return;
+    }
+    let manifest = "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n";
+    let project = project(
+        "swift-unsteady",
+        &[
+            ("Package.swift", manifest),
+            (
+                "Sources/Shop/Price.swift",
+                "public func warm(_ n: Int) -> Bool {\n    n > 0\n}\n",
+            ),
+            ("Sources/checks/main.swift", ""),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+
+final class ShopTests: XCTestCase {
+    func testIsWarm() throws {
+        let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
+        let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(warm(5) && tries.count != 2)
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let tries = Project::empty("swift-tries");
+    let tries = tries.root.join("tries").display().to_string();
+    let environment = [("TRIES", &*tries), ("SUPERCOV_STRONG_WORKERS", "1")];
+    let command =
+        "test -n \"$SUPERCOV_SWIFT_PASS$FAIL\" && test -n \"$FAIL\" && exit 3; swift test";
+    let ran = project.supercov_with(&["--", "sh", "-c", command], &environment);
+    ran.succeeds();
+    let pass = |name: &str, value: &str| {
+        let environment = [&environment[..], &[(name, value)]].concat();
+        let pass = ["runs", "latest", "mutants", "test"];
+        all(&project.supercov_with(&pass, &environment))
+    };
+    let errors = [
+        "2 ConditionalBoundaryReplacement: error",
+        "2 RelationalOperatorReplacement: error",
+    ];
+    let said = pass("FAIL", "yes");
+    contains_all(&said, &["the command (exit 3) did not get to its tests: "]);
+    assert_eq!(fared(&project), errors);
+    // One of the pass's own ends it without a verdict.
+    for (fault, judges) in [
+        ("fs.canonicalize#swift-strong.root", false),
+        ("fs.create_dir_all#swift-run.purpose", false),
+        ("fs.read#swift-judge.plan", true),
+        ("fs.open_with#swift-judge.results", true),
+        ("fs.read#swift-judge.authored", true),
+    ] {
+        let said = pass("SUPERCOV_TEST_FAULT", fault);
+        let place = fault.split('#').nth(1).unwrap();
+        assert!(fired_at(&said, place), "{fault}: {said}");
+        let why = "[supercov] the mutants of this package are not judged: ";
+        assert!(!judges || said.contains(why), "{fault}: {said}");
+        let fared = fared(&project).concat();
+        assert!(!fared.contains("killed"), "{fault}: {fared}");
+    }
+
+    // Now it runs as the command, and then for the one that lives it fails,
+    // passes without the mutant, passes again, and once more with nothing
+    // beside it; and for the other it fails, by itself again, and three times
+    // more, for it has the look of what comes and goes.
+    std::fs::write(&tries, "x").unwrap();
+    pass("AGAIN", "yes");
+    assert_eq!(
+        fared(&project),
+        [
+            "2 ConditionalBoundaryReplacement: survived",
+            "2 RelationalOperatorReplacement: killed",
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 11);
+}
+
+/// Supercov's own program stands in for `swift`, first on the path: a run that
+/// cannot find it, or whose path nothing can go on a PATH, says so.
+#[cfg(unix)]
+#[test]
+fn a_swift_run_that_cannot_put_its_own_program_first_says_so() {
+    for (label, fault, why) in [
+        (
+            "swift-program",
+            "current-exe",
+            "could not find Supercov's own program",
+        ),
+        ("swift:colon", "", "separator"),
+    ] {
+        let project = Project::empty(label);
+        project.write("Package.swift", MANIFEST);
+        project.write("Sources/Shop/Price.swift", PRICE);
+        let test = ["--", "swift", "test"];
+        let ran = project.supercov_with(&test, &[("SUPERCOV_TEST_FAULT", fault)]);
+        let said = ran.stderr();
+        assert_eq!(ran.code(), 1, "{label}: {said}");
+        assert!(said.contains(why), "{label}: {said}");
+    }
+}
+
+/// The stand-in is Swift itself for whoever starts it outside of a run.
+#[cfg(unix)]
+#[test]
+fn a_stand_in_without_a_run_is_swift_itself() {
+    let project = Project::empty("swift-stand-in");
+    let tools = Project::empty("swift-stand-in-tools");
+    tools.write_script("swift", "#!/bin/sh\necho \"swift was asked: $*\"\n");
+    let path = format!("{}:/usr/bin:/bin", tools.root.display());
+    let ran = project.supercov_with(&["__swift", "test", "-v"], &[("PATH", &path)]);
+    assert_eq!(ran.succeeds(), "swift was asked: test -v\n");
+}

@@ -189,7 +189,7 @@ fn lower_bound(constraint: &str) -> Option<(u32, u32)> {
     let mut numbers = constraint[digits..]
         .split(|character: char| !character.is_ascii_digit())
         .map(|number| number.parse().ok());
-    Some((numbers.next()??, numbers.next()??))
+    numbers.next().flatten().zip(numbers.next().flatten())
 }
 
 /// `path` and each directory it is in, the root (an empty path) last.
@@ -204,7 +204,8 @@ fn below<'p>(path: &'p str, directory: &str) -> Option<&'p str> {
     if directory.is_empty() {
         return Some(path);
     }
-    path.strip_prefix(directory)?.strip_prefix('/')
+    let rest = path.strip_prefix(directory);
+    rest.and_then(|rest| rest.strip_prefix('/'))
 }
 
 fn joined(directory: &str, name: &str) -> String {
@@ -253,7 +254,8 @@ impl DartFiles {
     }
 
     fn pubspec_of(&self, file: &str) -> Option<&Pubspec> {
-        self.packages.get(self.package_of(file)?)
+        let package = self.package_of(file);
+        package.and_then(|package| self.packages.get(package))
     }
 
     /// The packages beside the one at the root that its tests cannot reach, as
@@ -603,12 +605,12 @@ pub const RUNTIME: &str = ".supercov/dart";
 pub(crate) fn dart_string(text: &str) -> String {
     let mut written = String::with_capacity(text.len() + 2);
     written.push('\'');
-    for character in text.chars() {
+    text.chars().for_each(|character| {
         if matches!(character, '\\' | '\'' | '$') {
             written.push('\\');
         }
         written.push(character);
-    }
+    });
     written.push('\'');
     written
 }
@@ -639,11 +641,9 @@ fn owners(read: &[(&String, String, DartFileObligations)]) -> BTreeMap<String, S
     let mut owners = BTreeMap::new();
     for (library, _, obligations) in read {
         let directory = library.rsplit_once('/').map_or("", |(outer, _)| outer);
-        for part in &obligations.parts {
-            if let Some(part) = resolve(directory, part) {
-                owners.insert(part, (*library).clone());
-            }
-        }
+        let parts = obligations.parts.iter();
+        let parts = parts.filter_map(|part| resolve(directory, part));
+        owners.extend(parts.map(|part| (part, (*library).clone())));
     }
     owners
 }
@@ -683,12 +683,11 @@ pub fn prepare_dart_project(
     });
     let mut unparseable = Vec::new();
     let mut read = Vec::new();
-    for (file, parsed) in files.sources.iter().zip(parsed) {
-        match parsed {
-            Ok((source, obligations)) => read.push((file, source, obligations)),
-            Err(reason) => unparseable.push((file.clone(), reason)),
-        }
-    }
+    let parsed = files.sources.iter().zip(parsed);
+    parsed.for_each(|(file, parsed)| match parsed {
+        Ok((source, obligations)) => read.push((file, source, obligations)),
+        Err(reason) => unparseable.push((file.clone(), reason)),
+    });
     let import =
         |prefix: &str, name: &str| format!("import {} as {prefix};", runtime_file(workspace, name));
     let mut written = Vec::new();
@@ -761,8 +760,8 @@ pub fn prepare_dart_project(
             return None;
         }
         let call = format!("_$a.attach({})", dart_string(file));
-        let text = with_call_in_main(&text, &attaching, &call, "_$a.n").ok()??;
-        Some((file.clone(), text))
+        let text = with_call_in_main(&text, &attaching, &call, "_$a.n");
+        text.ok().flatten().map(|text| (file.clone(), text))
     });
     written.extend(attached.into_iter().flatten());
 
@@ -1049,6 +1048,35 @@ mod tests {
         assert_eq!(files.packages.keys().collect::<Vec<_>>(), [""]);
     }
 
+    /// A name no report could write is passed over, and so is a directory
+    /// with nothing in it. One that cannot be read stops the run.
+    #[test]
+    fn a_project_is_read_down_to_its_last_directory() {
+        let root = project(&[
+            ("app/pubspec.yaml", "name: a\n"),
+            ("app/lib/src/a.dart", ""),
+            ("scripts/build.dart", ""),
+        ]);
+        fs::create_dir_all(root.join("app/lib/empty")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"app/lib/\xff.dart");
+            fs::write(root.join(name), "").unwrap();
+        }
+        assert_eq!(found(&root).sources, ["app/lib/src/a.dart"]);
+        for (fault, at) in [
+            ("fs.file_type#dart-project.walk.file-type", ""),
+            ("fs.read_dir#dart-project.walk.read-dir@2", "app"),
+        ] {
+            let failed =
+                crate::fault::during(fault, || discover_dart_files(&root, false).map(|_| ()));
+            let error = failed.unwrap_err();
+            let named = format!("could not read {}: ", root.join(at).display());
+            assert!(error.starts_with(&named), "{fault}: {error}");
+        }
+    }
+
     #[test]
     fn generated_code_says_so_in_its_name_or_its_first_lines() {
         for (source, generated) in [
@@ -1136,6 +1164,11 @@ mod tests {
         let named = "arb-dir: lib/arb\noutput-dir: lib/said\noutput-localization-file: s.dart\n";
         assert!(!source(named, "lib/said/s_de.dart"));
         assert!(source(named, "lib/arb/app_localizations.dart"));
+        // One that says nothing, and one that is not in the project.
+        let nothing = "arb-dir: lib/arb\noutput-dir:\n";
+        assert!(!source(nothing, "lib/arb/app_localizations.dart"));
+        let outside = "output-dir: ../../said\n";
+        assert!(source(outside, "lib/l10n/app_localizations.dart"));
     }
 
     /// Somebody who names the source roots measures what is in them, but no
@@ -1219,6 +1252,8 @@ mod tests {
                 "lib/a.dart",
                 "part 'src/a_part.dart';\npart 'src/a.g.dart';",
             ),
+            ("lib/out.dart", "part '../../elsewhere.dart';\n"),
+            ("lib/i_part.dart", "part of 'h.freezed.dart';\ni() {}"),
             ("lib/src/a_part.dart", "part of '../a.dart';\nf() {}"),
             ("lib/src/a.g.dart", "part of '../a.dart';\nf() {}"),
             ("lib/g.dart", generated),
@@ -1261,7 +1296,7 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(project.measured, 3);
+        assert_eq!(project.measured, 5);
         let kinds = project.manifest.limitations.iter();
         let kinds = kinds.map(|limitation| limitation["kind"].as_str().unwrap());
         assert_eq!(kinds.collect::<Vec<_>>(), ["file-does-not-parse"; 3]);
@@ -1367,5 +1402,6 @@ mod tests {
         assert_eq!(upwards("a/b").collect::<Vec<_>>(), ["a/b", "a", ""]);
         assert_eq!(below("a/b/c", "a/b"), Some("c"));
         assert_eq!(below("a/bc", "a/b"), None);
+        assert_eq!(below("b", "a"), None);
     }
 }

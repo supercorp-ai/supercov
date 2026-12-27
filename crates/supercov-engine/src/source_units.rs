@@ -769,6 +769,7 @@ pub fn code(path: &str, source: &str) -> Option<Code> {
         ending if crate::cpp_project::is_source_ending(ending) => {
             Some(crate::cpp_outline::outline(source, true))
         }
+        "swift" => Some(crate::swift_outline::outline(source)),
         _ => return None,
     }?;
     Some(build(source, outline))

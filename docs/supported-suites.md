@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, C++, and Swift today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -16,6 +16,7 @@ npx supercov -- vendor/bin/phpunit
 npx supercov -- dotnet test
 npx supercov -- flutter test
 npx supercov -- ctest --test-dir build
+npx supercov -- swift test
 ```
 
 ## Language support
@@ -34,6 +35,7 @@ npx supercov -- ctest --test-dir build
 | C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | C and C++ | Available | `npx supercov -- ctest --test-dir build` | Mull 0.40.0's mutants and more |
+| Swift | Available | `npx supercov -- swift test` | Muter 17's mutants |
 | Zig | Coming soon | — | — |
 
 The npm-distributed CLI requires Node.js 22 or newer for every language.
@@ -44,10 +46,9 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
 that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
-PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
-C++ on Linux and macOS), each validated against its tool on public projects. The
-Mutation testing column of
-each runner table below says whether that runner's tests run against mutants.
+PHP, C#, Dart, Swift, C and C++ are fully supported (the strong pass of Python,
+Ruby and Swift on Linux and macOS), each validated against its tool on public
+projects. The Mutation testing column of each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
 report, from its coverage; its mutants are `error` in a strong pass, counted
 per runner. See
@@ -1138,6 +1139,22 @@ whose operands are no `bool`, and one of `dynamic`.
 A library built for several frameworks is compiled for each, and its code is
 counted once: covered where a test of any of them reached it.
 
+How many times as long as the plain `dotnet test` each takes (4 CPUs, .NET 9
+and 10, medians of three, 2026-12-27), run again as it is, and after an edit of
+one source file:
+
+| Project | coverlet, again | Supercov, again | coverlet, after an edit | Supercov, after an edit |
+| --- | ---: | ---: | ---: | ---: |
+| GuardClauses | 1.14x | 1.04x | 1.10x | 1.30x |
+| FluentValidation | 1.30x | 1.04x | 1.29x | 1.23x |
+| MediatR | 1.04x | 1.09x | 1.07x | 1.19x |
+| MoreLINQ | 2.39x | 1.14x | 1.97x | 1.37x |
+
+What an edit costs more is the start of Supercov's part, a second or two: it
+ends with each run, where the SDK's own compiler stays for the next build.
+MediatR is compiled each time, edited or not. coverlet and Supercov say the
+same of every line that both measure in these four.
+
 A few things to know:
 
 - F#, Visual Basic, Razor views and components, and .NET Framework's own
@@ -1245,6 +1262,69 @@ npx supercov -- dart test
 npx supercov -- flutter test
 ```
 
+## Swift
+
+| Runner | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| Swift Testing, with `swift test` | Exact per test, tests that run at the same time included | Swift 6.2 or newer | Yes |
+| XCTest, with `swift test` | Exact per test, `--parallel` included | Swift 6.2 or newer | Yes |
+| A program of a package, with `swift run` | Aggregate: its coverage counts run-wide | Swift 6.2 or newer | No: it has no tests to run |
+| `xcodebuild test`, simulators and devices | Not measured yet | — | Not yet |
+
+Swift is measured on Linux and macOS, and not on Windows yet.
+
+Supercov writes its probes into an isolated copy of the package and runs your
+own command there. Your `Package.swift` stays as it is, nothing has to be
+installed, and no line moves: a failure and a crash name the lines you wrote.
+The copy keeps what it built, so the next run compiles only what you changed.
+The first run also builds the tool that writes the probes, once for each Swift
+you use.
+
+A test is credited with what it ran and what the tasks it started ran, its
+`setUp`, `init` and `tearDown` included. Each argument of a parameterized test
+counts for that test. What code hands to another thread or to a dispatch queue
+counts for the run and for no test. So does a program that a test starts on
+macOS, and a Swift Testing exit test there; on Linux both are credited to the
+test. A tag of Swift Testing stays a tag, so `--tag slow` picks the tests with
+`.tags(.slow)`, from Swift 6.3 on: 6.2 tells nobody of a test's tags.
+
+What counts as source is the Swift of the targets the package describes, tests
+excluded. The C, C++ and Objective-C in a package is not measured, nor are
+packages it depends on, those beside it on disk included. What `#if` leaves out
+on the system you run on is not there to measure.
+
+Every statement, function, branch and decision is measured: `if`, `guard`,
+`while` and `repeat` with each of their conditions, optional bindings among
+them, `where`, `?:`, `??`, the cases of a `switch`, whether a `for` had anything
+to go through, and `&&` and `||` wherever they stand. `?.` is not a branch, and
+a pattern (`if case`) or `#available` has a branch and no condition for MC/DC.
+
+A decision of more than 24 conditions keeps its outcome and has no MC/DC.
+
+Where the compiler refuses a probe, Supercov takes that probe out, builds again,
+and names the place in the run as a measurement limit. Two more places are
+limits: a `?:`, `??`, `&&` or `||` in the first value of a property or in a
+default argument, where no probe can stand, and code given to a macro. In a
+result builder, a SwiftUI `body` for example, a `for` has no branch for having
+nothing to go through.
+
+A few things to know:
+
+- `swift test` in a script, a Makefile or `sh -c` is measured too. For a package
+  in a directory below the one you run Supercov in, the command has to say
+  `swift test` itself.
+- A condition given to a function as an `@autoclosure` that never looks at it
+  still counts as run.
+- When a test crashes the process, what it ran until then is kept, and the
+  tests after it do not run, as without Supercov.
+
+```sh
+npx supercov -- swift test
+npx supercov -- swift test --parallel
+npx supercov -- swift test --filter ParserTests
+npx supercov mutants -- swift test
+```
+
 ## Containers, VMs, and remote execution
 
 Supercov can collect from supported processes launched through a container, VM,
@@ -1273,7 +1353,7 @@ and include the exact command and runner output when opening an issue.
 
 | Tests | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2026, or newer | Yes |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2019, or newer | Yes |
 | Catch2 2 and 3 | Exact per test case; its sections count together | — | Yes |
 | doctest 2.4 or newer | Exact per test case; its subcases count together | — | Yes |
 | Unity | Exact per test | — | Yes |
@@ -1284,7 +1364,7 @@ Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
 builds are of several configurations: name yours as you would without Supercov
 (`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
-measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
+measured: use clang-cl with Ninja.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your

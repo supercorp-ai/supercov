@@ -32,6 +32,8 @@ pub(crate) struct CppMutant {
     pub(crate) number: u32,
     /// The number its place leaves in the object file.
     pub(crate) site: u32,
+    /// The region of its file it is in.
+    pub(crate) region: usize,
     pub(crate) mutator: &'static str,
     pub(crate) replacement: &'static str,
     /// The operator, or all of what is mutated where that has none.
@@ -346,23 +348,34 @@ pub(crate) fn of_the_build(
     compiled: &[Compiled],
     dropped: &Dropped,
 ) -> Result<BuiltMutants, String> {
-    let mut marks = BTreeMap::<&str, BTreeSet<u32>>::new();
-    for (file, (digest, numbers)) in compiled.iter().flat_map(|object| &object.files) {
-        if project.digests.get(file) == Some(digest) {
-            marks.entry(file).or_default().extend(numbers);
+    let marks_of = |by_region: bool| {
+        let mut marks = BTreeMap::<&str, BTreeSet<u32>>::new();
+        let objects = compiled.iter();
+        let objects = objects.filter(|object| object.by_region == by_region);
+        for (file, (digest, numbers)) in objects.flat_map(|object| &object.files) {
+            if project.digests.get(file) == Some(digest) {
+                marks.entry(file).or_default().extend(numbers);
+            }
         }
-    }
+        marks
+    };
+    let (marks, regions) = (marks_of(false), marks_of(true));
     let none = BTreeSet::new();
     let of_a_file = |(path, first, file): &(String, u32, CppFile)| {
         let marks = marks.get(path.as_str()).unwrap_or(&none);
+        let regions = regions.get(path.as_str());
+        let is_there = |mutant: &CppMutant| {
+            marks.contains(&mutant.site)
+                || regions.is_some_and(|marks| file.is_compiled(mutant.region, marks))
+        };
         let refused = dropped.get(path);
         let refused = refused.filter(|(digest, _)| project.digests.get(path) == Some(digest));
         let refused = refused.map_or(&none, |(_, numbers)| numbers);
         // fault-site: cpp-mutants.of-the-build
         let source = fs::read(state.original(path)).map_err(|error| format!("{path}: {error}"))?;
         let listed = candidates(file, &source).into_iter().zip(&file.mutants);
-        let built = listed
-            .filter(|(_, mutant)| marks.contains(&mutant.site) && !refused.contains(&mutant.site));
+        let built =
+            listed.filter(|(_, mutant)| is_there(mutant) && !refused.contains(&mutant.site));
         let built = built.map(|(listed, mutant)| (listed, first + mutant.number));
         Ok::<_, String>((path.clone(), built.collect::<Vec<_>>()))
     };
