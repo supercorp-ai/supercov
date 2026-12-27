@@ -1464,7 +1464,11 @@ impl<'a> RustObligationCollector<'a> {
             let list = expression
                 .match_arm_list()
                 .expect("a tree parsed without errors has every part its syntax requires");
-            let arms = list.arms().collect::<Vec<_>>();
+            // The last arm of those this target has.
+            let arms = list
+                .arms()
+                .filter(|arm| !in_test_code(&self.compiled_out, arm.syntax().text_range()))
+                .collect::<Vec<_>>();
             let last = arms.len().saturating_sub(1);
             for (index, arm) in arms.iter().enumerate() {
                 let range = arm.syntax().text_range();
@@ -3329,7 +3333,7 @@ fn numbered_file(
     }
     let edition = parsed.edition;
     let (mut insertions, skipped_attributed_statement) =
-        probe_insertions(file, source, runtime_path, test_file, parsed);
+        probe_insertions(file, source, runtime_path, test_file, parsed, &compiled_out);
 
     // Nothing survives in code the compiler leaves out; a probe there would
     // name an obligation the manifest no longer has, if the item were built.
@@ -3506,6 +3510,7 @@ fn probe_insertions(
     runtime_path: &str,
     test_file: bool,
     parsed: ParsedSource,
+    compiled_out: &[TextRange],
 ) -> (Vec<Insertion>, bool) {
     let ParsedSource {
         parse,
@@ -3810,7 +3815,11 @@ fn probe_insertions(
         let list = expression
             .match_arm_list()
             .expect("a tree parsed without errors has every part its syntax requires");
-        let arms = list.arms().collect::<Vec<_>>();
+        // An arm this target leaves out is in no build: nothing passes it over.
+        let arms = list
+            .arms()
+            .filter(|arm| !in_test_code(compiled_out, arm.syntax().text_range()))
+            .collect::<Vec<_>>();
         if arms.is_empty() {
             continue;
         }
