@@ -6,6 +6,7 @@
 # BIN holds supercov, zz_wide and JaCoCo's two jars. MODES picks the parts.
 set -u
 name=$1
+(while sleep 60; do echo "MEMORY $(free -m | awk '/^Mem/{print $7}') MB free"; done) &
 root=$(cd "$(dirname "$0")/.." && pwd)
 BIN=$(cd "$BIN" && pwd)
 MODES=${MODES:-tests mutants strong}
