@@ -5200,8 +5200,8 @@ impl Enumerator<'_> {
                 }
             }
             "navigation_expression" => {
-                let safe = children(node).any(|child| child.kind() == "?.");
-                if context == Context::Condition && !safe {
+                // A condition is no `a?.b`: that may be null.
+                if context == Context::Condition {
                     self.negate(node);
                 }
                 let receiver = named_children(node)
