@@ -1,0 +1,55 @@
+name: scratch Ruby answers old and new
+on:
+  push:
+    branches: [scratch/rubyrec2]
+concurrency: { group: scratch-rubyrec2, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: |
+          mkdir -p out && cp scripts/speed -R out/speed
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/new
+          git checkout -q "$(git merge-base HEAD origin/main)"
+          cargo build -q --profile measure -p supercov && cp target/measure/supercov out/old
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+  answers:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: i18n, ruby: "3.3", repo: ruby-i18n/i18n, ref: v1.14.6, test: "bundle exec rake test TESTOPTS=--seed=1" }
+          - { name: money, ruby: "3.3", repo: RubyMoney/money, ref: v6.19.0, test: "bundle exec rspec --seed 1" }
+          - { name: rack, ruby: "3.4", repo: rack/rack, ref: v3.1.8, test: "bundle exec rake test TESTOPTS=--seed=1" }
+          - { name: rack-4, ruby: "4.0", repo: rack/rack, ref: v3.1.8, test: "bundle exec rake test TESTOPTS=--seed=1" }
+          - { name: liquid, ruby: "3.3", repo: Shopify/liquid, ref: v5.5.0, test: "bundle exec rake base_test TESTOPTS=--seed=1" }
+          - { name: csv, ruby: "3.4", repo: ruby/csv, ref: v3.3.5, test: "bundle exec ruby run-test.rb" }
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: "${{ runner.temp }}/out" }
+      - uses: ruby/setup-ruby@v1
+        with: { ruby-version: "${{ matrix.ruby }}" }
+      - name: compare
+        run: |
+          chmod +x $RUNNER_TEMP/out/old $RUNNER_TEMP/out/new; mkdir -p $RUNNER_TEMP/ans; W=$PWD
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }} $RUNNER_TEMP/p; cd $RUNNER_TEMP/p
+          bundle config set --local path vendor/bundle && bundle install --quiet
+          n=0
+          for b in old new old new; do n=$((n+1))
+            $RUNNER_TEMP/out/$b -- ${{ matrix.test }} > $RUNNER_TEMP/log 2>&1 || tail -40 $RUNNER_TEMP/log
+            grep -E "Ruby coverage|timings" $RUNNER_TEMP/log
+            id=$(ls -t .supercov/runs | grep run_ | head -1)
+            node $W/scripts/speed/answers.mjs $RUNNER_TEMP/out/$b $PWD $id $RUNNER_TEMP/ans/ans-$n.json | tail -1
+          done
+          python3 -I $W/st/cmp.py $RUNNER_TEMP/ans | cut -c1-700
+          exit ${PIPESTATUS[0]}
