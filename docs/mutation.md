@@ -1551,23 +1551,33 @@ three from a checkout to the last verdict, builds included
 | --- | ---: | ---: | ---: | ---: | ---: |
 | swift-log | 58 / 215 | 56 | 56 | 89.2 s | 93.6 s |
 | swift-argument-parser | 221 / 384 | 219 | 219 | 1,049.0 s | 233.3 s |
-| Vapor's utilities | @VM@ / @VS@ | @VJ@ | @VE@ | @VTM@ s | @VTS@ s |
+| Vapor's utilities | 98 / 265 | 97 | 92 | 1,173.9 s | 901.9 s |
 | swift-algorithms | 16 / 922 | 12 | 12 | 74.3 s | 307.8 s |
 | swift-collections' deques | 95 / 1,237 | 18 | 18 | 657.2 s | 1,149.6 s |
 
 Read the times beside the number of mutants. Muter writes all of its mutants
 into the source, and what the compiler refuses stops its build. So that it
 could run at all, those were turned off for it first, and no time counts that:
-817 in swift-algorithms and 979 in swift-collections. Supercov leaves out only
-what is refused, by itself. Where Muter runs most of its mutants, Supercov
-takes 4.5x less (swift-argument-parser); where it runs few, Supercov takes
-longer in all and less for each mutant.
+77 in Vapor, 817 in swift-algorithms and 979 in swift-collections. Supercov
+leaves out only what is refused, by itself. Supercov takes 4.5x less on
+swift-argument-parser and 1.3x less on Vapor, about as long on swift-log, and
+longer in all on the two where Muter runs few. For each mutant it takes less on
+all five.
 
 Joined are the mutants that both gave a verdict on, a time limit counted as
 killed. Of Muter's 95 in swift-collections, 77 are in code that an `#if` keeps
 out of the build. Muter says that they survived; Supercov does not list them.
 
-A verdict can differ from run to run where a test hangs on the order of a `Set`
+They differ on five, all in Vapor: killed for Muter, survived for Supercov.
+With only that change in the source, `swift test` passed three times of three
+for each of them. Vapor's tests fail now and then with no mutant at all.
+Supercov runs a test that failed again, and without the mutant, before it says
+killed. Of Muter's 98 verdicts there, 10 were not the same in its three runs;
+of Supercov's 265, 3 were not the same in four. Now and then the tests end in a
+crash of their own, which leaves a tool nothing to judge by: such a run was
+made again, for either tool, and is not in the times.
+
+A verdict can also differ from run to run where a test hangs on the order of a `Set`
 or a `Dictionary`, which Swift makes anew for each process. It did for one
 mutant in swift-log and one in swift-argument-parser: each was killed in three
 of Supercov's four runs.
