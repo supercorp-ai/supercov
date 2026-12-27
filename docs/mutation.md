@@ -1018,7 +1018,8 @@ file.
   program that fails there without a mutant runs in the copy itself, one
   mutant at a time.
 - **Limits**: ten times the processor time the tests take, at least 200 ms,
-  past which the mutant is a `timeout`; and, on Linux, 4 GB of memory.
+  past which the mutant is a `timeout`; and, on Linux and Windows, 4 GB of
+  memory.
 - **`ctest`'s own rules** hold: a test with `PASS_REGULAR_EXPRESSION`,
   `WILL_FAIL` or `SKIP_RETURN_CODE` is run and judged by `ctest`, and a script
   test runs whole.
