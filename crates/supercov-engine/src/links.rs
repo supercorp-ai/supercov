@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fault_fs as fs;
 use crate::lifecycle::remove_scratch_tree_deferred;
-use crate::workspace::{WorkspaceError, create_link, io_error};
+use crate::workspace::{WorkspaceError, io_error};
 
 pub(crate) struct Links<'a> {
     /// The project in whose store the directory is.
@@ -64,7 +64,7 @@ impl<'a> Links<'a> {
             return Ok(());
         }
         let at = self.free(name)?;
-        create_link(text, &at, false).map_err(|error| io_error(&at, error))
+        fs::symlink(text, &at).map_err(|error| io_error(&at, error))
     }
 
     /// Where `name` is to be, with nothing there: the caller makes it.
