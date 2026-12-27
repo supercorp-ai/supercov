@@ -72,6 +72,9 @@ mod dart_runners;
 pub mod dart_strong;
 pub mod dart_workspace;
 pub mod decision_shape;
+// Windows links each dependency to where it is installed.
+#[cfg_attr(windows, allow(dead_code))]
+mod dependents;
 #[cfg(unix)]
 pub mod docker_proxy;
 pub mod evidence_archive;
@@ -117,6 +120,7 @@ pub mod jvm_schemata;
 pub mod jvm_strong;
 mod kotlin_grammar;
 pub mod lifecycle;
+mod links;
 pub mod metric_selection;
 pub mod mutant_list;
 pub mod mutants_query;

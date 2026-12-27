@@ -36,8 +36,8 @@ use crate::{
     run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings},
     served_tests::ServedTest,
     workspace::{
-        cached_workspace_path, prepare_timed_workspace, prune_cached_workspace_sources,
-        sync_command_outputs, workspace_output_baseline,
+        cached_workspace_path, output_baseline_of, prepare_timed_workspace,
+        prune_cached_workspace_sources, sync_command_outputs,
     },
 };
 
@@ -839,7 +839,12 @@ fn run_javascript(
     // Supercov's runtime is written while the project is read and copied.
     let beside =
         crate::workspace::beside_copy(&root, cleanup.lock()).map_err(|error| error.to_string())?;
-    let dependencies = crate::workspace::Dependencies::start(&root, beside("dependencies"));
+    let dependencies = crate::workspace::Dependencies::start(
+        &root,
+        &request.command,
+        beside("dependencies"),
+        prior_workspace.clone(),
+    );
     let runtime = RuntimeFiles::start(beside("runtime"), &collector_id);
     let repository = crate::workspace::WorkspaceRepository::start(&root, beside("repository"));
     let environment = std::env::vars().collect::<BTreeMap<_, _>>();
@@ -1101,8 +1106,10 @@ fn run_javascript(
     // afterwards: from here on, nothing else is written to the copy but in
     // Supercov's own directory.
     let mut baseline = Some({
-        let workspace = workspace.clone();
-        crate::threads::spawn(move || crate::fault::aside(|| workspace_output_baseline(&workspace)))
+        let (workspace, beside) = (workspace.clone(), copy.beside);
+        crate::threads::spawn(move || {
+            crate::fault::aside(|| output_baseline_of(&workspace, beside))
+        })
     });
 
     let evidence_relative = format!(".supercov/evidence/{run_id}");
@@ -2075,7 +2082,7 @@ fn run_javascript(
 
 /// Where JavaScript builds write their output: none is source, and the copy
 /// a command runs in starts without them.
-const BUILD_OUTPUTS: &[&str] = &[
+pub(crate) const BUILD_OUTPUTS: &[&str] = &[
     ".next",
     ".nuxt",
     ".output",

@@ -15,7 +15,7 @@
 // copy with the process's runtime there, so a sandboxed script is measured.
 const { isAbsolute, resolve, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
-const { callSites, files, isRewritten, isURL, measuredFiles, part, pathOf, relativePath } = require("./processStart.cjs");
+const { builtin, callSites, files, isRewritten, isURL, measuredFiles, part, pathOf, relativePath } = require("./processStart.cjs");
 const { existsSync, readFileSync, realpathSync, statSync } = files;
 
 const workspace = resolve(__dirname, "../..") + sep;
@@ -134,9 +134,18 @@ function authoredFile(file) {
     const inside = local(file);
     return inside !== undefined && isRewritten(inside) ? authoredText(inside) : file;
 }
+// The measured file that what runs now makes a text of, by its path in the copy.
+let asText;
+/** Runs `make`, in which everything reads `file` as its author wrote it. */
+function readAsWritten(file, make) {
+    asText ??= new (builtin("async_hooks").AsyncLocalStorage)();
+    return asText.run(local(file), make);
+}
 /** The file to read for `target`, which `above` was called with. */
 function asAuthored(target, above) {
     const inside = local(target);
+    if (inside !== undefined && inside === asText?.getStore())
+        return authoredFile(target);
     return inside !== undefined && authored.has(inside) && readByTest(above) && isRewritten(inside)
         ? authoredText(inside)
         : target;
@@ -220,4 +229,4 @@ function listName(files) {
     return `${text.length}-${(hash >>> 0).toString(16)}`;
 }
 
-module.exports = { asAuthored, authoredFile, copyOf, inCopy: local, workspace };
+module.exports = { asAuthored, authoredFile, copyOf, inCopy: local, readAsWritten, workspace };
