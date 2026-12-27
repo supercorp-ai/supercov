@@ -25,7 +25,7 @@ namespace System
     public struct Char { }
     public struct Double { }
     public struct Int32 { public static bool TryParse(string text, out int number) { number = 0; return false; } }
-    public struct Int64 { }
+    public struct Int64 { public const long MaxValue = 9223372036854775807; }
     public struct IntPtr { }
     public struct UIntPtr { }
     public struct UInt32 { }

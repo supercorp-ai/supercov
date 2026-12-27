@@ -17,6 +17,7 @@ counts and verdicts can be compared with that tool's:
 | Rust | cargo-mutants 27.1.0 | Full, under `cargo test` (libtest and doctests) and cargo-nextest |
 | Java, Kotlin | PIT 1.17.1, its default mutators | Full, under JUnit 5, JUnit 4, Kotest, Spock and TestNG, with Maven, Gradle and Ant |
 | Go | Gremlins 0.6.0, every mutator | Full, under `go test` |
+| C# | Stryker.NET 5.2.0, its Standard level | Full, under xUnit, NUnit and MSTest, on .NET 5 and later |
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 
 Each language was validated against its tool on public projects (see
@@ -60,7 +61,7 @@ switched on and records what the established tools record:
 | `timeout` | A test hit its time, evaluation or JVM heap limit with the mutant in place |
 | `no-coverage` | No test ran the mutated code |
 | `equivalent` | No test can tell it from the original, proven before running it; left out of the score |
-| `unviable` | The mutant does not compile (Rust and Go); counted apart and left out of the score |
+| `unviable` | The mutant does not compile (Rust, Go and C#); counted apart and left out of the score |
 | `unplaceable` | No switch could be placed for it in the pass's build (JavaScript), so it was not run; counted apart and left out of the score |
 | `error` | The pass could not give it a verdict, with the reason; left out of the score |
 
@@ -611,6 +612,7 @@ no mutants shows none of this.
 | Rust | `cargo test` (libtest and doctests), cargo-nextest; wasm in Node, under WASI and in Chrome |
 | Java, Kotlin | JUnit 5, JUnit 4 (through Vintage and under Ant's `<junit>`), Kotest, Spock, TestNG; Maven, Gradle, Ant |
 | Go | `go test` |
+| C# | xUnit 2, 3 and 4, NUnit, MSTest, with VSTest or Microsoft.Testing.Platform |
 | Ruby | RSpec, Minitest, test-unit, Cucumber |
 
 ### JavaScript and TypeScript
@@ -917,6 +919,21 @@ own.
 
 Limits: floating-point operations have no value probe. On Windows, the
 command's flags are read only from a `go test` the command names itself.
+
+### C#
+
+The project is compiled once with every mutant in it, each behind a switch,
+and one process runs its tests with one mutant after another, through xUnit's,
+NUnit's or MSTest's own runner. A mutant that a test fails on counts as killed
+only if that test passes without it. One in code that runs once, such as a
+static field's value, is tried with every test. `// Stryker disable` comments
+leave mutants out, as in Stryker.NET.
+
+Limits: tests have to run on .NET 5 or later, and a project built for several
+frameworks is tried on the newest one its tests have. Settings that a
+`.runsettings` file or the command gives the tests are not passed on. Where
+the tests of a web application cannot be set up twice in one process, a mutant
+often needs a process of its own, which takes longer.
 
 ### Ruby
 
