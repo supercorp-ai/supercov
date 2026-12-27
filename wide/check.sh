@@ -47,6 +47,7 @@ measure() {
 measure coverage "${compile[@]}"
 if [[ " $MODES " == *" tests "* ]]; then
   includes=$(python3 "$root/wide/packages.py" .)
+  rm -rf .supercov/workspaces # http4k includes every directory with a build file
   touch "$RUNNER_TEMP/plain"; started=$SECONDS
   # Apache RAT counts what the run before left in .supercov.
   MAVEN_OPTS="-Drat.skip=true -Djacoco.skip=true" JAVA_TOOL_OPTIONS="-javaagent:$BIN/jacocoagent.jar=destfile=$RUNNER_TEMP/jacoco.exec,append=true,classdumpdir=$RUNNER_TEMP/classes,includes=$includes" \
