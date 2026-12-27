@@ -25,7 +25,8 @@ use mago_syntax::ast::{
     ConstantAccess, Expression, Hint, Literal, Node, Program, TriviaKind, UnaryPostfixOperator,
 };
 
-use self::classes::{Classes, Names};
+use self::classes::Classes;
+pub(crate) use self::classes::{Composer, Names};
 use self::tree::{Around, Text, fitted};
 use crate::coverage_analysis::PointKind;
 use crate::mutant_list::{CandidateMutant, ListedMutants, MutantOperator, MutantsFile};
