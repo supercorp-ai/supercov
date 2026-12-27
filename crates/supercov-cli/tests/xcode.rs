@@ -79,7 +79,7 @@ fn mutants_fare(project: &Project, destination: &str) {
     // The app is started for many of them, and not Xcode for each.
     let told = all(&said);
     assert!(!told.contains("could be run"), "{told}");
-    let killed = ["runs", "latest", "mutants", "--status", "killed"];
+    let killed = ["runs", "latest", "mutants", "--status", "killed", "--json"];
     contains_all(&project.supercov(&killed).succeeds(), &["Labels/few()"]);
 }
 
