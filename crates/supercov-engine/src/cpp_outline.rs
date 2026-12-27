@@ -84,21 +84,22 @@ fn parameters(source: &str, list: Node) -> String {
 }
 
 /// A function's name, with what it takes, and what kind it is.
-fn function(source: &str, node: Node, of_a_type: bool) -> Option<(String, &'static str)> {
-    let mut declarator = node.child_by_field_name("declarator")?;
-    while declarator.kind() != "function_declarator" {
-        let inner = declarator.child_by_field_name("declarator");
-        declarator = inner.or_else(|| declarator.named_child(0))?;
-    }
-    let name = declarator.child_by_field_name("declarator")?;
-    let list = declarator.child_by_field_name("parameters")?;
-    let name = collapsed(&source[name.byte_range()]);
+fn function<'n>(source: &str, node: Node<'n>, of_a_type: bool) -> Option<(String, &'static str)> {
+    let inner = |node: Node<'n>| node.child_by_field_name("declarator");
+    let mut declarators = std::iter::successors(inner(node), |declarator| {
+        inner(*declarator).or_else(|| declarator.named_child(0))
+    });
+    let declarator = declarators.find(|one| one.kind() == "function_declarator")?;
+    let text = |name: Node| collapsed(&source[name.byte_range()]);
+    let name = inner(declarator).map_or(String::new(), text);
+    let list = declarator.child_by_field_name("parameters");
+    let list = list.map_or(String::new(), |list| parameters(source, list));
     let kind = if of_a_type || name.contains("::") {
         "method"
     } else {
         "function"
     };
-    Some((format!("{name}({})", parameters(source, list)), kind))
+    Some((format!("{name}({list})"), kind))
 }
 
 fn is_a_scope(node: Node) -> bool {

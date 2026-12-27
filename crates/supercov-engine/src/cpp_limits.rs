@@ -25,8 +25,9 @@ pub(crate) enum Ended {
 fn failed_or_passed(status: std::io::Result<std::process::ExitStatus>) -> Ended {
     match status {
         Ok(status) if status.success() => Ended::Passed,
-        Ok(status) => Ended::Failed(status.to_string()),
-        Err(error) => Ended::Failed(error.to_string()),
+        other => {
+            Ended::Failed(other.map_or_else(|error| error.to_string(), |status| status.to_string()))
+        }
     }
 }
 
@@ -56,6 +57,12 @@ impl Limits {
             memory,
         }
     }
+}
+
+/// Calls it again for as long as a signal ends it.
+#[cfg(unix)]
+fn until_done(mut call: impl FnMut() -> std::io::Result<()>) {
+    while call().is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted) {}
 }
 
 impl Watch {
@@ -145,15 +152,13 @@ impl Watch {
         // number, and its group's, stay its own until what it left is ended.
         unsafe {
             let mut about: libc::siginfo_t = std::mem::zeroed();
-            while libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut about,
-                libc::WEXITED | libc::WNOWAIT,
-            ) != 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-            }
+            until_done(|| {
+                let options = libc::WEXITED | libc::WNOWAIT;
+                match libc::waitid(libc::P_PID, child.id(), &mut about, options) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
         }
         running().remove(&child.id());
         Tree(leader).stop();
@@ -221,5 +226,48 @@ impl Watch {
             Ok(status) if status.code().is_some_and(|code| OVER.contains(&code)) => Ended::TimedOut,
             status => failed_or_passed(status),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_ends_or_is_ended() {
+        let watch = Watch::default();
+        watch.patrol(&AtomicBool::new(true));
+        let limits = |wall| Limits {
+            wall: Duration::from_millis(wall),
+            ..Limits::of(Duration::from_secs(20), true)
+        };
+        let of = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| watch.patrol(&over));
+            assert_eq!(watch.run(of("exit 0"), limits(20_000)), Ended::Passed);
+            let failed = watch.run(of("exit 3"), limits(20_000));
+            assert_eq!(failed, Ended::Failed("exit status: 3".into()));
+            assert_eq!(watch.run(of("sleep 20"), limits(100)), Ended::TimedOut);
+            over.store(true, Ordering::Relaxed);
+        });
+        let none = watch.run(Command::new("/no/such/program"), limits(100));
+        assert!(matches!(none, Ended::Failed(_)));
+        let error = Err(std::io::Error::other("gone"));
+        assert_eq!(failed_or_passed(error), Ended::Failed("gone".into()));
+        let mut left = 2;
+        until_done(|| {
+            left -= 1;
+            match left {
+                0 => Ok(()),
+                _ => Err(std::io::ErrorKind::Interrupted.into()),
+            }
+        });
+        assert_eq!(left, 0);
+        until_done(|| Err(std::io::Error::other("no such child")));
     }
 }
