@@ -58,13 +58,17 @@ macro_rules! sources {
 }
 
 /// Supercov's part of a C# build, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 20] = sources![
+const SOURCES: [(&str, &str); 27] = sources![
     "supercov.targets",
     "runtime/Supercov.cs",
     "runtime/Netstandard.cs",
     "hooks/AspNet.cs",
     "hooks/MSTest.cs",
     "hooks/NUnit.cs",
+    "hooks/RunMSTest.cs",
+    "hooks/RunNUnit.cs",
+    "hooks/RunXunit2.cs",
+    "hooks/RunXunit3.cs",
     "hooks/Tests.cs",
     "hooks/Xunit2.cs",
     "hooks/Xunit3.cs",
@@ -79,6 +83,9 @@ const SOURCES: [(&str, &str); 20] = sources![
     "compiler/Renderer.cs",
     "compiler/Sample.cs",
     "compiler/Server.cs",
+    "compiler/Strong.cs",
+    "compiler/Switches.cs",
+    "worker/Worker.cs",
 ];
 
 /// What two versions of that part differ by.
@@ -783,6 +790,13 @@ impl Service {
             Some((_, why)) => Err(why),
             None => Err(compiler.last_words()),
         }
+    }
+
+    /// The `dotnet` that the build of the project with `map` ran with.
+    pub(crate) fn dotnet(&self, map: &Path) -> Result<PathBuf, String> {
+        let asked = Asked::of(map).ok_or("what its build asked of the compiler is not kept")?;
+        let roslyn = self.shared.roslyn(&asked.targets, &asked.host)?;
+        Ok(roslyn.dotnet())
     }
 
     /// The project files that the SDK's own compiler had to compile, and why.
