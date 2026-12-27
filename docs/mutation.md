@@ -1301,7 +1301,11 @@ included, the first time and then again:
 Of the mutants both tools judged, GuardClauses' 225 and MoreLINQ's 2,091 got
 the same verdict from both, and so did 4,546 of FluentValidation's 4,553, 989
 of Polly's 990 and 1,921 of Serilog's 2,034. The others were written into the
-source, one at a time, and the project's own tests run on it: @@
+source, one at a time, and the project's own tests run on it. They gave
+Supercov's verdict on all but one, which does not compile when written out.
+Stryker.NET counts 112 of Serilog's as killed by a test that compares compiled
+code, which any mutant switch changes; five of FluentValidation's are in a file
+that its test project compiles into itself.
 
 Where the tests of a web application cannot be set up twice in one process,
 Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
