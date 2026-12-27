@@ -311,8 +311,8 @@ impl Beside {
     }
 
     pub(crate) fn started(mut self) -> Option<EarlyStart> {
-        let starting = self.0.take()?;
-        starting.join().unwrap_or_else(crate::threads::rethrow)
+        let ended = self.0.take().map(crate::threads::Thread::join);
+        ended.and_then(|started| started.unwrap_or_else(crate::threads::rethrow))
     }
 }
 

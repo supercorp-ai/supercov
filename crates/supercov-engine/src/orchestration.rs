@@ -327,6 +327,10 @@ mod tests {
             )
         });
         assert!(refused.is_err());
+        let refused = crate::fault::during("signal-install", || {
+            execute_plan_started(&plan, None, SupervisionOptions::default(), &mut Vec::new())
+        });
+        assert!(refused.is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
