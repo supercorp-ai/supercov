@@ -272,6 +272,21 @@ pub(crate) fn process_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn process_group(_command: &mut Command) {}
 
+/// For a process that is about to begin: one that crashes leaves nothing of
+/// its memory behind, which takes longer the more it had.
+#[cfg(unix)]
+pub(crate) fn leave_no_core() {
+    // Where Linux hands what a crash leaves to a program, only a limit of one
+    // byte keeps it from doing so.
+    let least = cfg!(target_os = "linux").into();
+    let none = libc::rlimit {
+        rlim_cur: least,
+        rlim_max: least,
+    };
+    // SAFETY: `setrlimit` only changes this process, and allocates nothing.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+}
+
 /// Ends `child`, every process of its group, and every process descended
 /// from it in a group of its own (a test's `wrangler dev` and its
 /// `workerd`), listed before any is ended, while they are still its.
