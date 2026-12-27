@@ -17,6 +17,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::ruby_probes::RUBY_BLOCK;
 use crate::workspace::canonicalize_simplified;
 use crate::{
     frontend_protocol::validate_frontend_report_request,
@@ -816,7 +817,9 @@ fn runtime_plan(plan: &RubyProbePlan, root: &str) -> Vec<u8> {
                 .iter()
                 .flat_map(|edit| [json!(edit.offset), json!(edit.text)])
                 .collect::<Vec<_>>();
-            let mut loading = json!({ "edits": edits });
+            // The arrays its probes store into (`ruby_probes::stored`).
+            let [first, end] = file.probe_keys.map(|key| key / RUBY_BLOCK);
+            let mut loading = json!({ "edits": edits, "blocks": [first, end] });
             if !file.unprobed.is_empty() {
                 loading["unprobed"] = lines(&file.unprobed).into();
             }
@@ -1350,7 +1353,7 @@ mod tests {
         fs::write(
             server.directory.join("evidence/main.7.a.mmap"),
             crate::ruby_evidence::tests::transport(&[
-                serde_json::json!({"t":"process","v":1,"run":run_id,"pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["puma"],"lines":"exact"}),
+                serde_json::json!({"t":"process","v":2,"run":run_id,"pid":7,"worker":"main","ruby":"3.4.1","executable":"ruby","argv":["puma"],"lines":"exact"}),
                 serde_json::json!({"t":"hit","ctx":0,"id":statement}),
                 serde_json::json!({"t":"exit","at":300}),
             ]),

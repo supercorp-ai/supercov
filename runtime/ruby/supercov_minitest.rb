@@ -31,12 +31,12 @@ module Supercov
         before = failures.length
         super
       ensure
-        Supercov::MinitestAdapter.note_failures(self, failures[before..] || [])
+        Supercov::MinitestAdapter.note_failures(self, failures[before..]) if failures.length > before
       end
     end
 
     @runtime = nil
-    @state = {}
+    @state = {}.compare_by_identity
 
     def self.install(runtime)
       return if @runtime
@@ -56,15 +56,15 @@ module Supercov
     end
 
     def self.enter(test, phase)
-      state = (@state[test.object_id] ||= { phases: {}, test: "#{test.class.name}##{test.name}" })
+      state = (@state[test] ||= { phases: {}, test: "#{test.class.name}##{test.name}" })
       state[:phase] = phase
       state[:phases][phase] ||= "passed"
       @runtime.switch({ worker: @runtime.worker, test: state[:test], retry: 0, phase: phase })
     end
 
     def self.note_failures(test, new_failures)
-      state = @state[test.object_id]
-      return if state.nil? || new_failures.empty?
+      state = @state[test]
+      return if state.nil?
 
       phase = state[:phase] || "call"
       status = new_failures.any? { |failure| failure.is_a?(::Minitest::Skip) } && new_failures.all? { |failure| failure.is_a?(::Minitest::Skip) } ? "skipped" : "failed"
@@ -72,17 +72,10 @@ module Supercov
     end
 
     def self.finish(test)
-      state = @state.delete(test.object_id)
+      state = @state.delete(test)
       return unless state
 
-      worker = @runtime.worker
-      file = source_file(test)
-      %w[setup call teardown].each do |phase|
-        status = state[:phases][phase]
-        next if status.nil?
-
-        @runtime.outcome(worker, state[:test], 0, phase, status, false, RUNNER, file)
-      end
+      @runtime.outcome(@runtime.worker, state[:test], 0, state[:phases].map { |phase, status| [phase, status, false] }, RUNNER, source_file(test))
       @runtime.switch(nil)
     end
   end

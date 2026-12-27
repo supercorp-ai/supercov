@@ -144,7 +144,7 @@ fn regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn source_file(path: &Path) -> bool {
+pub(crate) fn source_file(path: &Path) -> bool {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -752,8 +752,6 @@ fn has_tool(tokens: &[String], tool: &str) -> bool {
     })
 }
 
-/// `tokens` and the tokens of every package script they run, however deep:
-/// debug's `npm test` runs `npm run test:browser`, which runs karma.
 /// Whether a word of a command names a build: `build`, `build:web`,
 /// `web:build`, `--build`.
 pub(crate) fn names_a_build(word: &str) -> bool {
@@ -761,7 +759,10 @@ pub(crate) fn names_a_build(word: &str) -> bool {
     word == "build" || word.starts_with("build:") || word.ends_with(":build")
 }
 
-fn reachable_script_tokens(manifest: &Value, tokens: &[String]) -> Vec<String> {
+/// `tokens` and the tokens of every package script they run, however deep:
+/// debug's `npm test` runs `npm run test:browser`, which runs karma.
+/// Where `before`, those of each script that is run before one, too.
+fn reachable_script_tokens(manifest: &Value, tokens: &[String], before: bool) -> Vec<String> {
     let mut all = tokens.to_vec();
     let mut visited = BTreeSet::new();
     let mut index = 0;
@@ -784,15 +785,31 @@ fn reachable_script_tokens(manifest: &Value, tokens: &[String]) -> Vec<String> {
             }
             _ => None,
         };
-        if let Some(name) = named
-            && visited.insert(name.clone())
-            && let Some(body) = script(manifest, &name)
-        {
-            all.extend(command_tokens(body));
+        if let Some(name) = named.filter(|name| visited.insert(name.clone())) {
+            let first = before.then(|| format!("pre{name}"));
+            let scripts = first.iter().chain([&name]);
+            let bodies = scripts.filter_map(|name| script(manifest, name));
+            all.extend(bodies.flat_map(command_tokens));
         }
         index += 1;
     }
     all
+}
+
+/// Whether `command` builds the project at `root`.
+pub(crate) fn command_builds(root: &Path, command: &[String]) -> bool {
+    let tokens = command_tokens(&expanded_command(root, command));
+    builds(&package_json(root), &tokens)
+}
+
+/// Whether the command of `tokens` runs the build script itself, or any build
+/// that it or a script it runs names (`build:ci`, `turbo run build`): a
+/// command that already builds and whose build failed was told to add one.
+fn builds(manifest: &Value, tokens: &[String]) -> bool {
+    let tokens = reachable_script_tokens(manifest, tokens, true);
+    let build = script(manifest, "build").map(command_tokens);
+    build.is_some_and(|build| !build.is_empty() && build.iter().all(|token| tokens.contains(token)))
+        || tokens.iter().any(|token| names_a_build(token))
 }
 
 fn configured_path(
@@ -861,7 +878,7 @@ pub fn discover_coverage_project_of_any_size(
     let manifest = package_json(root);
     let expanded = expanded_command(root, command);
     let tokens = command_tokens(&expanded);
-    let script_tokens = reachable_script_tokens(&manifest, &tokens);
+    let script_tokens = reachable_script_tokens(&manifest, &tokens, false);
     let source_transforming_runner = has_tool(&tokens, "jest") || has_tool(&tokens, "vitest");
     let node_test = has_tool(&tokens, "node") && tokens.iter().any(|token| token == "--test");
     let typescript_test = tokens.iter().any(|token| {
@@ -879,18 +896,8 @@ pub fn discover_coverage_project_of_any_size(
     // builds the application itself, in two of five popular repositories,
     // and a run cancelled when that build failed. The build is only what a
     // failed run names, when the command does not already reach it.
-    let build_script = script(&manifest, "build")
-        .map(command_tokens)
-        .unwrap_or_default();
-    // The build script itself, or any build the command or a script it runs
-    // names (`build:ci`, `turbo run build`): a command that already builds
-    // and whose build failed was told to add one.
-    let command_builds = (!build_script.is_empty()
-        && build_script
-            .iter()
-            .all(|token| script_tokens.contains(token)))
-        || script_tokens.iter().any(|token| names_a_build(token));
-    let has_unrun_build = !build_script.is_empty() && !command_builds;
+    let build_script = script(&manifest, "build").is_some_and(|build| !build.trim().is_empty());
+    let has_unrun_build = build_script && !builds(&manifest, &tokens);
     // Asked only where the answer decides: the suite is parsed for it.
     let build_output_scripts =
         (has_unrun_build && runs_sources).then(|| build_output_scripts(&manifest));
@@ -1348,6 +1355,15 @@ mod tests {
                     .unwrap();
             assert!(discovered.unrun_build.is_empty(), "{label}");
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_build_script_that_is_empty_is_run_by_no_command() {
+        for (script, builds_it) in [("", false), ("node build.js", true)] {
+            let manifest = serde_json::json!({ "scripts": { "build": script } });
+            let tokens = command(&["node", "build.js", "&&", "node", "--test"]);
+            assert_eq!(builds(&manifest, &tokens), builds_it, "{script}");
         }
     }
 

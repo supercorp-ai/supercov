@@ -139,12 +139,8 @@ module Supercov
       return unless state
 
       identity = identity(test)
-      %w[setup call teardown].each do |phase|
-        status = state[:phases][phase]
-        next if status.nil?
-
-        @runtime.outcome(identity[:worker], identity[:test], 0, phase, status, false, RUNNER, source_file(test))
-      end
+      phases = state[:phases].map { |phase, status| [phase, status, false] }
+      @runtime.outcome(identity[:worker], identity[:test], 0, phases, RUNNER, source_file(test))
       @runtime.switch(nil)
     end
   end
