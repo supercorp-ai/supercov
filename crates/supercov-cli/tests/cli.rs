@@ -20541,24 +20541,6 @@ fn an_index_that_cannot_be_read_mid_command_is_named() {
         unopened.contains("Failed to open newer coverage index"),
         "{unopened}"
     );
-
-    // Nor whose published run cannot be found again to read.
-    for (fault, place) in [
-        ("coverage-index@2", "coverage-index"),
-        (
-            "fs.symlink_metadata#run-store.load-run",
-            "run-store.load-run",
-        ),
-    ] {
-        let project = Project::cart("index-failed-run");
-        project.edit("test/cart.test.js", "20);", "21);");
-        let failed =
-            project.supercov_with(&["--", "node", "--test"], &[("SUPERCOV_TEST_FAULT", fault)]);
-        let stderr = failed.stderr();
-        assert_eq!(failed.code(), 1, "{fault}: {stderr}");
-        assert!(fired_at(&stderr, place), "{fault}: {stderr}");
-        assert!(!stderr.contains("test(s) failed"), "{fault}: {stderr}");
-    }
 }
 
 /// A script standing in for rustdoc while Supercov stands in for it during
@@ -28694,26 +28676,33 @@ fn a_line_read_from_the_working_tree_is_stale_only_by_the_runs_record() {
     );
 }
 
-/// A failing command whose run cannot be read back keeps its exit code,
-/// with no failed tests named.
+/// A failing command's failed tests are named from what they reported, before
+/// anything is analysed: the first question is what builds the run's index,
+/// as after a run that passed.
 #[test]
-fn a_failing_run_that_cannot_be_read_back_names_no_failed_tests() {
+fn a_failing_run_names_its_failed_tests_without_its_index() {
     let project = Project::cart("failed-unread");
     project.write(
         "test/wrong.test.js",
-        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('wrong', () => assert.equal(1, 2));\n",
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('wrong', () => assert.equal(1, 2));\ntest('to do', { todo: true }, () => assert.equal(1, 2));\n",
     );
     let ran = project.supercov_with(
         &["--", "node", "--test"],
         &[("SUPERCOV_TEST_FAULT", "coverage-index=50")],
     );
-    assert_eq!(ran.code(), 1, "{}", ran.stderr());
-    assert!(
-        fired_at(&ran.stderr(), "coverage-index"),
-        "{}",
-        ran.stderr()
-    );
-    assert!(!ran.stderr().contains("test(s) failed"), "{}", ran.stderr());
+    let stderr = ran.stderr();
+    assert_eq!(ran.code(), 1, "{stderr}");
+    assert!(!fired_at(&stderr, "coverage-index"), "{stderr}");
+    assert!(stderr.contains("1 test(s) failed: wrong\n"), "{stderr}");
+    let runs = project.root.join(".supercov/runs");
+    let mut runs = std::fs::read_dir(runs).unwrap();
+    let index = runs.next().unwrap().unwrap().path();
+    let index = index.join("query-index.v1.bin");
+    assert!(!index.exists(), "built before anything was asked");
+    let failed = project.supercov(&["runs", "latest", "test", "wrong"]);
+    let failed = failed.succeeds();
+    assert!(failed.contains("failed"), "{failed}");
+    assert!(index.exists());
 }
 
 /// Several lines asked at once: a line that holds only the anchors of its

@@ -1,0 +1,1 @@
+- JavaScript and TypeScript: a test run that fails ends as soon as one that passes. To name the failed tests, Supercov analysed the whole run first: 3 to 6 more seconds in suites the size of React Router's, XState's or Effect's. It now names them from what they reported.
