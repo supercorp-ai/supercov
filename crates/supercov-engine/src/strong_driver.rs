@@ -347,6 +347,10 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "rustdoc",
     // Go's: `go_strong.rs` builds each package's test binary once.
     "go-test",
+    // Dart's and Flutter's: `dart_strong.rs` compiles each package's test
+    // files into one program.
+    "dart-test",
+    "flutter-test",
     // Python's (`python_strong`): pytest's and unittest's tests.
     "pytest",
     "unittest",
@@ -356,6 +360,10 @@ pub const STRONG_RUNNERS: &[&str] = &[
     "minitest",
     "test-unit",
     "cucumber",
+    // PHP's (`php_strong`): each mutant in a fork of the loaded suite, or
+    // where PHP cannot fork, in the command started again.
+    "phpunit",
+    "pest",
 ];
 
 /// The JavaScript runners whose strong pass is `strongJobs.mjs`: each job
@@ -409,8 +417,6 @@ pub fn driver_of<'a>(
 /// The runners the JVM driver runs: the build's test JVM drives itself.
 const JVM_RUNNERS: &[&str] = &["junit-platform", "testng", "ant-junit"];
 
-/// Whether the driver of `language` (as `driver_of` names it) runs tests
-/// under `runner`.
 /// The runners in [`STRONG_RUNNERS`] whose tests another language's driver
 /// runs: the JavaScript driver runs every other one.
 const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
@@ -418,14 +424,20 @@ const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "nextest",
     "rustdoc",
     "go-test",
+    "dart-test",
+    "flutter-test",
     "pytest",
     "unittest",
     "rspec",
     "minitest",
     "test-unit",
     "cucumber",
+    "phpunit",
+    "pest",
 ];
 
+/// Whether the driver of `language` (as `driver_of` names it) runs tests
+/// under `runner`.
 pub fn drives(language: &str, runner: &str) -> bool {
     match language {
         crate::mutant_list::JAVASCRIPT => {
@@ -436,6 +448,7 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::mutant_list::RUST => matches!(runner, "rust-libtest" | "nextest" | "rustdoc"),
         crate::mutant_list::JVM => JVM_RUNNERS.contains(&runner),
         crate::go_mutants::GO => runner == "go-test",
+        crate::dart_mutants::DART => matches!(runner, "dart-test" | "flutter-test"),
         // Python's and Ruby's drivers fork the loaded suite for each job,
         // which Windows cannot: there their mutants are not run.
         #[cfg(unix)]
@@ -444,6 +457,7 @@ pub fn drives(language: &str, runner: &str) -> bool {
         crate::ruby_mutants::RUBY => {
             matches!(runner, "rspec" | "minitest" | "test-unit" | "cucumber")
         }
+        crate::php_mutants::PHP => matches!(runner, "phpunit" | "pest"),
         _ => false,
     }
 }
@@ -477,8 +491,10 @@ pub fn has_driver(language: &str) -> bool {
             | crate::mutant_list::JVM
             | crate::mutant_list::RUST
             | crate::go_mutants::GO
+            | crate::dart_mutants::DART
             | crate::python_mutants::PYTHON
             | crate::ruby_mutants::RUBY
+            | crate::php_mutants::PHP
     )
 }
 
@@ -545,8 +561,10 @@ pub fn run_strong_pass(
             };
             crate::go_strong::run_go_strong(&request, diagnostics).map(|_| 0)
         }
+        crate::dart_mutants::DART => crate::dart_strong::run_strong_dart(pass, diagnostics),
         crate::python_mutants::PYTHON => crate::python_strong::run_strong_python(pass, diagnostics),
         crate::ruby_mutants::RUBY => crate::ruby_run::run_strong_ruby(pass, diagnostics),
+        crate::php_mutants::PHP => crate::php_strong::run_strong_php(pass, diagnostics),
         other => Err(format!("no strong mutation driver for {other} yet")),
     }
 }
@@ -703,9 +721,12 @@ mod tests {
         );
         assert_eq!(platform_note("jest"), "");
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
+        assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
         assert!(!drives("javascript", "minitest"));
         assert!(!drives("cobol", "jest"));
         // A runner no driver knows; another language's runner.
+        assert!(!drives(javascript, "karma"));
+        assert!(drives("php", "pest") && !drives("php", "jest"));
         assert!(!drives(javascript, "phpunit"));
         assert!(!drives("ruby", "pytest"));
     }

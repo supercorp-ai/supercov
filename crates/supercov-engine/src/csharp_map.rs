@@ -9,7 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,8 +29,11 @@ const NOT_COMPILED: &str = "its project could not be compiled with probes";
 /// A project as one build of the run compiled it.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Build {
+    /// Where this was read.
+    #[serde(skip)]
+    pub(crate) map: PathBuf,
     /// The project's file, and the files below, are named as in the copy.
-    project: String,
+    pub(crate) project: String,
     framework: String,
     assembly: String,
     tests: bool,
@@ -38,18 +41,18 @@ pub(crate) struct Build {
     unmeasured: Vec<String>,
     /// Why its tests are not told apart.
     untold: Vec<String>,
-    files: Vec<BuiltFile>,
+    pub(crate) files: Vec<BuiltFile>,
     /// The class, the method, the file and the line of each test.
     cases: Vec<(String, String, String, usize)>,
 }
 
 /// Where something is in a file: from which character to which, as C# counts
 /// them.
-type Span = (usize, usize);
+pub(crate) type Span = (usize, usize);
 
 #[derive(Debug, Deserialize)]
-struct BuiltFile {
-    path: String,
+pub(crate) struct BuiltFile {
+    pub(crate) path: String,
     functions: Vec<(u32, usize, usize, Option<String>)>,
     statements: Vec<(u32, usize, usize)>,
     branches: Vec<BuiltBranch>,
@@ -93,6 +96,20 @@ struct BuiltLimitation {
 }
 
 impl BuiltFile {
+    /// Where its functions and its statements are, each with the identity the
+    /// run gives it in `file`.
+    pub(crate) fn points(&self, file: &str) -> [Vec<(String, Span)>; 2] {
+        let point = |kind, start, end| {
+            let at = At::new(kind, start, end);
+            (at.id(file, kind), (start, end))
+        };
+        let functions = self.functions.iter();
+        let functions = functions.map(|(_, start, end, _)| point("function", *start, *end));
+        let statements = self.statements.iter();
+        let statements = statements.map(|(_, start, end)| point("statement", *start, *end));
+        [functions.collect(), statements.collect()]
+    }
+
     fn probes(&self) -> impl Iterator<Item = u32> {
         let functions = self.functions.iter().map(|(probe, ..)| *probe);
         let statements = self.statements.iter().map(|(probe, ..)| *probe);
@@ -122,19 +139,29 @@ pub(crate) fn read_builds(run: &Path) -> Result<Vec<Build>, String> {
     // The numbers of a project's probes are in its map: any order does, as
     // long as it is the same one each time.
     notes.sort();
-    let builds = crate::threads::parallel_map(&notes, |note| {
+    let maps = crate::threads::parallel_map(&notes, |note| {
         // fault-site: csharp-map.read-builds.note
         let map = fs::read_to_string(note).map_err(|error| failed(note, &error))?;
-        let map = Path::new(map.trim_end());
-        // One the SDK's own compiler had to compile has none.
+        Ok(PathBuf::from(map.trim_end()))
+    });
+    read_maps(&maps.into_iter().collect::<Result<Vec<_>, String>>()?)
+}
+
+/// The builds with these maps. One the SDK's own compiler had to compile has
+/// none.
+pub(crate) fn read_maps(maps: &[PathBuf]) -> Result<Vec<Build>, String> {
+    let builds = crate::threads::parallel_map(maps, |map| {
         if !map.is_file() {
             return Ok(None);
         }
+        let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", map.display());
         // fault-site: csharp-map.read-builds.map
-        let bytes = fs::read(map).map_err(|error| failed(map, &error))?;
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| failed(map, &error))
+        let bytes = fs::read(map).map_err(|error| failed(&error))?;
+        let build = serde_json::from_slice::<Build>(&bytes).map_err(|error| failed(&error))?;
+        Ok(Some(Build {
+            map: map.clone(),
+            ..build
+        }))
     });
     builds.into_iter().filter_map(Result::transpose).collect()
 }
@@ -166,7 +193,7 @@ fn counted<'b>(builds: &'b [Build], reached: &[bool]) -> Vec<&'b Build> {
 }
 
 /// The paths of a copy as the project has them.
-struct Places<'a> {
+pub(crate) struct Places<'a> {
     /// The copy's directory, with what separates it from the rest.
     copy: String,
     /// Each measured file's path, by the same in small letters.
@@ -174,7 +201,7 @@ struct Places<'a> {
 }
 
 impl<'a> Places<'a> {
-    fn new(copy: &Path, sources: &'a [String]) -> Self {
+    pub(crate) fn new(copy: &Path, sources: &'a [String]) -> Self {
         Self {
             copy: format!("{}{}", copy.display(), std::path::MAIN_SEPARATOR),
             sources: sources
@@ -194,7 +221,7 @@ impl<'a> Places<'a> {
 
     /// The measured file at `path`. A project names it in small letters or
     /// large ones where the file system does not care.
-    fn source(&self, path: &str) -> Option<&'a str> {
+    pub(crate) fn source(&self, path: &str) -> Option<&'a str> {
         let local = self.local(path)?.to_lowercase();
         self.sources.get(&local).copied()
     }
@@ -203,14 +230,14 @@ impl<'a> Places<'a> {
 // ---- a file's obligations
 
 /// A file's text, as C# counts it: in UTF-16, and without a byte order mark.
-struct Text {
+pub(crate) struct Text {
     text: String,
     /// Where each line begins, as C# counts and in bytes.
     lines: Vec<(usize, usize)>,
 }
 
 impl Text {
-    fn read(bytes: &[u8]) -> Self {
+    pub(crate) fn read(bytes: &[u8]) -> Self {
         let wide = |unit: fn([u8; 2]) -> u16| {
             let units = bytes[2..].as_chunks::<2>().0.iter().map(|pair| unit(*pair));
             char::decode_utf16(units)
@@ -250,7 +277,7 @@ impl Text {
         (line + 1, self.byte(unit) - self.lines[line].1 + 1)
     }
 
-    fn byte(&self, unit: usize) -> usize {
+    pub(crate) fn byte(&self, unit: usize) -> usize {
         let (mut at, mut byte) = self.lines[self.line(unit)];
         for character in self.text[byte..].chars() {
             if at >= unit {
@@ -262,7 +289,7 @@ impl Text {
         byte
     }
 
-    fn between(&self, (start, end): Span) -> &str {
+    pub(crate) fn between(&self, (start, end): Span) -> &str {
         let start = self.byte(start);
         &self.text[start..self.byte(end).max(start)]
     }

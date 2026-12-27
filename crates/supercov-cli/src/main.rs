@@ -99,7 +99,7 @@ Inspect a run with small, paginated answers:
   supercov runs <id> --help            every run query
   supercov runs <run-id> [resource]    query one immutable run
 
-Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python; Go and Ruby in preview):
+Test the tests with mutants (JavaScript, TypeScript, Rust, Java, Kotlin, Python, PHP; Go and Ruby in preview):
   supercov mutants                     which mutants the tests kill, run by run
   supercov mutants --diff main         only the mutants on changed lines
 
@@ -575,11 +575,12 @@ pub(crate) fn refuse(command: &str, json: bool, message: String, help: &str) -> 
 }
 
 /// The command the reader used to start Supercov. The npm package sets
-/// `SUPERCOV_PACKAGE_ROOT`, the Go launcher sets `SUPERCOV_LAUNCHER=go`, and
-/// the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
+/// `SUPERCOV_PACKAGE_ROOT`, the Go and Composer launchers set `SUPERCOV_LAUNCHER`,
+/// and the PyPI, Ruby and Rust packages run the binary itself as `supercov`.
 pub(crate) fn launcher_command() -> &'static str {
     match std::env::var("SUPERCOV_LAUNCHER").as_deref() {
         Ok("go") => "go run github.com/supercorp-ai/supercov/cmd/supercov@latest",
+        Ok("composer") => "vendor/bin/supercov",
         _ if std::env::var_os("SUPERCOV_PACKAGE_ROOT").is_some() => "npx supercov",
         _ => "supercov",
     }
@@ -894,31 +895,12 @@ fn published(run_directory: &Path) {
 /// without the likely cause, and said to be.
 fn explain_failed_command(
     root: &Path,
-    run_id: &str,
-    exit_code: i32,
-    unrun_build: &[String],
+    result: &supercov_engine::javascript_run::DirectJavascriptRunResult,
     command: &[String],
 ) {
-    let tests = discover_runs(root)
-        .ok()
-        .and_then(|inventory| {
-            let run = select_run(&inventory, Some(run_id)).ok()?;
-            let container = open_or_rebuild_query_index(run).ok()?;
-            let index = CoverageIndex::new(&container).ok()?;
-            index
-                .test_summaries(supercov_engine::coverage_index::CoverageViewId::All)
-                .ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|test| test.role == "test")
-        .collect::<Vec<_>>();
-    let recorded = !tests.is_empty();
-    let failed = tests
-        .into_iter()
-        .filter(|test| matches!(test.outcome.as_str(), "failed" | "timedOut"))
-        .map(|test| test.name)
-        .collect::<Vec<_>>();
+    let (exit_code, unrun_build) = (result.exit_code, &result.unrun_build);
+    let recorded = result.failed_tests.is_some();
+    let failed = result.failed_tests.as_deref().unwrap_or_default();
     if !failed.is_empty() {
         let shown = failed
             .iter()
@@ -2780,13 +2762,10 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         };
     }
     if detection.frontends == [supercov_engine::frontend_detection::FrontendLanguage::CSharp] {
-        let program = match std::env::current_exe() {
-            Ok(program) => program,
-            Err(error) => {
-                let error = format!("could not find Supercov's own program: {error}");
-                eprintln!("[supercov] {error}");
-                return could_not_measure(&error);
-            }
+        let Some(program) = supercov_engine::source_tools::launching_binary() else {
+            let error = "could not find Supercov's own program";
+            eprintln!("[supercov] {error}");
+            return could_not_measure(error);
         };
         let request = supercov_engine::csharp_run::DirectCSharpRunRequest {
             root: root.clone(),
@@ -2959,13 +2938,7 @@ fn public_coverage_run(command: Vec<String>, options: RunOptions) -> ExitCode {
         Ok(result) => {
             published(&result.run_directory);
             if result.exit_code != 0 {
-                explain_failed_command(
-                    &root,
-                    &result.run_id,
-                    result.exit_code,
-                    &result.unrun_build,
-                    &command_words,
-                );
+                explain_failed_command(&root, &result, &command_words);
             }
             // A server's run directory is named by its run id.
             for (language, server) in &result.server_runs {
@@ -4142,7 +4115,7 @@ fn has_mutants(output: &PublicQueryOutput) -> bool {
         return false;
     };
     let scope = summary.source_scope.as_ref();
-    scope.is_none_or(|scope| !matches!(scope.language.as_str(), "csharp" | "dart" | "php"))
+    scope.is_none_or(|scope| scope.language != "csharp")
 }
 
 /// Whether `mutants --stryker` found a mutant this run says no test infects

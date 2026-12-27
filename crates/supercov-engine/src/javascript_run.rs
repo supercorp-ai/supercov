@@ -16,7 +16,7 @@ use supercov_contracts::{
 
 use crate::{
     coverage_report::{
-        CheckedTestResult, PersistedCoverageModel, RawTestResult, javascript_coverage_model,
+        CheckedTestResult, PersistedCoverageModel, RawTestResult, Told, javascript_coverage_model,
     },
     evidence_archive::{EvidenceArchiveEntry, EvidenceDirectory, collect_sources},
     integrity::{FrontendIntegrityInputs, create_run_integrity},
@@ -34,6 +34,7 @@ use crate::{
     },
     project_discovery::discover_coverage_project,
     run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings},
+    served_tests::ServedTest,
     workspace::{
         cached_workspace_path, prepare_timed_workspace, prune_cached_workspace_sources,
         sync_command_outputs, workspace_output_baseline,
@@ -78,6 +79,10 @@ pub struct DirectJavascriptRunResult {
     /// caller says so when the failure is not a test's.
     #[serde(skip)]
     pub unrun_build: Vec<String>,
+    /// The tests that failed, where the command did. None where the run
+    /// recorded no test, or nobody asks.
+    #[serde(skip)]
+    pub failed_tests: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -380,6 +385,17 @@ struct Gathered {
     warnings: Vec<String>,
     /// Whether the command started a build itself.
     started_build: bool,
+    /// See [`DirectJavascriptRunResult::failed_tests`].
+    failed_tests: Option<Vec<String>>,
+}
+
+/// The tests among `records` that failed, where the command did.
+fn failed_tests<'r>(
+    exit_code: i32,
+    records: impl Iterator<Item = Told<'r>>,
+) -> Option<Vec<String>> {
+    let records = (exit_code != 0).then_some(records);
+    records.and_then(crate::coverage_report::failed_tests)
 }
 
 impl Gathering<'_> {
@@ -401,6 +417,7 @@ impl Gathering<'_> {
         let (entries, results) =
             javascript_archive_entries(entries, self.limitations, self.run_id, self.exit_code)?;
         let times = crate::coverage_report::test_times(&results);
+        let failed_tests = failed_tests(self.exit_code, results.iter().map(|test| test.told()));
         let mut warnings = Vec::new();
         #[cfg(unix)]
         warnings.extend(nothing_came_back(
@@ -416,6 +433,7 @@ impl Gathering<'_> {
             times,
             warnings,
             started_build,
+            failed_tests,
         })
     }
 }
@@ -1881,6 +1899,7 @@ fn run_javascript(
             metadata,
             server_runs,
             unrun_build: project.unrun_build.clone(),
+            failed_tests: failed_tests(execution.exit_code, served.iter().map(ServedTest::told)),
         })));
     };
     let archive_path = root
@@ -1892,6 +1911,7 @@ fn run_javascript(
         times,
         warnings,
         started_build,
+        failed_tests,
     } = gathered;
     for warning in warnings {
         let _ = writeln!(diagnostics, "{warning}");
@@ -2049,6 +2069,7 @@ fn run_javascript(
         } else {
             project.unrun_build.clone()
         },
+        failed_tests,
     })))
 }
 

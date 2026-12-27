@@ -266,7 +266,7 @@ npx supercov runs <run-id> [query] [options]
 | `runners` | Group coverage by test runner |
 | `scope` | See what is source and what is not, by directory and reason; `--files` lists every file |
 | `assertions` | Read the share of executed statements the tests assert, and the ones they do not; `assertions assess` works it out |
-| `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant), whether a test reached it and changed its value |
+| `mutants [path[:line]]` | See, for each mutant the language's established tool would make (StrykerJS, cargo-mutants, PIT, mutmut, Gremlins, mutant, Infection), whether a test reached it and changed its value |
 | `source <path>` | Read matching current project source with line numbers |
 | `minimize` | Find a small test subset that preserves a coverage target |
 
@@ -397,8 +397,8 @@ npx supercov runs <run-id> mutants --diff origin/main --fail-on not-infected,not
 
 `mutants` reads weak mutation from the run: for each mutant StrykerJS 10.1.1
 (JavaScript, TypeScript), cargo-mutants 27.1.0 (Rust), PIT 1.17.1 (Java,
-Kotlin), mutmut 3.8.1 (Python), Gremlins 0.6.0 (Go) or mutant 0.17.1 (Ruby)
-would make (see [Mutation testing](mutation.md)), whether a test
+Kotlin), mutmut 3.8.1 (Python), Gremlins 0.6.0 (Go), mutant 0.17.1 (Ruby)
+or Infection 0.35.16 (PHP) would make (see [Mutation testing](mutation.md)), whether a test
 ran the mutated code and whether the mutant's value would have differed there.
 Nothing runs again. A plain run does nothing for mutants and costs nothing
 more for them: a run lists its mutants from its sources the first time they are asked for (by `mutants`,
@@ -634,10 +634,11 @@ unittest`) collect their tests once; each mutant then runs in a fork of that
 process, its function switched to mutmut's copy of it, against its candidate
 tests in collection order, stopping at the first failure. A mutant whose code
 ran while the test modules loaded runs in a fresh interpreter of the command
-with the mutant on from its start. A mutant no driver runs the tests of is an
+with the mutant on from its start. PHP mutants run in a fork of the loaded
+PHPUnit or Pest suite, or in a process of their own where PHP cannot fork. A mutant no driver runs the tests of is an
 `error`, which the score leaves out as every error, and the summary says how
 many in a line per runner (`12 mutant(s) not run: no strong driver for
-phpunit`). See `docs/design/strong-mutation.md`,
+behat`). See `docs/design/strong-mutation.md`,
 `docs/design/python-mutants.md` and `docs/design/mutation-drivers.md`.
 
 - `--shard k/n` assigns each mutant to a parallel job by its ID. Each
@@ -1479,9 +1480,9 @@ what that run's tests did with it:
 - A helper, fixture or support file, or source outside what is measured (a
   simulator kept out of `SUPERCOV_SOURCE_ROOTS`): left out of a run only when
   that run's test files import it, directly or through other files. Supercov
-  reads the imports of JavaScript, TypeScript, Python and Ruby tests, with
+  reads the imports of JavaScript, TypeScript, Python, Ruby and Dart tests, with
   pytest's `conftest.py` files and `pytest_plugins`, and what `.rspec`
-  requires; a computed import, a glob of support files, a change to
+  requires, and `flutter_test_config.dart`; a computed import, a glob of support files, a change to
   `sys.path` or `$LOAD_PATH`, or tests in another language count every helper
   as loaded. A JavaScript, TypeScript or Python helper that only gained
   functions, which code written before cannot have called, leaves every run

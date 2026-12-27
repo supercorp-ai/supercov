@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 mod go;
 mod jvm;
+mod php;
 mod ruby;
 mod rust_source;
 
@@ -117,6 +118,12 @@ fn runtime(runner: &str) -> &'static str {
         "testng" => {
             "TestNG; a failed assertion or an uncaught exception fails the test; @BeforeMethod runs before each test; there is no timeout unless one is set; a Mockito mock returns null, 0, false or an empty collection unless stubbed."
         }
+        "phpunit" => {
+            "PHPUnit; a failed assertion or an uncaught exception or error fails the test (one it expects with expectException aside); setUp runs before each test; there is no timeout; a function declared to return a type that is not nullable throws a TypeError when it returns null; a stub or mock returns null, 0, false, \"\" or an empty array by its method's return type unless given a value. assertEquals compares with ==, so null equals 0, \"\" and false there; assertSame compares with ===."
+        }
+        "pest" => {
+            "Pest, which runs tests with PHPUnit; a failed expectation or an uncaught exception or error fails the test (one it expects with toThrow or throws aside); beforeEach runs before each test; there is no timeout; a function declared to return a type that is not nullable throws a TypeError when it returns null. toBe compares with ===; toEqual compares with ==, so null equals 0, \"\" and false there."
+        }
         "unittest" => {
             "unittest; a failing assert* method or an uncaught exception fails the test; there is no timeout; setUp runs before each test; a Mock or MagicMock returns another mock unless given a return value."
         }
@@ -161,6 +168,7 @@ pub enum Language {
     Rust,
     /// Java and Kotlin, told apart by file extension.
     Jvm,
+    Php,
 }
 
 impl Language {
@@ -183,6 +191,7 @@ impl Language {
             "go" => Some(Self::Go),
             "rust" => Some(Self::Rust),
             "jvm" => Some(Self::Jvm),
+            "php" => Some(Self::Php),
             _ => None,
         }
     }
@@ -190,7 +199,9 @@ impl Language {
         let t = line.trim_start();
         match self {
             Self::Python | Self::Ruby => t.starts_with('#'),
-            Self::JavaScript | Self::Go | Self::Rust | Self::Jvm => {
+            // `#[…]` is an attribute.
+            Self::Php if t.starts_with('#') => !t.starts_with("#["),
+            Self::JavaScript | Self::Go | Self::Rust | Self::Jvm | Self::Php => {
                 t.starts_with("//")
                     // A block comment closed before code on its own line
                     // (`/** @type {number} */ const max = read();`) leaves
@@ -215,6 +226,7 @@ impl Language {
             Self::Go => "the zero value",
             Self::Rust => "`Default::default()`",
             Self::Jvm => "the default value of its type",
+            Self::Php => "null",
         }
     }
 }
@@ -521,7 +533,7 @@ pub fn population_from(
     let mut statements = Vec::new();
     let mut seen = BTreeSet::new();
     // Python and Ruby record an `elif`/`elsif`, and Go, Rust and the JVM
-    // languages may record an `else if`, as a decision only: its condition is
+    // languages may record an `else if` and PHP an `elseif`, as a decision only: its condition is
     // taken after every statement, where no statement starts on its line.
     let executed = input
         .points
@@ -559,6 +571,7 @@ pub fn population_from(
                 Language::Go => go::statement_starts(source),
                 Language::Rust => rust_source::statement_starts(source),
                 Language::Jvm => jvm::statement_starts(file, source),
+                Language::Php => php::statement_starts(source),
             });
         let Some(change) = change_at(lines, line, text, language) else {
             continue;
@@ -1560,7 +1573,7 @@ impl Population {
         out.join("\n")
     }
 
-    /// A Ruby, Go, Rust or JVM test's code: the file's first lines, the lines
+    /// A Ruby, Go, Rust, JVM or PHP test's code: the file's first lines, the lines
     /// that frame it (its class or groups, its annotations), and its body.
     fn located_test_code(&self, test: usize) -> String {
         let t = &self.tests[test];
@@ -1570,6 +1583,7 @@ impl Population {
             Language::Ruby => ruby::locate(&text, &lines, &t.runner, &t.name),
             Language::Go => go::locate(&lines, &t.name),
             Language::Rust => rust_source::locate(&lines, &t.name),
+            Language::Php => php::locate(&text, &t.name),
             _ => jvm::locate(&lines, &t.name),
         };
         let fmt = |i: usize| format!("{:5} {}", i + 1, lines[i]);
@@ -1725,6 +1739,7 @@ impl Population {
             Language::Ruby => ruby::helpers(&self.root, &t.file, &text()),
             Language::Go => go::helpers(&self.root, &t.file, &text()),
             Language::Rust => rust_source::helpers(&self.root, &t.file, &text()),
+            Language::Php => php::helpers(&self.root, &t.file, &text(), &t.runner),
             Language::Jvm => jvm::imports(&text())
                 .iter()
                 .filter_map(|import| {
@@ -2072,6 +2087,9 @@ impl Population {
             Change::ReturnUndefined if self.language == Language::Python => vec![format!(
                 "`{line}` becomes `return None` (the expression is not evaluated)"
             )],
+            Change::ReturnUndefined if self.language == Language::Php => vec![format!(
+                "`{line}` becomes `return null;` (the expression is not evaluated)"
+            )],
             Change::ReturnUndefined => vec![format!(
                 "`{line}` becomes `return undefined;` (the expression is not evaluated)"
             )],
@@ -2081,6 +2099,14 @@ impl Population {
                         format!("`{line}` becomes `{head} None` (the value is not evaluated)")
                     }
                     None => format!("`{line}`: the assigned value becomes None"),
+                }]
+            }
+            Change::ValueUndefined if self.language == Language::Php => {
+                vec![match split_initializer(line) {
+                    Some(head) => {
+                        format!("`{line}` becomes `{head} null;` (the value is not evaluated)")
+                    }
+                    None => format!("`{line}`: the assigned value becomes null"),
                 }]
             }
             Change::ValueUndefined => vec![match split_initializer(line) {
@@ -2147,6 +2173,7 @@ impl Population {
                     Language::Go => go::condition(line),
                     Language::Rust => rust_source::condition(line),
                     Language::Jvm => jvm::condition(line),
+                    Language::Php => php::condition(line),
                 };
                 // A pattern match (`if let`) can be made to fail, not to
                 // succeed: its bindings would have no value.
@@ -2483,6 +2510,9 @@ fn definitions(lines: &[&str], language: Language) -> Vec<(String, usize, usize)
                     (t.starts_with("subject ") || t.starts_with("subject{"))
                         .then(|| "subject".into())
                 }),
+            Language::Php => t
+                .split_once("function ")
+                .map(|(_, r)| ident(r.trim_start_matches('&'))),
             Language::Jvm => {
                 if let Some(r) = t.split_once("fun ").filter(|(head, _)| !head.contains('(')) {
                     Some(ident(r.1.trim_start_matches('`')))
@@ -2855,6 +2885,8 @@ mod tests {
             ("ant-junit", "JUnit 4 run by Ant"),
             ("testng", "TestNG"),
             ("unittest", "unittest"),
+            ("phpunit", "PHPUnit"),
+            ("pest", "Pest"),
         ] {
             assert!(
                 runtime(runner).starts_with(first),
@@ -2863,7 +2895,7 @@ mod tests {
             );
         }
         assert!(!runtime("no-such-runner").is_empty());
-        let languages = ["javascript", "python", "ruby", "go", "rust", "jvm"]
+        let languages = ["javascript", "python", "ruby", "go", "rust", "jvm", "php"]
             .map(|name| Language::from_manifest(name).unwrap());
         assert_eq!(Language::from_manifest("cobol"), None);
         assert_eq!(
@@ -2875,9 +2907,10 @@ mod tests {
                 "the zero value",
                 "`Default::default()`",
                 "the default value of its type",
+                "null",
             ]
         );
-        let [javascript, python, ruby, go, rust, jvm] = languages;
+        let [javascript, python, ruby, go, rust, jvm, php] = languages;
         assert_eq!(
             [
                 separator(javascript, "jest"),
@@ -2888,8 +2921,9 @@ mod tests {
                 separator(go, "go-test"),
                 separator(rust, "rustdoc"),
                 separator(rust, "rust-libtest"),
+                separator(php, "phpunit"),
             ],
-            [" > ", "::", ":", "#", "#", "/", " - ", "::"]
+            [" > ", "::", ":", "#", "#", "/", " - ", "::", "::"]
         );
     }
 
@@ -2960,6 +2994,32 @@ mod tests {
             asked[1][0].contains("(it is the value the enclosing block produces)"),
             "{asked:#?}"
         );
+
+        let php = "<?php\nfunction f($x) {\n    $y = g($x);\n    [$a] = [1];\n    if ($y > 1) {\n        return $y;\n    }\n    h(\n        $y,\n    );\n    return false;\n}\n$y\n    ->z = g(1);\n";
+        let asked = questions_of(
+            "src/a.php",
+            php,
+            &[
+                (3, "$y = g($x);"),
+                (5, "if ($y > 1) {\n        return $y;\n    }"),
+                (6, "return $y;"),
+                (11, "return false;"),
+                (13, "$y\n    ->z = g(1);"),
+            ],
+            Language::Php,
+        );
+        let asked = asked.concat();
+        for (said, expected) in asked.iter().zip([
+            "`$y = g($x);` becomes `$y = null;` (the value is not evaluated).",
+            "whenever the condition `$y > 1` is true it is treated as false",
+            "whenever the condition `$y > 1` is false it is treated as true",
+            "`return $y;` becomes `return null;` (the expression is not evaluated).",
+            "`return false;` becomes `return true;`.",
+            "`$y`: the assigned value becomes null",
+        ]) {
+            assert!(said.contains(expected), "{asked:#?}");
+        }
+        assert_eq!(asked.len(), 6, "{asked:#?}");
     }
 
     #[test]
@@ -3420,6 +3480,45 @@ mod tests {
         };
         let sources = BTreeMap::from([("src/a".to_owned(), "x\n".to_owned())]);
         population_from(&root, &input, &sources, language).test_code(0)
+    }
+
+    #[test]
+    fn a_php_test_is_shown_with_its_class_and_the_classes_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("composer.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.path().join("vendor/composer")).unwrap();
+        std::fs::write(
+            root.path().join("vendor/composer/autoload_psr4.php"),
+            "<?php\n$baseDir = dirname(dirname(__DIR__));\nreturn array('Tests\\\\' => array($baseDir . '/tests'));\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join("tests")).unwrap();
+        let test = "<?php\nnamespace Tests;\n\nclass ATest extends Base\n{\n    // Adds.\n    function testA() { $this->is(1); }\n}\n";
+        std::fs::write(root.path().join("tests/ATest.php"), test).unwrap();
+        std::fs::write(root.path().join("tests/Base.php"), "<?php // base\n").unwrap();
+        let input = AssessmentInput {
+            tests: vec![InputTest {
+                id: "a".into(),
+                file: Some("tests/ATest.php".into()),
+                name: "Tests\\ATest::testA".into(),
+                role: "test".into(),
+                runner: "phpunit".into(),
+            }],
+            points: vec![InputPoint {
+                file: "src/a.php".into(),
+                line: 1,
+                source: "f();".into(),
+                tests: vec![0],
+            }],
+            decisions: Vec::new(),
+        };
+        let sources = BTreeMap::from([("src/a.php".to_owned(), "f();\n".to_owned())]);
+        let population = population_from(root.path(), &input, &sources, Language::Php);
+        let code = population.test_code(0);
+        assert!(code.contains("7     function testA()"), "{code}");
+        assert!(code.contains("4 class ATest extends Base"), "{code}");
+        let helpers = population.helpers(0, 1);
+        assert!(helpers["tests/Base.php"].contains("1 <?php // base"));
     }
 
     /// A Ruby test's helpers are what it loads that is not measured source,
@@ -4890,6 +4989,14 @@ mod helper_shape_tests {
         ] {
             assert_eq!(Language::Rust.comment(line), comment, "{line:?}");
         }
+        for (line, comment) in [
+            ("# c", true),
+            ("  #[A]", false),
+            ("// c", true),
+            ("$a", false),
+        ] {
+            assert_eq!(Language::Php.comment(line), comment, "{line:?}");
+        }
         assert_eq!(
             name_words("parseV2Header getHTTPResponse"),
             ["header", "http", "parse", "response"]
@@ -4958,6 +5065,13 @@ mod helper_shape_tests {
                 .map(|(name, a, b)| format!("{name} {a}-{b}"))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(
+            named(
+                &["private function &made() {", "}", "$a = 1;"],
+                Language::Php
+            ),
+            ["made 0-1"]
+        );
         assert_eq!(
             named(
                 &[

@@ -29,9 +29,9 @@ npx supercov -- flutter test
 | Go | Available | `npx supercov -- go test ./...` | Gremlins 0.6.0's mutants |
 | Java | Available | `npx supercov -- mvn test` | PIT 1.17.1's mutants |
 | Kotlin | Available | `npx supercov -- ./gradlew test` | PIT 1.17.1's mutants |
-| PHP | Available | `npx supercov -- vendor/bin/phpunit` | Not yet |
+| PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
 | C# | Available | `npx supercov -- dotnet test` | Not yet |
-| Dart and Flutter | Available | `npx supercov -- flutter test` | Not yet |
+| Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
 | Zig | Coming soon | — | — |
 | C | Coming soon | — | — |
 
@@ -42,8 +42,8 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 `npx supercov mutants -- <test command>` lists the mutants the language's
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
-that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go and
-Ruby are fully supported (Python's and Ruby's strong pass on Linux and
+that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go,
+Ruby, PHP and Dart are fully supported (Python's and Ruby's strong pass on Linux and
 macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
@@ -1023,11 +1023,11 @@ npx supercov -- ../../../run-single-test.sh . ALL
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| PHPUnit 8 to 13 | Exact per test, each case of a data provider its own | PHP 7.4 or newer, 64-bit | Not yet |
-| Pest 1 to 5 | Exact per test, under the names Pest gives them | — | Not yet |
-| ParaTest 6 and 7, `pest --parallel`, `php artisan test --parallel` | Exact per test, in every worker | — | Not yet |
-| PHPUnit 8 or 9 as a PHAR, and PHPUnit 10.0 | Aggregate: its coverage counts run-wide | — | Not yet |
-| Codeception, Behat, PHPSpec, Kahlan, Nette Tester, or a script of your own | Aggregate | — | Not yet |
+| PHPUnit 8 to 13 | Exact per test, each case of a data provider its own | PHP 7.4 or newer, 64-bit | Infection's mutants |
+| Pest 1 to 5 | Exact per test, under the names Pest gives them | — | Infection's mutants |
+| ParaTest 6 and 7, `pest --parallel`, `php artisan test --parallel` | Exact per test, in every worker | — | Infection's mutants |
+| PHPUnit 8 or 9 as a PHAR, and PHPUnit 10.0 | Aggregate: its coverage counts run-wide | — | No |
+| Codeception, Behat, PHPSpec, Kahlan, Nette Tester, or a script of your own | Aggregate | — | No |
 
 Supercov writes its probes into an isolated copy of the project and runs your
 own command there. It needs neither Xdebug nor PCOV and changes no setting of
@@ -1086,6 +1086,7 @@ npx supercov -- vendor/bin/phpunit
 npx supercov -- vendor/bin/pest
 npx supercov -- php artisan test
 npx supercov -- composer test
+npx supercov mutants -- vendor/bin/phpunit
 ```
 
 ## C#
@@ -1156,10 +1157,10 @@ npx supercov -- dotnet vstest tests/Shop.Tests/bin/Release/net8.0/Shop.Tests.dll
 
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
-| `dart test` | Exact per test | Dart 3.0 or newer | Not yet |
-| `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Not yet |
-| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Not yet |
-| A Dart program of your own | Aggregate: its coverage counts run-wide | — | Not yet |
+| `dart test` | Exact per test | Dart 3.0 or newer | Yes |
+| `flutter test`, widget tests included | Exact per test | Flutter 3.10 or newer | Yes |
+| `melos run test`, `very_good test`, `build_runner test` | Exact per test, in the tests they start | — | Yes |
+| A Dart program of your own | Aggregate: its coverage counts run-wide | — | No: it has no tests to run |
 | Tests in a browser or on a device | Not measured yet | — | Not yet |
 
 Supercov writes its probes into an isolated copy of the project and runs your

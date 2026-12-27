@@ -88,15 +88,33 @@ fn a_script_s_run_counts_as_a_whole() {
         .json();
     let gaps = gaps["data"].to_string();
     assert!(gaps.contains("src/w.php"), "{gaps}");
-    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
-    assert!(
-        assessed
-            .stderr()
-            .contains("assertions are not assessed for PHP yet"),
-        "{}",
-        assessed.stderr()
-    );
-    assessed.exits(2);
+    // No test of a file of its own ran, so there is no assertion to ask about.
+    let asked = ["runs", "latest", "assertions", "assess", "--dry-run"];
+    let asked = project.supercov(&asked).exits(0);
+    assert!(asked.contains(": 0 executed statements"), "{asked}");
+}
+
+/// A run measured with its mutants keeps their list, and one measured without
+/// has the same made from its sources.
+#[test]
+fn a_php_run_lists_its_mutants() {
+    let Some(php) = php() else {
+        return;
+    };
+    let project = project("php-mutants", &[]);
+    let listed = [Some("1"), None].map(|asked| {
+        let environment = asked.map(|asked| ("SUPERCOV_MUTANTS", asked));
+        let command = ["--", &php, "tests/run.php"];
+        project
+            .supercov_with(&command, environment.as_slice())
+            .succeeds();
+        let mutants = project.supercov(&["runs", "latest", "mutants", "--json"]);
+        let mut mutants = mutants.json();
+        mutants["data"].take()
+    });
+    let text = listed[0].to_string();
+    contains_all(&text, &["src/w.php", "Multiplication", "Ternary"]);
+    assert_eq!(listed[0]["mutants"], listed[1]["mutants"], "{text}");
 }
 
 /// Two runs become one of what either reached, which is up to date for as

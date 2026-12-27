@@ -64,7 +64,7 @@ instrumented file's mutants:
   then names every language listed. `mutantSet` is the one set, or the sets
   joined with `, `. A list of JavaScript alone writes neither map, as every
   list did before. Language names: `javascript`, `python`, `rust`, `ruby`,
-  `go`, `jvm`.
+  `go`, `jvm`, `php`, `csharp`, `dart`.
 - `id` is left out where it is
   `<file>:<startLine>:<startCol>-<endLine>:<endCol>:<mutator>:<replacement>`,
   which a reader works out again. Lines are 1-based, columns as the
@@ -361,6 +361,16 @@ A wasm mutant's hit limit is off: a loop it makes endless is stopped by the
 time limit. Not yet: wasm in Vitest Browser Mode's pages, which no run
 measures yet, so none of its mutants are planned; and a mutant a switch
 cannot hold is not built on its own.
+
+## PHP
+
+| Contract | PHP |
+| --- | --- |
+| enumerator | `php_mutants/` (Infection 0.35.16's default profile; `docs/design/php-mutation.md`), compared one by one by `scripts/infection-parity.php` |
+| schemata | `php_mutants/schemata.rs`; a mutant no switch can hold has a file of its own in the original's place |
+| runtime switch | `runtime/php/supercov_strong.php` (`PHPUnit_Supercov::$m`) |
+| driver | `php_strong/`: the command runs once in each copy of the project; where PHPUnit would begin, `supercov_strong.php` takes jobs from a connection, a fork each, or a new process where PHP cannot fork |
+| value probes | none: every test that reaches a mutant is a candidate |
 
 ## Python
 
