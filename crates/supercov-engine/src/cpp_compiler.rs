@@ -551,6 +551,7 @@ impl Compile {
             .env(COMPILING, "1")
             // Where Visual Studio wants errors said, past what is read here.
             .env_remove("VS_UNICODE_OUTPUT")
+            .env_remove("SARIF_OUTPUT_PIPE")
             .stderr(Stdio::piped())
             .stdout(match self.cl {
                 // Microsoft's compiler writes its errors there.
