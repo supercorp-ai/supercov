@@ -1,0 +1,26 @@
+name: scratch binary size
+on:
+  push:
+    branches: [scratch/binsize]
+concurrency:
+  group: scratch-binsize
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          cargo build -q --release -p supercov
+          mkdir -p out && cp target/release/supercov out/supercov
+      - name: Size
+        run: |
+          set +e
+          python3 -I st/size.py out/supercov
