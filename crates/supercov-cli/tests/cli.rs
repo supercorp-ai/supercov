@@ -41087,7 +41087,6 @@ fn ruby_mutants_whose_tests_share_a_file_are_judged_apart() {
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&ran.stderr);
-        assert!(said.contains(expected), "{label}: {said}");
         let strong = project
             .supercov(&["runs", "latest", "mutants", "--json", "--limit", "500"])
             .json();
@@ -41108,6 +41107,7 @@ fn ruby_mutants_whose_tests_share_a_file_are_judged_apart() {
             }
         }
         assert!(killed > 0, "{label}: {strong}\n{said}");
+        assert!(said.contains(expected), "{label}: {said}");
         assert_eq!(project.read("notes.txt"), "kept");
         assert!(!project.root.join("out").exists(), "{label}");
     }
