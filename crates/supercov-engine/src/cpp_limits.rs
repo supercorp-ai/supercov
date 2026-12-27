@@ -248,12 +248,13 @@ mod tests {
         };
         let over = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            scope.spawn(|| watch.patrol(&over));
+            let patrol = crate::threads::spawn_scoped(scope, || watch.patrol(&over));
             assert_eq!(watch.run(of("exit 0"), limits(20_000)), Ended::Passed);
             let failed = watch.run(of("exit 3"), limits(20_000));
             assert_eq!(failed, Ended::Failed("exit status: 3".into()));
             assert_eq!(watch.run(of("sleep 20"), limits(100)), Ended::TimedOut);
             over.store(true, Ordering::Relaxed);
+            drop(patrol);
         });
         let none = watch.run(Command::new("/no/such/program"), limits(100));
         assert!(matches!(none, Ended::Failed(_)));
