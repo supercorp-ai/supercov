@@ -1,6 +1,6 @@
 # Supported languages and test suites
 
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, and Dart today. Start with
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ today. Start with
 the same test command the repository already uses; Supercov detects supported
 runners inside that command.
 
@@ -15,6 +15,7 @@ npx supercov -- mvn test
 npx supercov -- vendor/bin/phpunit
 npx supercov -- dotnet test
 npx supercov -- flutter test
+npx supercov -- ctest --test-dir build
 ```
 
 ## Language support
@@ -32,8 +33,8 @@ npx supercov -- flutter test
 | PHP | Available | `npx supercov -- vendor/bin/phpunit` | Infection 0.35.16's mutants |
 | C# | Available | `npx supercov -- dotnet test` | Stryker.NET 5.2.0's mutants |
 | Dart and Flutter | Available | `npx supercov -- flutter test` | The mutants of `package:mutant` 0.1.0's rules |
+| C and C++ | Available | `npx supercov -- ctest --test-dir build` | Not yet |
 | Zig | Coming soon | — | — |
-| C | Coming soon | — | — |
 
 The npm-distributed CLI requires Node.js 22 or newer for every language.
 
@@ -1235,3 +1236,57 @@ npx supercov runs latest scope
 Aggregate coverage may already be useful even without exact per-test identity.
 If a supported runner appears incomplete, see [Troubleshooting](troubleshooting.md)
 and include the exact command and runner output when opening an issue.
+
+## C and C++
+
+| Tests | Attribution | Current requirement | Mutation testing |
+| --- | --- | --- | --- |
+| GoogleTest 1.8 or newer | Exact per test, each parameter its own | GCC 9, Clang 14 or Apple Clang 16, or newer | Not yet |
+| Catch2 2 and 3 | Exact per test case; its sections count together | — | Not yet |
+| doctest 2.4 or newer | Exact per test case; its subcases count together | — | Not yet |
+| Unity | Exact per test | — | Not yet |
+| Any other program, or a script, that `ctest` runs | Exact per `ctest` test | CMake 3.16 or newer | Not yet |
+| Any other program your command runs | Exact per program | — | Not yet |
+
+Linux and macOS. Windows is not supported yet.
+
+Run the command you test with: `supercov -- ctest --test-dir build`,
+`supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
+own. Supercov writes its probes into an isolated copy of the project, builds
+that copy with your settings and runs your command there. It changes no build
+file, asks for no option, and leaves your build directory as it is.
+
+How the copy is built depends on your command:
+
+- With CMake, the build directory the command names is configured again in the
+  copy with everything your own cache says, and built. One you never
+  configured is configured with the defaults, so configure it first where the
+  tests need an option (`-DBUILD_TESTING=ON`).
+- A command that builds by itself (`make test`, `cmake -B build && …`) does so
+  in the copy. The compiler it calls, `cc`, `g++-14`, `clang++` or what `CC`
+  and `CXX` name, is called through Supercov.
+- What CMake's `FetchContent` has downloaded is used again and not measured.
+
+A second run compiles only what changed since the last.
+
+A test is credited with what it ran, and with what the programs it started
+ran. What runs before the first test or after the last, a constructor of a
+global included, counts for the run and for no test.
+
+Every statement, function, branch and decision is measured: `if`, loops, `?:`,
+each `case`, each `catch`, `&&` and `||`, in templates and headers too. A
+function in a header that several files compile is one function. Code the
+preprocessor left out (`#ifdef _WIN32` on Linux) is not in the totals, since
+no test of this build could reach it.
+
+A few places allow no probe, and the run names each:
+
+- A `consteval` function, and what a macro of the project's hides.
+- A `constexpr` function that only a macro says is one. The compiler refuses
+  the probe, and Supercov takes that one out and compiles again.
+- A file that does not compile with probes at all is compiled as you wrote it.
+  What ran in it is not observed, and the run says so.
+
+Not measured yet: C++20 modules, builds that call a compiler by its full path
+from a hand-written makefile, and builds by Bazel, Meson or MSBuild. A test
+that compares the text of your source files sees the probes.
