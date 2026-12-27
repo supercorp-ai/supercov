@@ -181,8 +181,12 @@ const mappings = [
   ]),
   ...runtimeFiles("dart", [
     "attach.dart",
+    "engines.dart",
+    "hybrid.dart",
+    "mutants.dart",
     "record.dart",
     "record_none.dart",
+    "runner.dart",
     "supercov.dart",
   ]),
   ...runtimeFiles("cpp", ["scv_hook.h", "scv_mut.h", "scv_rt.h"]),

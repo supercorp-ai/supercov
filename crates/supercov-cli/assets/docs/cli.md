@@ -1485,9 +1485,9 @@ what that run's tests did with it:
 - A helper, fixture or support file, or source outside what is measured (a
   simulator kept out of `SUPERCOV_SOURCE_ROOTS`): left out of a run only when
   that run's test files import it, directly or through other files. Supercov
-  reads the imports of JavaScript, TypeScript, Python and Ruby tests, with
+  reads the imports of JavaScript, TypeScript, Python, Ruby and Dart tests, with
   pytest's `conftest.py` files and `pytest_plugins`, and what `.rspec`
-  requires; a computed import, a glob of support files, a change to
+  requires, and `flutter_test_config.dart`; a computed import, a glob of support files, a change to
   `sys.path` or `$LOAD_PATH`, or tests in another language count every helper
   as loaded. A JavaScript, TypeScript or Python helper that only gained
   functions, which code written before cannot have called, leaves every run
