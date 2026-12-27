@@ -66,7 +66,9 @@ jobs:
           php-version: "8.5"
           coverage: none
           tools: composer
-          ini-values: memory_limit=-1
+          # PHP's settings for development: sebastian/diff's suite warns without
+          # them, and a suite that warns anyway cannot catch a mutant by a warning.
+          ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
         env:
           GITHUB_TOKEN: ${{ github.token }}
       # On the runner already, and enabled only where a tool's coverage needs it.
