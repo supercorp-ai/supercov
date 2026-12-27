@@ -268,10 +268,12 @@ try {
   for (const { id, status, strong } of mutants) (verdicts[strong?.status ?? status] ??= []).push(id);
   const known = JSON.parse(readFileSync(resolve(repository, 'tests/fixtures/csharp-coverage-verdicts.json'), 'utf8'));
   const listed = new Set(mutants.map(({ id }) => id));
-  const here = Object.fromEntries(Object.entries(known).map(([status, ids]) => [status, ids.filter((id) => listed.has(id)).sort()]));
-  const { killed, ...others } = verdicts;
-  for (const ids of Object.values(others)) ids.sort();
-  assert.deepEqual(others, here, JSON.stringify(others, null, 2));
+  const here = (ids = []) => ids.filter((id) => listed.has(id)).sort();
+  const { killed, timeout, ...others } = Object.fromEntries(Object.entries(verdicts).map(([status, ids]) => [status, ids.sort()]));
+  const { timeout: endless, ...expected } = Object.fromEntries(Object.entries(known).map(([status, ids]) => [status, here(ids)]));
+  assert.deepEqual(others, expected, JSON.stringify(others, null, 2));
+  // One of these can fail a test first, depending on how fast the machine is.
+  assert.deepEqual(timeout.filter((id) => !endless.includes(id)), []);
   assert.ok(killed.length > 200, `${killed.length} killed`);
   // Nothing of the pass stays beside what was built.
   assert.deepEqual(globSync('.supercov/workspaces/**/*.supercov', { cwd: project }), []);
