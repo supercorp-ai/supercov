@@ -49,6 +49,11 @@ fn project(label: &str, files: &[(&str, &str)]) -> Project {
     for (file, text) in files {
         project.write(file, text);
     }
+    if cfg!(windows) {
+        // Its `make` knows no `cc`.
+        let makefile = project.read("Makefile");
+        project.write("Makefile", &format!("CC = {CC}\n{makefile}"));
+    }
     project.git(&["init", "-q"]);
     project.commit("fixture");
     project

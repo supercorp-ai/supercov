@@ -542,19 +542,17 @@ jobs:
           "CC=$($of[0])", "CXX=$($of[1])", 'CMAKE_GENERATOR=Ninja', 'CMAKE_BUILD_TYPE=Release' >> $env:GITHUB_ENV
           # The runner's clang-cl is older than its standard library asks for.
           if ('${{ matrix.compiler }}' -eq 'clang') { 'CXXFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' >> $env:GITHUB_ENV }
-      - if: runner.os == 'Windows' && matrix.compiler != 'gcc'
-        timeout-minutes: 15
+      - if: runner.os == 'Windows'
+        timeout-minutes: 20
         shell: bash
         run: |
+          # Cargo would build for `CC` too.
+          if [ "$CC" = gcc ]; then env -u CC -u CXX cargo test -p supercov --test cpp; fi
           node scripts/cpp-coverage-integration.mjs
           node scripts/cpp-syntax-zoo.mjs
           # What CMake makes for Visual Studio itself.
           if [ "$CC" = cl ]; then env -u CMAKE_GENERATOR -u CC -u CXX node scripts/cpp-coverage-integration.mjs program; fi
-        env:
-          SUPERCOV_REQUIRE_CPP: "1"
-      - if: runner.os == 'Windows' && matrix.compiler == 'gcc'
-        run: npm run test:cpp
-        timeout-minutes: 15
+          if [ "$CC" = gcc ]; then node scripts/failure-output.mjs cpp && node scripts/side-by-side.mjs cpp; fi
         env:
           SUPERCOV_REQUIRE_CPP: "1"
       - if: runner.os != 'Windows'

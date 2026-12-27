@@ -527,6 +527,8 @@ impl Compile {
         command
             .args(in_a_file(arguments.collect(), self.cl.is_some(), &file))
             .env(COMPILING, "1")
+            // Where Visual Studio wants errors said, past what is read here.
+            .env_remove("VS_UNICODE_OUTPUT")
             .stderr(Stdio::piped())
             .stdout(match self.cl {
                 // Microsoft's compiler writes its errors there.
@@ -822,6 +824,8 @@ impl Compile {
         let beside_it = if self.cl.is_some() { "/I" } else { "-iquote" };
         let mut arguments = Vec::new();
         let mut directory = None;
+        // After `--` all is files.
+        let mut files_from = None;
         for (index, argument) in self.asked.arguments.iter().enumerate() {
             if self.cl.is_some() && cpp_msvc::is_left_out(argument) {
                 continue;
@@ -835,10 +839,16 @@ impl Compile {
                 continue;
             }
             directory = directories.iter().find(|option| **option == text);
+            if text == "--" {
+                files_from = files_from.or(Some(arguments.len()));
+            }
             if self.asked.sources.contains(&index) {
                 let source = Path::new(argument);
                 let beside = source.parent().unwrap_or(source);
-                arguments.extend([beside_it.into(), absolute(beside).into_os_string()]);
+                let beside = [beside_it.into(), absolute(beside).into_os_string()];
+                let at = files_from.unwrap_or(arguments.len());
+                files_from = files_from.map(|at| at + beside.len());
+                arguments.splice(at..at, beside);
                 let own = own(source).map(PathBuf::into_os_string);
                 arguments.push(own.unwrap_or_else(|| argument.clone()));
                 continue;
@@ -1263,6 +1273,43 @@ mod tests {
         ] {
             assert_eq!(words(text), expected, "{text}");
         }
+    }
+
+    /// clang-cl takes all after `--` for files, a directory's option too.
+    #[test]
+    fn what_the_author_wrote_is_compiled_with_no_option_among_the_files() {
+        let compile = |given: &[&str]| {
+            let given = given.iter().map(OsString::from).collect::<Vec<_>>();
+            let compile = Compile {
+                state: State(PathBuf::new()),
+                place: Place::default(),
+                compiler: PathBuf::new(),
+                cl: Some(Cl::Clang),
+                asked: Asked::of(&given, Some(Cl::Clang)),
+            };
+            compile.plain_arguments()
+        };
+        let here = absolute(Path::new("a.c"));
+        let here = here.parent().unwrap().as_os_str();
+        let words = |words: [&str; 7]| {
+            let words = words.map(|word| match word {
+                "here" => here.to_owned(),
+                word => word.into(),
+            });
+            words.to_vec()
+        };
+        assert_eq!(
+            compile(&["-c", "--", "a.c", "b.c"]),
+            [
+                words(["-c", "/I", "here", "/I", "here", "--", "a.c"]),
+                vec!["b.c".into()]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            compile(&["a.c", "b.c", "-c"]),
+            words(["/I", "here", "a.c", "/I", "here", "b.c", "-c"])
+        );
     }
 
     #[test]
