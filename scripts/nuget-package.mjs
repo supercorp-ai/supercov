@@ -19,7 +19,8 @@ await launcherGate('nuget', async ({ temporary, origin, fetches, runs, fails }) 
   const feed = resolve(temporary, 'feed');
   must(dotnet, ['pack', source, '-c', 'Release', '-p:Version=9.9.9', '-o', feed], temporary, quiet);
   assert.deepEqual(readdirSync(feed), ['supercov.9.9.9.nupkg']);
-  const packages = { ...quiet, NUGET_PACKAGES: resolve(temporary, 'packages') };
+  // The tools it restored are noted in its home, which is not the user's here.
+  const packages = { ...quiet, NUGET_PACKAGES: resolve(temporary, 'packages'), DOTNET_CLI_HOME: resolve(temporary, 'dotnet-home') };
 
   // The same launcher, with the server for GitHub.
   const proof = resolve(temporary, 'proof');
