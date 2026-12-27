@@ -57,7 +57,7 @@ read it, and nothing is built.
   frameworks, has the mutants of all of those builds, each once.
 
 A mutant is linked to its innermost function and statement, which say which
-tests ran it. One in a LINQ query is linked to neither, as a query runs when
+tests ran it; a block, to the first statement in it. One in a LINQ query is linked to neither, as a query runs when
 what it finds is asked for and not where it is written: every test is a
 candidate for it.
 

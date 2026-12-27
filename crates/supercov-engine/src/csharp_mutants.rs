@@ -72,6 +72,14 @@ impl Found {
             let around = function.map(|(_, function)| holds(*function, *span));
             around.unwrap_or(true)
         });
+        // A block ran where the first statement in it did, and not where the
+        // `if` it belongs to did.
+        let within = statements
+            .iter()
+            .filter(|(_, span)| holds(mutant, *span) && innermost(functions, *span) == function);
+        let first = within.min_by_key(|(_, span)| (span.0, std::cmp::Reverse(span.1)));
+        let first = first.filter(|_| self.mutator == "BlockStatement");
+        let statement = first.or(statement);
         let id = |point: Option<&(String, Span)>| {
             let point = point.filter(|_| !self.deferred);
             point.map(|(id, _)| id.clone())
@@ -245,5 +253,66 @@ pub(crate) fn list_mutants(root: &Path, recorded: &Points) -> ListedMutants {
     ListedMutants {
         mutants: MutantsFile::listed(CSHARP, MUTANT_SET, mutants),
         changed: left.into_keys().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_ran_where_its_first_statement_did() {
+        let source = "int F(int n) { if (n > 0) { Run(() => { Go(); }); return 1; } if (n < 0) { } return 0; }";
+        let at = |code: &str| {
+            let start = source.find(code).unwrap();
+            (start, start + code.len())
+        };
+        let named = |codes: &[&str]| {
+            let points = codes.iter().map(|code| ((*code).to_owned(), at(code)));
+            points.collect::<Vec<_>>()
+        };
+        let whole = "{ if (n > 0) { Run(() => { Go(); }); return 1; } if (n < 0) { } return 0; }";
+        let positive = "{ Run(() => { Go(); }); return 1; }";
+        let outer = format!("if (n > 0) {positive}");
+        let points = [
+            named(&[source, "() => { Go(); }"]),
+            named(&[
+                &outer,
+                "Go();",
+                "Run(() => { Go(); });",
+                "return 1;",
+                "if (n < 0) { }",
+                "return 0;",
+            ]),
+        ];
+        let statement = |code: &str, mutator: &str| {
+            let (start, end) = at(code);
+            let found = Found {
+                start,
+                end,
+                start_line: 1,
+                start_column: 1,
+                end_line: 1,
+                end_column: 1,
+                mutator: mutator.into(),
+                replacement: "{}".into(),
+                is_static: false,
+                deferred: false,
+                operator_start: 0,
+                operator_end: 0,
+            };
+            let text = Text::read(source.as_bytes());
+            found.candidate(&text, &points).statement.unwrap()
+        };
+        for (code, mutator, expected) in [
+            (whole, "BlockStatement", &*outer),
+            (positive, "BlockStatement", "Run(() => { Go(); });"),
+            ("{ Go(); }", "BlockStatement", "Go();"),
+            // Nothing in it says that it ran.
+            ("{ }", "BlockStatement", "if (n < 0) { }"),
+            (positive, "ArithmeticOperator", &*outer),
+        ] {
+            assert_eq!(statement(code, mutator), expected, "{code}");
+        }
     }
 }
