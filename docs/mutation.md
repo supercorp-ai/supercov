@@ -20,14 +20,13 @@ counts and verdicts can be compared with that tool's:
 | Ruby | mutant 0.17.1, light operators | Full, under RSpec, Minitest, test-unit and Cucumber, on Linux and macOS |
 | PHP | Infection 0.35.16, its default profile | Full, under PHPUnit, Pest and ParaTest |
 | Dart | The rules of `package:mutant` 0.1.0 | Full, under `dart test` and `flutter test`, on the Dart VM |
-| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program, on Linux and macOS |
+| C, C++ | Mull 0.40.0, its default mutators, and five of Supercov's own | Full, under GoogleTest, Catch2, doctest, Unity, `ctest` and any test program |
 
 Each language was validated against its tool on public projects (see
 [Compared with the established tools](#compared-with-the-established-tools)).
 On Windows, Python's and Ruby's mutants are listed and the weak report reads them, but
 the strong pass does not run them: their drivers fork the loaded suite, which
-Windows cannot, so each is counted "not run" under its runner. C and C++ are not measured
-on Windows yet.
+Windows cannot, so each is counted "not run" under its runner.
 
 ```sh supercov-example
 npx supercov mutants -- npm test

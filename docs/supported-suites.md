@@ -44,8 +44,8 @@ The npm-distributed CLI requires Node.js 22 or newer for every language.
 established tool would make of every source the run measured, says from the
 run which ones no test reaches or infects, and runs the rest against the tests
 that reach them. JavaScript, TypeScript, Rust, Java, Kotlin, Python, Go, Ruby,
-PHP, Dart, C and C++ are fully supported (the strong pass of Python, Ruby, C and
-C++ on Linux and macOS), each validated against its tool on public projects. The
+PHP, Dart, C and C++ are fully supported (the strong pass of Python and
+Ruby on Linux and macOS), each validated against its tool on public projects. The
 Mutation testing column of
 each runner table below says whether that runner's tests run against mutants.
 A runner without a strong driver still gets the mutants list and the weak
@@ -1262,7 +1262,7 @@ Linux, macOS and Windows: there with Visual Studio's `cl`, clang-cl and MinGW's
 GCC, through Ninja, `make` or CMake's Visual Studio generator. Visual Studio
 builds are of several configurations: name yours as you would without Supercov
 (`supercov -- ctest --test-dir build -C Debug`). Its ClangCL toolset is not
-measured: use clang-cl with Ninja. Mutation testing runs on Linux and macOS.
+measured: use clang-cl with Ninja.
 
 Run the command you test with: `supercov -- ctest --test-dir build`,
 `supercov -- ./build/tests/all`, `supercov -- make test`, or a script of your
