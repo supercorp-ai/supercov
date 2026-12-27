@@ -55,14 +55,14 @@ export async function adaptMocha(entrypoint) {
     // One snapshot per test, as under Jest; the server transport would only
     // repeat it, unattributed.
     runtime.enableRuntimeSnapshotEvidence();
-    // Read as each record is written: a resident Mocha (strongMochaHost.mjs)
-    // writes each job's into the job's own directory.
+    // Read as each run starts: a resident Mocha (strongMochaHost.mjs) writes
+    // each job's records into the job's own directory.
     const directory = () => process.env.SUPERCOV_EVIDENCE_DIR ?? evidenceDirectory;
     // A --parallel parent overrides run() and never reaches this: its workers
     // run the tests, each with a Runner of its own.
     Runner.prototype.run = function supercovMochaRun(...args) {
         const job = strongJob();
-        observe(this, runtime, directory);
+        observe(this, runtime, directory());
         if (job) {
             keepJobTests(this.suite, job);
             // A failure settles the job's mutant: the rest need not run.
@@ -221,7 +221,7 @@ function observe(runner, runtime, directory) {
     // `durationMs` is how long the test took: a strong pass runs a mutant's
     // cheapest test files first, and gives each its limit.
     function record(id, status, scope, snapshot, durationMs) {
-        writeRunnerEvidence(id, status, scope, directory(), scope && runtime.takeNodeAssertionPhases(scope), [], false, durationMs, snapshot && [snapshot]);
+        writeRunnerEvidence(id, status, scope, directory, scope && runtime.takeNodeAssertionPhases(scope), [], false, durationMs, snapshot && [snapshot]);
     }
     // What ran since the last test or setup ended, outside any test.
     function flushSetup(name) {

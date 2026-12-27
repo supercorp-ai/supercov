@@ -3372,6 +3372,18 @@ function coverageHitV2(file, index) {
   if (file.hitEpochs[index] !== file.clock.e)
     recordHit(file.module, index);
 }
+// Whether the log can list `module`, the first of whose probes this is in it,
+// and leave the lane open: a test reaches each module it uses for the first
+// time once, and most of those in the lane of the one before.
+function joinsLane(open, module) {
+  const log = open.log;
+  // What an epoch does not say of its context (record).
+  if (open.serial !== log.serial || open.given !== runtimeGlobal.__SUPERCOV_PHASE_ID__ || open.active !== runtimeGlobal.__SUPERCOV_ACTIVE_SCOPE__)
+    return false;
+  module.log = log.serial;
+  log.modules[log.modules.length] = module.row;
+  return true;
+}
 // The record a module's hit makes. It is one function, with all it does
 // written out, so that V8's optimizing compiler never inlines it: that takes
 // none of more than 460 bytes of bytecode. A hot hit was once compiled with
@@ -3383,7 +3395,7 @@ function recordHit(module, index) {
   const open = state.open, log = open.log;
   // The lane of the test that is running (openLog), as addNumber writes it. A
   // process has fewer than 2^27 points: each takes eight bytes of epochs.
-  if (open.lane === state.probeV2Clock.e && open.serial === module.log && module.pointFirsts[index] === 0) {
+  if (open.lane === state.probeV2Clock.e && module.pointFirsts[index] === 0 && (open.serial === module.log || joinsLane(open, module))) {
     if (log.at >= log.room)
       makeRoom(log);
     const bytes = log.bytes, point = module.point + index, selection = index - module.selection, distance = point - log.point;
@@ -3446,7 +3458,7 @@ function recordVector(module, decision, encoded, value) {
   const outcome = Boolean(value);
   const vector = encoded * 2 + (outcome ? 1 : 0);
   const narrow = width <= NARROW_DECISION;
-  if (narrow && open.lane === state.probeV2Clock.e && open.serial === module.log && encoded >>> 0 === encoded && vector < NARROW_VECTORS[width]) {
+  if (narrow && open.lane === state.probeV2Clock.e && encoded >>> 0 === encoded && vector < NARROW_VECTORS[width] && (open.serial === module.log || joinsLane(open, module))) {
     if (log.at >= log.room)
       makeRoom(log);
     const bytes = log.bytes, first = module.decisionFirsts[decision];
