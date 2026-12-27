@@ -2153,6 +2153,11 @@ pub(crate) mod tests {
                     let numbers = packed(numbers.iter().map(|n| n.as_u64().unwrap() as u32));
                     body.extend(bounded(boundary([ctx, 0, 0], [0, 0], &[], &numbers)));
                 }
+                // A boundary as it is.
+                Some("boundary") => {
+                    let bytes = serde_json::from_value::<Vec<u8>>(record["bytes"].clone());
+                    body.extend(bounded(bytes.unwrap()));
+                }
                 Some("assert") => {
                     body.extend(bounded(boundary([ctx, 0, 0], [0, 4], &[], &[])));
                 }
@@ -2165,7 +2170,7 @@ pub(crate) mod tests {
                     let at = record["at"].as_u64().unwrap_or_default();
                     body.extend(bounded(boundary([0, ctx, at], [number, phase], &[], &[])));
                 }
-                Some("outcome") => {
+                Some("outcome") if record["n"].is_null() => {
                     let mut outcome = record.clone();
                     let fields = outcome.as_object_mut().unwrap();
                     fields.insert("n".into(), attempt(record, &mut body).into());
@@ -2395,6 +2400,47 @@ pub(crate) mod tests {
             let got = read(&records);
             assert!(got.contains(said), "{said}: {got}");
         }
+        let raw = |bytes: Vec<u8>| json!({"t":"boundary","bytes":bytes});
+        let named = json!({"t":"test","n":0,"worker":"main","test":"T","retry":0});
+        for (records, said) in [
+            (
+                vec![json!({"t":"test","n":1,"worker":"main","test":"T","retry":0})],
+                "tests must be numbered in the order they are named",
+            ),
+            (
+                vec![json!({"t":"outcome","n":0,"phases":[],"runner":"rspec"})],
+                "an outcome belongs to no test named before it",
+            ),
+            (
+                vec![raw(boundary([0, 1, 5], [0, 2], &[], &[]))],
+                "a phase belongs to no test named before it",
+            ),
+            (
+                vec![named.clone(), raw(boundary([0, 1, 5], [0, 0], &[], &[]))],
+                "unknown test phase",
+            ),
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[], &[])[..35].to_vec())],
+                "a boundary is cut short",
+            ),
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[7], &[])[..43].to_vec())],
+                "a boundary is cut short",
+            ),
+            // An evaluation of a decision the plan does not have, and one
+            // whose condition was neither true, false nor left out.
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[7], &[]))],
+                "an evaluation cannot be read",
+            ),
+            (
+                vec![raw(boundary([0, 0, 0], [0, 0], &[3 << 33], &[]))],
+                "an evaluation cannot be read",
+            ),
+        ] {
+            let got = read(&[vec![ok.clone()], records].concat());
+            assert!(got.contains(said), "{said}: {got}");
+        }
         // The same runner reporting an attempt twice is one attempt.
         assert_eq!(
             read(&[
@@ -2404,6 +2450,33 @@ pub(crate) mod tests {
             ]),
             "accepted"
         );
+    }
+
+    #[test]
+    fn numbers_are_read_as_ruby_packs_them() {
+        // `[0, 0x7f, 0x80, ...].pack("U*")`.
+        let packed = b"\x00\x7f\xc2\x80\xe0\xa0\x80\xf0\x90\x80\x80\xf8\x88\x80\x80\x80\xfc\x84\x80\x80\x80\x80\xfd\xbf\xbf\xbf\xbf\xbf";
+        let mut rest = packed.as_slice();
+        let read = std::iter::from_fn(|| next_number(&mut rest)).collect::<Vec<_>>();
+        assert_eq!(
+            read,
+            [
+                0,
+                0x7f,
+                0x80,
+                0x800,
+                0x1_0000,
+                0x20_0000,
+                0x400_0000,
+                0x7fff_ffff
+            ]
+        );
+        assert!(rest.is_empty());
+        // One that starts inside another, or as none does, or is cut short,
+        // or goes on as none does.
+        for bytes in [b"\x80".as_slice(), b"\xfe\x80", b"\xe0\xa0", b"\xc2\x41"] {
+            assert_eq!(next_number(&mut &*bytes), None, "{bytes:?}");
+        }
     }
 
     #[test]

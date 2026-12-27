@@ -3980,7 +3980,7 @@ end
         // The second statement on the `y = ...; z = ...` line gets a probe.
         let shared = SOURCE.lines().position(|line| line.contains("; z = "));
         let line = transformed.lines().nth(shared.unwrap()).unwrap();
-        assert!(shown(&line).contains("; HIT["), "{line}");
+        assert!(shown(line).contains("; HIT["), "{line}");
     }
 
     #[test]
