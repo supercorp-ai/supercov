@@ -135,14 +135,7 @@ impl Watch {
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = limited;
-                // Where Linux hands what a crash leaves to a program, only a
-                // limit of one byte keeps it from doing so.
-                let least = cfg!(target_os = "linux").into();
-                let none = libc::rlimit {
-                    rlim_cur: least,
-                    rlim_max: least,
-                };
-                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                crate::child_signal_guard::leave_no_core();
                 libc::setitimer(libc::ITIMER_PROF, &timer, std::ptr::null_mut());
                 Ok(())
             });

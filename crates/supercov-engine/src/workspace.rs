@@ -9310,6 +9310,14 @@ mod tests {
         file_in(&tree, "node_modules/seventh/index.js");
         let manifest = r#"{"peerDependencies": {"own": "1"}}"#;
         fs::write(tree.join("node_modules/seventh/package.json"), manifest).unwrap();
+        // One in the store that uses `own` only through another.
+        let eighth = "node_modules/.pnpm/eighth@1/node_modules";
+        file_in(&tree, &format!("{eighth}/eighth/index.js"));
+        link_in(
+            &tree,
+            &format!("{eighth}/third"),
+            "../../third@1/node_modules/third",
+        );
         // What SvelteKit makes there, one that is gone, and a tool that is a
         // script or leads out of it.
         file_in(&tree, "node_modules/$app/tsconfig.json");
@@ -9343,6 +9351,7 @@ mod tests {
         assert_eq!(right[Path::new("own")], "-> ../packages/own");
         assert_eq!(right[Path::new("seventh")], "a directory");
         assert_eq!(right[Path::new("$app")], "a directory");
+        assert_eq!(right[Path::new(".pnpm/eighth@1")], "a directory");
         // Where neither can be linked whole, each is where it is installed.
         let (entries, _) = next("entries", "directory-clone,fs.hard_link=99").unwrap();
         for name in ["seventh", "$app"] {

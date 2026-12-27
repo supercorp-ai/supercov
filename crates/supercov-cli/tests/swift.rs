@@ -568,6 +568,28 @@ fn a_probe_that_the_compiler_refuses_is_left_out() {
     contains_all(&limits(), &["swift-unprobed", "\"line\":11"]);
 }
 
+/// A function is at the line that declares it, as in every other report, and
+/// not at that of an attribute above it.
+#[test]
+fn a_function_is_where_it_is_declared() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-attributes",
+        &[(
+            "Sources/Shop/Old.swift",
+            "@available(*, deprecated)\n@inlinable\npublic func old() -> Int {\n    1\n}\n",
+        )],
+    );
+    project.supercov(&CHECKS).succeeds();
+    let report = ["runs", "report", "--format", "lcov", "--output", "out.info"];
+    project.supercov(&report).succeeds();
+    let report = std::fs::read_to_string(project.root.join("out.info")).unwrap();
+    contains_all(&report, &["FN:3,old\n", "DA:3,0\nDA:4,0\n"]);
+    assert!(!report.contains("DA:1,0\nDA:2,0"), "{report}");
+}
+
 /// Each step of a run failing alone ends the run saying so. The next run is
 /// clean.
 #[test]
@@ -763,7 +785,7 @@ fn a_swift_command_that_runs_no_source_publishes_nothing() {
         ),
         (
             &["--", "swift", "--version"],
-            "no Swift package was built in Supercov's copy of the project",
+            "Supercov measured no build of a Swift package or an Xcode project in its copy",
         ),
         (
             &["--", "swift", "test"],
@@ -1096,9 +1118,9 @@ final class ShopTests: XCTestCase {
 
     // Now it runs as the command, and then for the one that lives it fails,
     // passes without the mutant, passes again, fails once more with nothing
-    // beside it, passes by itself, and passes; and for the other it fails, by
-    // itself again, and three times more, for it has the look of what comes
-    // and goes.
+    // beside it, passes by itself, and passes the eight times that settle it;
+    // and for the other it fails, by itself again, and three times more, for
+    // it has the look of what comes and goes.
     std::fs::write(&tries, "x").unwrap();
     pass("AGAIN", "yes");
     assert_eq!(
@@ -1108,7 +1130,122 @@ final class ShopTests: XCTestCase {
             "2 RelationalOperatorReplacement: killed",
         ]
     );
-    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 13);
+    assert_eq!(std::fs::read_to_string(&tries).unwrap().len(), 20);
+}
+
+/// What runs once in a process is of the test that came first, and that can be
+/// another one in the pass than in the run. And a machine that is held up makes
+/// no mutant late: its tests are late without it too. What a mutant breaks only
+/// now and then is broken by it, where nothing fails without it.
+#[test]
+fn a_swift_mutant_is_not_judged_by_chance() {
+    if !swift_is_here() {
+        return;
+    }
+    let manifest = "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n";
+    let project = project(
+        "swift-by-chance",
+        &[
+            ("Package.swift", manifest),
+            (
+                "Sources/Shop/Price.swift",
+                "public func first(_ n: Int) -> Bool {\n    n == 1\n}\n\npublic func five(_ n: Int) -> Bool {\n    n == 5\n}\n\npublic func warm(_ n: Int) -> Bool {\n    n > 0\n}\n\npublic func half(_ n: Int) -> Bool {\n    n == 2\n}\n\npublic func ends(_ n: Int) -> Bool {\n    n == 7\n}\n",
+            ),
+            ("Sources/checks/main.swift", ""),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+
+func tried(_ name: String) throws -> Int {
+    let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]! + name)
+    let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
+    return tries.count
+}
+
+final class ShopTests: XCTestCase {
+    func testA() throws {
+        if try tried("first") != 1 { XCTAssertTrue(first(1)) }
+    }
+    func testB() throws {
+        if try tried("first") != 1 { XCTAssertTrue(first(1)) }
+    }
+    func testHalf() throws {
+        let isHalf = half(2)
+        let isSteady = ProcessInfo.processInfo.environment["STEADY"] != nil
+        if try tried("half") % 4 > 1 || isSteady { XCTAssertTrue(isHalf) }
+    }
+    func testIsWarm() throws {
+        let tries = try tried("warm")
+        if (5...7).contains(tries) { sleep(60) }
+        XCTAssertTrue(five(5) && warm(5))
+    }
+}
+"#,
+            ),
+            (
+                "Tests/ShopTests/EndsTests.swift",
+                r#"import Foundation
+import Shop
+import Testing
+
+@Test func thatEnds() throws {
+    _ = try tried("ends")
+    if !ends(7) { exit(3) }
+}
+@Test func thatDoesNot() {
+    #expect(ends(7) || true)
+}
+"#,
+            ),
+        ],
+    );
+    let tries = Project::empty("swift-chances");
+    let tries = tries.root.join("tries").display().to_string();
+    let environment = [("TRIES", &*tries), ("SUPERCOV_STRONG_WORKERS", "1")];
+    let ran = project.supercov_with(&["--", "swift", "test"], &environment);
+    ran.succeeds();
+    // `testA` got there in the run, and only `testB` does in the pass.
+    std::fs::write(format!("{tries}first"), "x").unwrap();
+    let pass = ["runs", "latest", "mutants", "test"];
+    let said = all(&project.supercov_with(&pass, &environment));
+    let judged = [
+        "2 RelationalOperatorReplacement: killed",
+        "6 RelationalOperatorReplacement: killed",
+        "10 ConditionalBoundaryReplacement: survived",
+        "10 RelationalOperatorReplacement: killed",
+        "14 RelationalOperatorReplacement: killed",
+        "18 RelationalOperatorReplacement: killed",
+    ];
+    assert_eq!(fared(&project), judged, "{said}");
+    // After the same two: it fails, passes without its mutant, passes by
+    // itself and once more, fails three of the next five, and passes the ten
+    // times without its mutant.
+    let half = format!("{tries}half");
+    assert_eq!(std::fs::read_to_string(&half).unwrap().len(), 21);
+    // After the same two: it ends its process, which names no test, and passes
+    // without its mutant; and then it ends it four times more, which is enough.
+    let ends = format!("{tries}ends");
+    assert_eq!(std::fs::read_to_string(&ends).unwrap().len(), 8);
+    // After the run and the pass's own: the first fails, passes without its
+    // mutant and fails again; the second is late twice, and late without its
+    // mutant; the third fails twice; and the second passes with nothing beside.
+    let warm = format!("{tries}warm");
+    assert_eq!(std::fs::read_to_string(&warm).unwrap().len(), 11);
+
+    // Tests that cannot be started by themselves are by the whole command.
+    std::fs::write(format!("{tries}first"), "xx").unwrap();
+    let environment = [&environment[..], &[("STEADY", "yes")]].concat();
+    let ran = project.supercov_with(&["--", "swift", "test"], &environment);
+    ran.succeeds();
+    let lost = ("SUPERCOV_TEST_FAULT", "fs.read_dir#swift-judge.bundles");
+    let said = all(&project.supercov_with(&pass, &[&environment[..], &[lost]].concat()));
+    assert_eq!(fared(&project), judged, "{said}");
+    // The command does not say which test noticed.
+    let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+    let mutants = listed.json()["data"]["mutants"].to_string();
+    assert!(!mutants.contains("ShopTests/test"), "{mutants}");
 }
 
 /// Supercov's own program stands in for `swift`, first on the path: a run that

@@ -226,6 +226,7 @@ mod tests {
         // Both conditions named, so the shape itself is read and refused at
         // each place it can break.
         for source in [
+            "a, && b",
             "a && b &&",
             "a || b ||",
             "a && && b",
