@@ -109,23 +109,26 @@ struct Manifest {
 #[derive(Debug, Deserialize)]
 struct Step {
     #[serde(default)]
+    tool: String,
+    #[serde(default)]
     description: String,
     #[serde(default)]
     inputs: Vec<String>,
 }
 
-/// The target that a step's name says it is of, with its platform.
-fn target_of(step: &str) -> Option<&str> {
-    let start = step.find("target-")?;
-    let end = step.find(":SDK_VARIANT:")?;
-    step.get(start..end)
+/// What a step's name begins with, before what the step does: the target that
+/// it is of, for a platform.
+fn target_of<'a>(step: &'a str, about: &Step) -> Option<&'a str> {
+    Some(step.strip_suffix(&about.description)?.split_once(':')?.1)
 }
 
 /// Reads a plan: its steps, and the commands of them all.
 fn compiled(manifest: &Manifest, store: &[u8]) -> Vec<Compiled> {
-    let bundles = manifest.commands.keys();
-    let bundles = bundles.filter(|step| step.ends_with(".xctest") && step.contains(":Touch "));
-    let bundles = bundles.filter_map(|step| target_of(step));
+    let makes = |about: &Step| {
+        about.description.starts_with("MkDir ") && about.description.ends_with(".xctest")
+    };
+    let bundles = manifest.commands.iter().filter(|(_, about)| makes(about));
+    let bundles = bundles.filter_map(|(step, about)| target_of(step, about));
     let bundles = bundles.collect::<BTreeSet<_>>();
     // A command names the file that its sources are listed in.
     let mut words = BTreeMap::new();
@@ -136,7 +139,12 @@ fn compiled(manifest: &Manifest, store: &[u8]) -> Vec<Compiled> {
         }
     }
     let mut found = BTreeMap::new();
-    for (step, about) in &manifest.commands {
+    let compiles = |about: &Step| about.tool == "swift-driver-compilation";
+    for (step, about) in manifest
+        .commands
+        .iter()
+        .filter(|(_, about)| compiles(about))
+    {
         let Some(said) = about.description.strip_prefix("SwiftDriver Compilation ") else {
             continue;
         };
@@ -156,13 +164,13 @@ fn compiled(manifest: &Manifest, store: &[u8]) -> Vec<Compiled> {
             .filter(|input| input.ends_with(".swift"));
         let compiled = Compiled {
             target: target.to_owned(),
-            is_tests: target_of(step).is_some_and(|of| bundles.contains(of)),
+            is_tests: target_of(step, about).is_some_and(|of| bundles.contains(of)),
             sources: sources.cloned().collect(),
             words: words.clone(),
         };
         // One that is built for several is the same code for each, and this
         // machine's is the one that runs.
-        let key = target_of(step).unwrap_or(step).to_owned();
+        let key = target_of(step, about).unwrap_or(step).to_owned();
         if architecture == ARCHITECTURE || !found.contains_key(&key) {
             found.insert(key, compiled);
         }
@@ -248,6 +256,7 @@ mod tests {
             let list = format!("/b/{target}-{architecture}.SwiftFileList");
             let said = format!("SwiftDriver Compilation {target} normal {architecture} com.apple");
             let about = serde_json::json!({
+                "tool": "swift-driver-compilation",
                 "description": said,
                 "inputs": [format!("/p/{target}.swift"), list],
             });
@@ -258,12 +267,12 @@ mod tests {
             compile("My App", "x86_64"),
             compile("AppTests", "arm64"),
             (
-                step("AppTests", "Touch /b/AppTests.xctest"),
-                serde_json::json!({}),
+                step("AppTests", "MkDir /b/AppTests.xctest"),
+                serde_json::json!({"description": "MkDir /b/AppTests.xctest"}),
             ),
             (
-                step("Odd", "a"),
-                serde_json::json!({"description": "SwiftDriver Compilation Odd"}),
+                step("Odd", "SwiftDriver Compilation Odd"),
+                serde_json::json!({"tool": "swift-driver-compilation", "description": "SwiftDriver Compilation Odd"}),
             ),
             compile("Unknown", "arm64"),
         ];

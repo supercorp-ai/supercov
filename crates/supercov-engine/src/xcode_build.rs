@@ -131,6 +131,7 @@ impl Build<'_> {
     pub(crate) fn describe_project(&mut self, project: &Xcode) -> Result<(), String> {
         let mut seen = Sha256::new();
         seen.update(version());
+        seen.update(env!("CARGO_PKG_VERSION"));
         seen.update(&self.toolchain.identity);
         seen.update(format!("{:?}{:?}", project.options, project.settings));
         seen.update(format!("{}", project.tests()));

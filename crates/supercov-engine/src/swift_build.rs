@@ -83,7 +83,7 @@ pub(crate) struct Package {
     pub(crate) took: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Target {
     pub(crate) name: String,
     pub(crate) module: String,
