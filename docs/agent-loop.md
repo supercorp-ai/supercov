@@ -51,7 +51,7 @@ list only what is left on the lines the branch changed, and
 Everything after `--` is your project's test command. Use your actual command
 and file paths in place of the examples. For example,
 Rust projects can use `cargo test`, Python projects `pytest`, Ruby projects
-`bundle exec rspec`, PHP projects `vendor/bin/phpunit`, C# projects `dotnet test`, and C and C++ projects
+`bundle exec rspec`, PHP projects `vendor/bin/phpunit`, C# projects `dotnet test`, Flutter projects `flutter test`, and C and C++ projects
 `ctest --test-dir build`. Keep the baseline and verification commands identical.
 
 A loss in the comparison is not always a regression. An end-to-end suite

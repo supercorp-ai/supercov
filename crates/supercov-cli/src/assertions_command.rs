@@ -705,8 +705,9 @@ fn assess(root: &Path, run: &StoredRun, options: &Options) -> Result<Value, Stri
     let written = &inputs.inputs.language;
     let language = coverage::Language::from_manifest(written).ok_or_else(|| {
         let written = match written.as_str() {
-            "cpp" => "C and C++",
             "php" => "PHP",
+            "dart" => "Dart",
+            "cpp" => "C and C++",
             _ => "C#",
         };
         format!(

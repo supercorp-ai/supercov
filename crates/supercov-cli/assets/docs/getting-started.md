@@ -35,7 +35,7 @@ When it finishes, review the test change and coverage comparison in your
 conversation. Ask separately if you want a commit or pull request.
 
 No account, config file, import, custom reporter, or hosted service is required.
-Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, C, and C++ today.
+Supercov supports JavaScript, TypeScript, Rust, Python, Ruby, Go, Java, Kotlin, PHP, C#, Dart, C, and C++ today.
 
 ## What the agent does
 
@@ -159,6 +159,7 @@ if anything is missing.
 - for Rust, the Rust 1.95 toolchain;
 - for Go, Go 1.22 or newer;
 - for Java and Kotlin, JDK 17 or newer, with Maven or Gradle;
+- for Dart and Flutter, Dart 3.0 or Flutter 3.10, or newer;
 - for Python, CPython 3.9 or newer with pytest or unittest;
 - for Ruby, Ruby 3.3 or newer with RSpec, Minitest, test-unit or Cucumber;
 - for PHP, PHP 7.4 or newer with PHPUnit or Pest;
