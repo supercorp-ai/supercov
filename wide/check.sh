@@ -17,6 +17,19 @@ export GRADLE_OPTS="-Dorg.gradle.daemon=true -Dorg.gradle.jvmargs=-Xmx5g"
 read -r -a compile <<< "$(get run)"
 read -r -a test <<< "$(get test)"
 project=$RUNNER_TEMP/project
+if [ "$name" = jcommander-change ]; then
+  # The mutants of one change, with the build's own tests.
+  git clone -q "https://github.com/$(get repo).git" "$project" && cd "$project" || exit 1
+  git checkout -q b040c0fc699861d1f729ace7f245ad0b16cb89f3 || exit 1
+  out=$root/out/$name; mkdir -p "$out"
+  git diff --stat cdd8c57fa4285544ab1924c3dce8c7ad2f1a5d35 | tail -12
+  git log --oneline cdd8c57fa4285544ab1924c3dce8c7ad2f1a5d35..HEAD | head
+  started=$SECONDS
+  timeout 1800 "$BIN/supercov" mutants --diff cdd8c57fa4285544ab1924c3dce8c7ad2f1a5d35 -- "${test[@]}" > "$out/mutants.log" 2>&1
+  echo "RESULT $name mutants exit $? in $((SECONDS - started)) s"
+  sed 's/\x1b\[[0-9;]*m//g' "$out/mutants.log" | tail -80
+  exit 0
+fi
 git clone -q --depth 1 --branch "$(get ref)" "https://github.com/$(get repo).git" "$project" || exit 1
 cd "$project"
 rm -f .gitattributes

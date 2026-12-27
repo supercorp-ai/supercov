@@ -8,6 +8,8 @@
 {"name": "detekt", "repo": "detekt/detekt", "ref": "v1.23.8", "jdk": 17, "run": "./gradlew testClasses", "test": "./gradlew :detekt-rules-style:test :detekt-parser:test"},
 {"name": "ktlint-2", "repo": "pinterest/ktlint", "ref": "2.0.0", "jdk": 26, "run": "./gradlew testClasses", "test": "./gradlew :ktlint-rule-engine:test"},
 {"name": "ktlint-1", "repo": "pinterest/ktlint", "ref": "1.1.1", "jdk": 21, "run": "./gradlew testClasses", "test": "./gradlew :ktlint-rule-engine:test"},
+{"name": "kotlinpoet-all", "repo": "square/kotlinpoet", "ref": "2.5.0", "jdk": 21, "run": "./gradlew testClasses :kotlinpoet:jvmTestClasses", "test": "./gradlew --continue test jvmTest"},
+{"name": "jcommander-change", "repo": "cbeust/jcommander", "ref": "", "jdk": 21, "run": "", "test": "./gradlew test"},
 {"name": "kotlinpoet-2", "repo": "square/kotlinpoet", "ref": "2.5.0", "jdk": 21, "run": "./gradlew testClasses :kotlinpoet:jvmTestClasses", "test": "./gradlew :kotlinpoet:jvmTest"},
 {"name": "kotlinpoet-1", "repo": "square/kotlinpoet", "ref": "1.16.0", "jdk": 17, "run": "./gradlew testClasses :kotlinpoet:jvmTestClasses", "test": "./gradlew :kotlinpoet:jvmTest"},
 {"name": "moshi", "repo": "square/moshi", "ref": "1.15.2", "jdk": 17, "run": "./gradlew :moshi:testClasses :moshi-adapters:testClasses", "test": "./gradlew :moshi:test"},
