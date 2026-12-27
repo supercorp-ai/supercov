@@ -625,7 +625,7 @@ impl Trial<'_> {
             let started = Instant::now();
             let said = self.tried(mutant);
             let Said::Killed { line, by } = &said else {
-                if matches!(said, Said::Late(_)) && self.held_up(mutant) {
+                if matches!(said, Said::Late(_)) && self.held_up(mutant, 2) {
                     alone
                         .lock()
                         .expect("no thread panics")
@@ -654,7 +654,7 @@ impl Trial<'_> {
             let started = Instant::now();
             let mut said = self.tried(mutant);
             // Late with nothing beside it, and late without the mutant too.
-            if matches!(said, Said::Late(_)) && self.held_up(mutant) {
+            if matches!(said, Said::Late(_)) && self.held_up(mutant, 1) {
                 said = Said::Survived;
             }
             let compares = match &said {
@@ -699,12 +699,16 @@ impl Trial<'_> {
         doubts
     }
 
-    /// Whether the tests of a mutant that is late are so without it too: the
-    /// machine is held up then, and says nothing of the mutant.
-    fn held_up(&self, mutant: &Judged) -> bool {
+    /// Whether the tests of a mutant that is late take that `part` of their
+    /// limit without it too, or more: the machine is held up then, and says
+    /// nothing of the mutant.
+    fn held_up(&self, mutant: &Judged, part: u32) -> bool {
         let starts = self.starts_of(&mutant.tests, false);
-        let mut ended = starts.iter().map(|start| self.one(start, NONE));
-        ended.any(|ended| matches!(ended, Ended::Late(_)))
+        starts.iter().any(|start| {
+            let started = Instant::now();
+            self.one(start, NONE);
+            started.elapsed() > limit(self.factor, self.took(&start.tests)) / part
+        })
     }
 
     /// What is said of a mutant whose tests may have failed by chance. What

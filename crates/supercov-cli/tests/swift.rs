@@ -1359,12 +1359,14 @@ final class ShopTests: XCTestCase {
         XCTAssertTrue(one(1) || two(2))
         XCTAssertTrue(two(2) || one(1))
         guard let mutant = ProcessInfo.processInfo.environment["SUPERCOV_SWIFT_MUTANT"] else { return }
-        // Without a mutant it is late for the second, third and fifth time.
+        // Without a mutant it is slow for the second time, and late for the
+        // third and fifth.
         if mutant == "4294967295" {
             let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
             let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
             try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
-            if ![1, 2, 4].contains(tries.count) { return }
+            if tries.count == 1 { sleep(8) }
+            if ![2, 4].contains(tries.count) { return }
         }
         sleep(60)
     }

@@ -291,8 +291,10 @@ jobs:
           cargo nextest list --workspace --message-format json > "$RUNNER_TEMP/tests.json"
           node scripts/ci-affected.mjs nextest selection.json "$RUNNER_TEMP/tests.json" | tee -a "$GITHUB_STEP_SUMMARY"
       # A test that fails runs once more, as in CI's check job: one that then
-      # passes is named, one that fails twice fails the job.
-      - run: cargo nextest run --workspace ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 8 }}
+      # passes is named, one that fails twice fails the job. The Swift job runs
+      # what Swift and Xcode are needed for: beside a simulator nothing else is
+      # on time.
+      - run: cargo nextest run --workspace -E 'not binary(/^(swift|xcode)$/)' ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 8 }}
         timeout-minutes: 30
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/flaky-tests
