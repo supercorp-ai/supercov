@@ -63,7 +63,12 @@ const FILLED: &str = "-ftrivial-auto-var-init=pattern";
 
 /// A mutant that writes past an array of a function's own may leave no other
 /// trace. Only a program with the C library can end itself for it.
-const GUARDED: &str = "-fstack-protector-strong";
+/// MinGW's older ones ask for another library then.
+const GUARDED: Option<&str> = if cfg!(windows) {
+    None
+} else {
+    Some("-fstack-protector-strong")
+};
 
 /// Where a copy is and what it is of.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -106,24 +111,18 @@ fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
     let mut names = known
         .map(|name| (*name).to_owned())
         .collect::<BTreeSet<_>>();
-    for directory in std::env::split_paths(paths) {
-        for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
-            let name = name_of(Path::new(&entry.file_name()));
-            let Some((kind, version)) = name.rsplit_once('-') else {
-                continue;
-            };
-            let numbered = version.starts_with(|first: char| first.is_ascii_digit())
-                && version
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'.');
-            // `x86_64-linux-gnu-gcc`, and with a version `…-gcc-14`.
-            let compiler =
-                |name: &str| COMPILERS.contains(&name.rsplit('-').next().unwrap_or(name));
-            if numbered && compiler(kind) || compiler(&name) {
-                names.insert(name);
-            }
-        }
-    }
+    names.extend(names_in(paths, None).into_iter().filter(|name| {
+        let Some((kind, version)) = name.rsplit_once('-') else {
+            return false;
+        };
+        let numbered = version.starts_with(|first: char| first.is_ascii_digit())
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.');
+        // `x86_64-linux-gnu-gcc`, and with a version `…-gcc-14`.
+        let compiler = |name: &str| COMPILERS.contains(&name.rsplit('-').next().unwrap_or(name));
+        numbered && compiler(kind) || compiler(name)
+    }));
     names
 }
 
@@ -137,22 +136,21 @@ pub(crate) fn make_tools(state: &State, program: &Path, paths: &OsStr) -> Result
     let launcher = tools.join(executable(LAUNCHER));
     link(program, &launcher).map_err(failed)?;
     // Windows lets few make a link: then there is one copy, by many names.
-    let first = if fs::read_link(&launcher).is_ok() {
+    #[cfg(windows)]
+    let program = if fs::read_link(&launcher).is_ok() {
         program
     } else {
         &launcher
     };
-    if cfg!(windows) {
-        link(first, &tools.join(executable(VISUAL_STUDIO))).map_err(failed)?;
-    }
+    #[cfg(windows)]
+    link(program, &tools.join(executable(VISUAL_STUDIO))).map_err(failed)?;
     let real = names_in(paths, None);
-    for name in compiler_names(paths) {
-        // One that is not here is not here for the project's build either.
-        if real.contains(&name) {
-            link(first, &tools.join(executable(&name))).map_err(failed)?;
-        }
-    }
-    Ok(())
+    let names = compiler_names(paths).into_iter();
+    // One that is not here is not here for the project's build either.
+    let mut linked = names
+        .filter(|name| real.contains(name))
+        .map(|name| link(program, &tools.join(executable(&name))));
+    linked.try_for_each(|linked| linked).map_err(failed)
 }
 
 fn executable(name: &str) -> String {
@@ -173,18 +171,20 @@ fn link(program: &Path, at: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let _ = fs::remove_file(at);
+    let linked = create_link(program, at, false);
     // Windows links files for few users.
-    if create_link(program, at, false).is_ok() {
-        return Ok(());
-    }
-    fs::hard_link(program, at).or_else(|_| fs::copy(program, at).map(drop))
+    #[cfg(windows)]
+    let linked = linked
+        .or_else(|_| fs::hard_link(program, at))
+        .or_else(|_| fs::copy(program, at).map(drop));
+    linked
 }
 
 /// Runs the compiler this program was started as, if it was started as one:
 /// its exit code.
 pub fn called_as_a_compiler() -> Option<i32> {
     let mut arguments = std::env::args_os();
-    let program = PathBuf::from(arguments.next()?);
+    let program = PathBuf::from(arguments.next().unwrap_or("supercov".into()));
     let name = name_of(&program);
     if name.starts_with("supercov") && name != LAUNCHER && name != VISUAL_STUDIO {
         return None;
@@ -501,7 +501,8 @@ struct Compile {
 }
 
 /// The longest command Windows takes, in letters, with room for the rest.
-const LONGEST: usize = 30_000;
+/// Others take what a build gives them.
+const LONGEST: usize = if cfg!(windows) { 30_000 } else { usize::MAX };
 
 /// Whether an argument is one that makes an error of a warning, or leaves the
 /// object for the linker to compile: no mark can be read from such a one.
@@ -511,9 +512,9 @@ fn is_left_out(argument: &OsStr) -> bool {
 }
 
 /// `arguments` in a file, where they are more than a command can hold.
-fn in_a_file(arguments: Vec<OsString>, cl: bool, at: &Path) -> Vec<OsString> {
+fn in_a_file(arguments: Vec<OsString>, cl: bool, at: &Path, longest: usize) -> Vec<OsString> {
     let length = arguments.iter().map(|argument| argument.len() + 3);
-    if !cfg!(windows) || length.sum::<usize>() < LONGEST {
+    if length.sum::<usize>() < longest {
         return arguments;
     }
     let text = if cl {
@@ -547,7 +548,12 @@ impl Compile {
             .join("marks")
             .join(format!("{}.rsp", std::process::id()));
         command
-            .args(in_a_file(arguments.collect(), self.cl.is_some(), &file))
+            .args(in_a_file(
+                arguments.collect(),
+                self.cl.is_some(),
+                &file,
+                LONGEST,
+            ))
             .env(COMPILING, "1")
             // Where Visual Studio wants errors said, past what is read here.
             .env_remove("VS_UNICODE_OUTPUT")
@@ -585,10 +591,8 @@ impl Compile {
         };
         let filled = self.place.mutates && self.major().is_some_and(|major| major >= 12);
         let filled = filled.then_some(&FILLED);
-        // MinGW's older ones ask for another library then.
-        let guarded = self.place.mutates && !cfg!(windows);
-        let guarded = guarded && !self.asked.arguments.iter().any(is_bare);
-        let guarded = guarded.then_some(&GUARDED);
+        let guarded = self.place.mutates && !self.asked.arguments.iter().any(is_bare);
+        let guarded = GUARDED.iter().filter(|_| guarded);
         let more = quiet.iter().chain(filled).chain(guarded).chain(more);
         self.command(kept.chain(more.map(OsString::from)))
             .launch_output()
@@ -657,9 +661,11 @@ impl Compile {
     /// The first number of the compiler's version.
     fn major(&self) -> Option<u32> {
         let mut command = Command::new(&self.compiler);
-        let said = command.arg("-dumpversion").launch_output().ok()?.stdout;
+        let said = command.arg("-dumpversion").launch_output();
+        let said = said.map(|output| output.stdout).unwrap_or_default();
         let said = String::from_utf8_lossy(&said).into_owned();
-        said.trim().split('.').next()?.parse().ok()
+        let first = said.trim().split('.').next();
+        first.and_then(|number| number.parse().ok())
     }
 
     /// Compiles again without what the compiler refused. Repairs share the
@@ -674,9 +680,10 @@ impl Compile {
                 .read(true)
                 .append(true),
             self.state.0.join("lock"),
-        )
-        .map_err(said)?;
-        lock.lock().map_err(said)?;
+        );
+        let _lock = lock
+            .and_then(|lock| lock.lock().map(|()| lock))
+            .map_err(said)?;
         // What is no fault of Supercov's is the project's to say.
         let plain = self.plain().map_err(said)?;
         if !plain.status.success() {
@@ -731,15 +738,15 @@ impl Compile {
                 break;
             }
             self.log("repaired.log", &last);
-            for (file, sites) in blamed {
+            blamed.into_iter().try_for_each(|(file, sites)| {
                 let known = files.get_mut(&file).and_then(Option::as_mut);
                 let known: &mut Known = known.expect("what is blamed was read");
                 let entry = dropped.entry(file.clone()).or_default();
                 entry.0.clone_from(&known.plan.digest);
                 entry.1.extend(sites);
                 known.write(&self.state, &entry.1);
-                put_in_place(&self.place.workspace.join(&file), &known.text)?;
-            }
+                put_in_place(&self.place.workspace.join(&file), &known.text)
+            })?;
             self.state.keep_json(DROPPED, &dropped)?;
         }
         let first = self.said(first);
@@ -1065,7 +1072,7 @@ fn evaluated(text: &str) -> BTreeSet<(bool, String)> {
 
 /// The last part of the name of what is called in `‘a.A::f<int>(1)’`.
 fn called(said: &str) -> Option<String> {
-    let said = said.split(" [with ").next()?;
+    let said = said.split_once(" [with ").map_or(said, |(said, _)| said);
     let before = |text: &str, open: char, close: char| {
         let mut depth = 0_usize;
         text.char_indices().rev().find_map(|(at, letter)| {
@@ -1080,7 +1087,7 @@ fn called(said: &str) -> Option<String> {
         name = before(&name, '<', '>')?;
     }
     let part = name.rsplit(|letter: char| !letter.is_alphanumeric() && letter != '_');
-    let part = part.into_iter().next()?;
+    let part = part.into_iter().next().unwrap_or_default();
     (!part.is_empty()).then(|| part.to_owned())
 }
 
@@ -1146,9 +1153,10 @@ impl Known {
     fn read(state: &State, file: &str, dropped: &Dropped) -> Option<Self> {
         // fault-site: cpp-compiler.known.read
         let source = fs::read(state.original(file)).ok()?;
+        let plan = state.plan(file)?;
         let mut known = Self {
             source,
-            plan: state.plan(file)?,
+            plan,
             text: Vec::new(),
             marks: Vec::new(),
             lines: Vec::new(),
@@ -1163,14 +1171,14 @@ impl Known {
         let (mut written, begins) = state.text(&self.source, &self.plan, dropped);
         // The file itself begins behind the runtime.
         self.lines = numbered(&written.text[begins..]);
-        for line in &mut self.lines {
+        self.lines.iter_mut().for_each(|line| {
             line.start += begins;
             line.end += begins;
-        }
-        for mark in &mut written.marks {
+        });
+        written.marks.iter_mut().for_each(|mark| {
             mark.start += begins;
             mark.end += begins;
-        }
+        });
         self.text = written.text;
         self.marks = written.marks;
     }
@@ -1257,7 +1265,10 @@ fn marks(bytes: &mut [u8], among_directives: bool) -> Vec<u32> {
         object::BinaryFormat::Coff | object::BinaryFormat::Pe
     );
     let symbols = file.symbols().filter(|_| of_windows);
-    let named = symbols.filter_map(|symbol| cpp_msvc::site(symbol.name().ok()?.as_bytes()));
+    let named = symbols.filter_map(|symbol| {
+        let name = symbol.name().ok();
+        name.and_then(|name| cpp_msvc::site(name.as_bytes()))
+    });
     let named = named.collect::<Vec<_>>();
     if among_directives {
         let directives = file.section_by_name(".drectve");
@@ -1305,6 +1316,7 @@ mod tests {
             (r"a\ b\\c", vec!["a b\\c"]),
             (r#"-DX="" """#, vec!["-DX=", ""]),
             ("  ", vec![]),
+            ("", vec![]),
         ] {
             assert_eq!(words(text), expected, "{text}");
         }
@@ -1427,6 +1439,8 @@ mod tests {
             ("‘((const A*)this)->A::size()’", Some("size")),
             ("‘a.A::operator+(b)’", None),
             ("‘five’", None),
+            ("‘a>(1)’", None),
+            ("‘a::b_c(1)’", Some("b_c")),
         ] {
             assert_eq!(called(said).as_deref(), name, "{said}");
         }
@@ -1436,11 +1450,13 @@ mod tests {
             "a.cc:14:30: error: modification of ‘__scv_h’ is not a constant expression\n",
             "a.cc:15:25:   in ‘constexpr’ expansion of ‘six()’\n",
             "a.cc:15:30: error: division by zero\n",
+            "a.cc:15:30: note: ‘__scv_h’ is this\n",
             "a.cc:19:1: error: body of ‘constexpr’ function ‘constexpr T N::seven(T) ",
             "[with T = int]’ not a return-statement\n",
         );
         let names = [(false, "five".to_owned()), (true, "seven".to_owned())];
         assert_eq!(evaluated(said), names.into());
+        assert!(evaluated("").is_empty());
     }
 
     #[test]
@@ -1473,6 +1489,7 @@ mod tests {
 
     #[test]
     fn lines_are_numbered_as_the_compiler_numbers_them() {
+        assert!(numbered(b"").is_empty());
         let text = b"a\nb\n#if X\n#endif\n#line 2\n rest\nc";
         let lines = numbered(text);
         let lines = lines
@@ -1523,5 +1540,427 @@ mod tests {
     fn nothing_that_is_no_object_has_marks() {
         assert!(marks(&mut [], false).is_empty());
         assert!(marks(&mut b"no object".to_owned(), true).is_empty());
+    }
+
+    /// An object for x64 of one section, as `cl` writes it, with symbols.
+    fn coff(section: &[u8; 8], data: &[u8], symbols: &[&[u8; 8]]) -> Vec<u8> {
+        let mut bytes = vec![0x64, 0x86, 1, 0, 0, 0, 0, 0];
+        bytes.extend((60 + data.len() as u32).to_le_bytes());
+        bytes.extend((symbols.len() as u32).to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend(section);
+        bytes.extend([0; 8]);
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(60_u32.to_le_bytes());
+        bytes.resize(60, 0);
+        bytes.extend(data);
+        for name in symbols {
+            bytes.extend(*name);
+            bytes.extend([0, 0, 0, 0, 1, 0, 0, 0, 2, 0]);
+        }
+        bytes.extend(4_u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn marks_are_numbers_and_the_names_of_symbols() {
+        let numbers = [5_u32, 2, 5].map(u32::to_le_bytes).concat();
+        let symbols: [&[u8; 8]; 2] = [b"scv9\0\0\0\0", b"main\0\0\0\0"];
+        let mut object = coff(b".scv\0\0\0\0", &numbers, &symbols);
+        assert_eq!(marks(&mut object, false), [2, 5, 9]);
+        let mut object = coff(b".drectve", b"/FAILIFMISMATCH:scv3=1", &symbols);
+        assert_eq!(marks(&mut object, true), [3, 9]);
+    }
+
+    #[test]
+    fn options_that_make_errors_or_no_object_are_left_out() {
+        for (argument, left) in [
+            ("-pedantic-errors", true),
+            ("-Werror=unused", true),
+            ("-flto=thin", true),
+            ("-O2", false),
+        ] {
+            assert_eq!(is_left_out(OsStr::new(argument)), left, "{argument}");
+        }
+        assert_eq!(name_of(Path::new("bin/CL.EXE")), "CL");
+        assert_eq!(name_of(Path::new("g++-4.8")), "g++-4.8");
+        assert_eq!(absolute(Path::new("/")).parent(), None);
+        let above = absolute(Path::new("a/.."));
+        assert_eq!(above.join("a"), absolute(Path::new("a")));
+    }
+
+    #[test]
+    fn what_a_command_cannot_hold_is_in_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a.rsp");
+        let given = || vec![OsString::from("-DA=\"b\\c\""), "x y.c".into()];
+        assert_eq!(in_a_file(given(), false, &file, 1_000), given());
+        for (cl, of_cl) in [(false, None), (true, Some(Cl::Microsoft))] {
+            let told = in_a_file(given(), cl, &file, 10);
+            assert_eq!(told, [OsString::from(format!("@{}", file.display()))]);
+            assert_eq!(Asked::of(&told, of_cl).arguments, given(), "{cl}");
+        }
+        let nowhere = directory.path().join("none/a.rsp");
+        assert_eq!(in_a_file(given(), false, &nowhere, 10), given());
+        let none = Asked::of(&[], None);
+        assert!(none.arguments.is_empty() && !none.compiles);
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_said_to_be_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let run = |name: &str, given: &[&str]| {
+            let given = given.iter().map(OsString::from).collect();
+            run(directory.path(), name, OsStr::new(""), given)
+        };
+        assert_eq!(run("supercov-no-cc", &["a.c"]), 127);
+        assert_eq!(run(LAUNCHER, &["supercov-no-cc", "a.c"]), 127);
+        assert_eq!(run("ccache", &["supercov-no-cc", "a.c"]), 127);
+        assert_eq!(run("ccache", &["-s"]), 127);
+        assert_eq!(run("ccache", &[""]), 127);
+        assert_eq!(run("ccache", &[]), 127);
+        assert_eq!(run(VISUAL_STUDIO, &["a.c"]), 127);
+    }
+}
+
+/// With compilers that are scripts.
+#[cfg(all(test, unix))]
+mod stand_ins {
+    use super::*;
+    use crate::cpp_project::{discover_cpp_files, prepare_cpp_project};
+
+    /// A project of `a.cc`, the copy of it, and a compiler that is a script.
+    struct Yard {
+        root: PathBuf,
+        compiler: PathBuf,
+        state: State,
+    }
+
+    impl Drop for Yard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const SOURCE: &str = "constexpr int f(int n) { return n > 1 ? 1 : 2; }\n\
+                          int g(int n) {\n    if (n > 7) return 7;\n    return n;\n}\n";
+
+    impl Yard {
+        /// `body` runs with `n` the times it was started, `R` the project,
+        /// and `probed` where it compiles the copy with a probe
+        /// in `g`.
+        fn new(name: &str, body: &str) -> Self {
+            let name = format!("supercov-cpp-compiler-{name}-{}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let root = crate::workspace::canonicalize_simplified(root).unwrap();
+            for file in ["a.cc", "b.cc"] {
+                std::fs::write(root.join(file), SOURCE).unwrap();
+            }
+            let files = discover_cpp_files(&root, false).unwrap();
+            for directory in ["ws", "state/marks", "include", "ws/include", "ws/out"] {
+                std::fs::create_dir_all(root.join(directory)).unwrap();
+            }
+            for file in ["a.cc", "b.cc"] {
+                std::fs::copy(root.join(file), root.join("ws").join(file)).unwrap();
+            }
+            let state = State(root.join("state"));
+            prepare_cpp_project(&root.join("ws"), &state, files, None, false).unwrap();
+            let compiler = root.join("compiler");
+            let script = format!(
+                "#!/bin/sh\nR='{}'\nn=$(($(cat $R/n 2>/dev/null || echo 0) + 1))\necho $n > $R/n\n\
+                 echo \"$*\" >> $R/told\nprobed=\n\
+                 case \"$*\" in *$R/ws/a.cc*) grep -q '__SCV_[XTF](' $R/ws/a.cc && probed=1 ;; esac\n{body}\n",
+                root.display()
+            );
+            // Not from here: another test that starts a program just then
+            // would keep it open, and it could not be started.
+            let write = "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"";
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", write, "sh", &script]).arg(&compiler);
+            assert!(shell.launch_status().unwrap().success());
+            Self {
+                root,
+                compiler,
+                state,
+            }
+        }
+
+        fn compile(&self, given: &[&str], cl: Option<Cl>, mutates: bool) -> Compile {
+            let root = self.root.to_string_lossy();
+            let given = given.iter().map(|given| given.replace('@', &root).into());
+            Compile {
+                state: self.state.clone(),
+                place: Place {
+                    root: self.root.clone(),
+                    workspace: self.root.join("ws"),
+                    builds: vec![String::new(), "out".into()],
+                    mutates,
+                },
+                compiler: self.compiler.clone(),
+                cl,
+                asked: Asked::of(&given.collect::<Vec<_>>(), cl),
+            }
+        }
+
+        fn runs(&self) -> i32 {
+            let given = ["-c", "@/ws/a.cc", "-o", "@/ws/out/a.o"];
+            self.compile(&given, None, false).run()
+        }
+
+        fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.root.join(file)).unwrap_or_default()
+        }
+
+        fn dropped(&self) -> usize {
+            let dropped = self.state.json::<Dropped>(DROPPED);
+            dropped.values().map(|(_, sites)| sites.len()).sum()
+        }
+
+        /// The files said to be compiled as they were written.
+        fn plain(&self) -> Vec<String> {
+            let marks = std::fs::read_dir(self.state.marks()).unwrap();
+            let marks = marks.map(|mark| std::fs::read(mark.unwrap().path()).unwrap());
+            let marks = marks.map(|mark| serde_json::from_slice::<Compiled>(&mark).unwrap());
+            marks.flat_map(|compiled| compiled.plain).collect()
+        }
+    }
+
+    /// GCC says what it was evaluating, and before 11 has no option for how
+    /// it counts columns.
+    #[test]
+    fn what_gcc_was_evaluating_is_taken_out() {
+        for (version, counts) in [("10.2.0", false), ("14", true), ("none", false)] {
+            let body = format!(
+                "case \"$*\" in\n--version) echo gcc; exit ;;\n-dumpversion) echo {version}; exit ;;\n\
+                 *-MM*) echo \"a.o: $R/a.cc \\\\\"; echo \" /none/b.h $R/none.h\"; exit ;;\nesac\n\
+                 [ -z \"$probed\" ] && exit\n\
+                 echo \"$R/ws/a.cc:1:1:   in 'constexpr' expansion of 'g(1)'\" >&2\n\
+                 echo \"$R/ws/a.cc:1:9: error: '__scv_h' is not constant\" >&2\nexit 1"
+            );
+            let yard = Yard::new(&format!("gcc-{version}"), &body);
+            assert_eq!(yard.runs(), 0, "{version}");
+            assert!(yard.dropped() > 0 && yard.plain().is_empty(), "{version}");
+            let told = yard.read("told");
+            assert!(told.contains("-fmax-errors=0") && told.contains("-Wno-narrowing"));
+            assert_eq!(told.contains("column-unit"), counts, "{version}: {told}");
+            assert!(yard.read("state/repaired.log").contains("not constant"));
+        }
+    }
+
+    /// What says nothing of a place leaves the author's own to be compiled.
+    #[test]
+    fn what_points_at_no_probe_is_compiled_as_it_was_written() {
+        let errors = "nothing\na: b\nx:1: error: a\na:b:c: error: a\na:1:c: error: a\n\
+                      /none/a.cc:1:1: error: a\n$R/ws/none.cc:1:1: error: a\n\
+                      $R/ws/a.cc:1:1: note: in instantiation requested here\n\
+                      $R/ws/a.cc:1:1:   required from here\n$R/ws/a.cc:1:1: a required from b\n\
+                      $R/ws/b.cc:1:1: fatal error: a\n$R/ws/b.cc:1:1: note: a\n";
+        for (name, errors, said) in [("places", errors, "x:1: error: a"), ("silent", "", "first")] {
+            let body = format!(
+                "case \"$*\" in\n--version) echo clang; exit ;;\n*-MM*) echo \"a.o: $R/a.cc\"; exit ;;\nesac\n\
+                 [ -z \"$probed\" ] && exit\n[ $n = 1 ] && echo first >&2\n\
+                 printf %s \"{errors}\" >&2\nexit 1"
+            );
+            let yard = Yard::new(name, &body);
+            // Nothing is known of what is in it.
+            std::fs::remove_file(yard.state.original("b.cc")).unwrap();
+            assert_eq!(yard.runs(), 0, "{name}");
+            assert_eq!(yard.dropped(), 0, "{name}");
+            assert_eq!(yard.plain(), ["a.cc"], "{name}");
+            assert!(yard.read("told").contains("-ferror-limit=0"), "{name}");
+            let refused = yard.read("state/refused.log");
+            assert!(refused.contains(said), "{name}: {refused}");
+        }
+    }
+
+    /// The errors of the first try are shown where a step after it fails.
+    #[test]
+    fn a_compiler_that_goes_away_leaves_what_it_said_first() {
+        let body = "[ $n = $(cat $R/last) ] && rm $R/compiler\n\
+                    case \"$*\" in -*version) echo 14; exit ;; *-MM*) exit ;; esac\n\
+                    [ -z \"$probed\" ] && exit\necho first >&2\nexit 3";
+        for (last, code) in [(1, 3), (2, 3), (3, 3), (4, 3), (5, 3), (6, 0)] {
+            let yard = Yard::new(&format!("gone-{last}"), body);
+            std::fs::write(yard.root.join("last"), last.to_string()).unwrap();
+            assert_eq!(yard.runs(), code, "{last}");
+        }
+        let yard = Yard::new("never", "exit 0");
+        std::fs::remove_file(&yard.compiler).unwrap();
+        assert_eq!(yard.runs(), 127);
+    }
+
+    /// So are they where nothing can be written.
+    #[test]
+    fn a_repair_that_cannot_be_written_leaves_what_was_said_first() {
+        let body = "case \"$*\" in -*version) echo 14; exit ;; *-MM*) exit ;; esac\n\
+                    [ -z \"$probed\" ] && exit\n\
+                    echo \"$R/ws/a.cc:3:1: error: a\" >&2\n\
+                    [ -e $R/goes ] && [ $n -gt 4 ] && rm $R/ws/a.cc\nexit 3";
+        let repaired = Yard::new("near", body);
+        assert_eq!(repaired.runs(), 0);
+        assert!(repaired.dropped() > 0);
+        let yard = Yard::new("goes", body);
+        std::fs::write(yard.root.join("goes"), "").unwrap();
+        assert_eq!(yard.runs(), 3);
+        let yard = Yard::new("list", body);
+        std::fs::remove_file(yard.state.0.join(DROPPED)).unwrap_or_default();
+        std::fs::create_dir_all(yard.state.0.join(DROPPED).join("a")).unwrap();
+        assert_eq!(yard.runs(), 3);
+        let yard = Yard::new("lock", body);
+        std::fs::create_dir_all(yard.state.0.join("lock")).unwrap();
+        assert_eq!(yard.runs(), 3);
+        // What the author wrote does not compile either.
+        let yard = Yard::new("theirs", "echo first >&2\nexit 4");
+        assert_eq!(yard.runs(), 4);
+    }
+
+    #[test]
+    fn a_build_with_mutants_is_guarded_where_it_can_be() {
+        let body = "[ \"$*\" = -dumpversion ] && cat $R/version";
+        let given = ["-c", "@/ws/a.cc", "-o", "@/ws/a.o"];
+        for (version, more, filled, guarded) in [
+            ("11.4", "-O2", false, true),
+            ("12", "-ffreestanding", true, false),
+        ] {
+            let yard = Yard::new(&format!("guards-{version}"), body);
+            std::fs::write(yard.root.join("version"), version).unwrap();
+            let given = [&given[..], &[more]].concat();
+            let _ = yard.compile(&given, None, true).run();
+            let told = yard.read("told");
+            assert_eq!(told.contains(FILLED), filled, "{told}");
+            assert_eq!(told.contains(GUARDED.unwrap()), guarded, "{told}");
+        }
+    }
+
+    /// Each of many files says whether it is one that is refused.
+    #[test]
+    fn a_compiler_like_visual_studio_s_takes_many_files() {
+        let yard = Yard::new("many", "[ $n -gt 1 ] && exit $n\nexit 1");
+        let given = [
+            "/c",
+            "/Ycb.h",
+            "/Fp@/ws/b.pch",
+            "--",
+            "@/ws/a.cc",
+            "@/ws/b.cc",
+        ];
+        let compile = yard.compile(&given, Some(Cl::Microsoft), false);
+        // The second start, the first of its own, and then the author's.
+        assert_eq!(compile.run(), 3);
+        assert_eq!(yard.read("n").trim(), "5");
+        let outputs = compile.asked.outputs();
+        assert_eq!(outputs.len(), 2);
+
+        let yard = Yard::new("pch", "exit 0");
+        let compile = yard.compile(&given, Some(Cl::Microsoft), false);
+        assert_eq!(compile.run(), 0);
+        assert!(yard.root.join("ws/b.pch").exists());
+    }
+
+    /// The author's headers are looked for before the copy's, but for what a
+    /// build made there.
+    #[test]
+    fn what_the_author_wrote_is_compiled_with_their_headers() {
+        let yard = Yard::new("own", "exit 0");
+        let plain = |given: &[&str], cl| {
+            let arguments = yard.compile(given, cl, false).plain_arguments();
+            let arguments = arguments.iter().map(|argument| argument.to_string_lossy());
+            let root = yard.root.to_string_lossy().into_owned();
+            arguments
+                .map(|argument| argument.replace(&root, "@"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (given, cl, expected) in [
+            (&[][..], None, ""),
+            (&["-c", "@/ws/a.cc"], None, "-c -iquote @/ws @/a.cc"),
+            (
+                &["-I", "@/ws/include", "-I", "@/ws/out", "-I", "/none"],
+                None,
+                "-I @/include -I @/ws/include -I @/ws/out -I /none",
+            ),
+            (
+                &["-I@/ws/include", "-I@/ws/out", "-I@/ws/none", "-I"],
+                None,
+                "-I @/include -I@/ws/include -I@/ws/out -I@/ws/none -I",
+            ),
+            (
+                &["/WX", "/I", "@/ws/include", "/c", "--", "@/ws/a.cc"],
+                Some(Cl::Microsoft),
+                "/I @/include /I @/ws/include /c /I @/ws -- @/a.cc",
+            ),
+        ] {
+            assert_eq!(plain(given, cl), expected);
+        }
+    }
+
+    /// What is in an object is noted by the file each number is of.
+    #[test]
+    fn what_was_compiled_is_noted_by_the_files_of_its_marks() {
+        let yard = Yard::new("notes", "exit 0");
+        let mut layout = yard.state.json::<Layout>("layout.json");
+        layout.files = BTreeMap::from([("a.cc".to_owned(), (10, 4))]);
+        yard.state.keep_json("layout.json", &layout).unwrap();
+        let (first, last) = (10, 14);
+        // One of the file, one of none before it, and one after all.
+        let marks = [first + 1, first - 1, last + 9, cpp_msvc::BY_REGION];
+        let words = marks
+            .map(|mark| format!("/FAILIFMISMATCH:scv{mark}=1 "))
+            .concat();
+        let mut object = vec![0x64, 0x86, 1, 0];
+        object.resize(20, 0);
+        object.extend(b".drectve");
+        object.extend([0; 8]);
+        object.extend((words.len() as u32).to_le_bytes());
+        object.extend(60_u32.to_le_bytes());
+        object.resize(60, 0);
+        object.extend(words.as_bytes());
+        let compiled = || std::fs::write(yard.root.join("ws/a.obj"), &object).unwrap();
+        let given = ["/c", "/Fo@/ws/a.obj", "--", "@/ws/a.cc"];
+        let compile = yard.compile(&given, Some(Cl::Microsoft), false);
+        let noted = || {
+            let marks = std::fs::read_dir(yard.state.marks()).unwrap();
+            let mark = std::fs::read(marks.last().unwrap().unwrap().path()).unwrap();
+            serde_json::from_slice::<Compiled>(&mark).unwrap()
+        };
+        // Of a file nobody knows the text of, nothing is noted.
+        compiled();
+        compile.note(Vec::new());
+        assert!(noted().by_region && noted().files.is_empty());
+        let digests = BTreeMap::from([("a.cc", "now")]);
+        yard.state.keep_json("digests.json", &digests).unwrap();
+        compiled();
+        compile.note(Vec::new());
+        let compiled = noted();
+        assert!(compiled.by_region && compiled.files.len() == 1);
+        assert_eq!(compiled.files["a.cc"].1, [1]);
+        // They are gone from the object, and with them what was noted.
+        compile.note(Vec::new());
+        assert!(!noted().by_region && noted().files.is_empty());
+        let none = yard.compile(&["/c"], Some(Cl::Microsoft), false);
+        none.note(Vec::new());
+        assert_eq!(std::fs::read_dir(yard.state.marks()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn tools_that_cannot_be_linked_are_said_to_be_so() {
+        let yard = Yard::new("tools", "exit 0");
+        let bin = yard.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("gcc"), "").unwrap();
+        let make = || make_tools(&yard.state, &yard.compiler, bin.as_os_str());
+        make().unwrap();
+        make().unwrap();
+        let mut made = names_in(yard.state.tools().as_os_str(), None).into_iter();
+        assert_eq!(made.next().as_deref(), Some("gcc"));
+        assert_eq!(made.next().as_deref(), Some(LAUNCHER));
+        assert_eq!(made.next(), None);
+        for name in ["gcc", LAUNCHER] {
+            let tool = yard.state.tools().join(name);
+            std::fs::remove_file(&tool).unwrap();
+            std::fs::create_dir_all(tool.join("a")).unwrap();
+            assert!(make().unwrap_err().contains("tools"), "{name}");
+        }
     }
 }

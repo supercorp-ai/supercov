@@ -4540,6 +4540,25 @@ fn a_no_run_build_that_fails_says_so() {
     assert!(!project.root.join(".supercov/runs").exists());
 }
 
+/// A match arm another system has stops no run, and the arm before it is
+/// still the last one here: it can be reached, and never skipped.
+#[test]
+fn a_match_arm_of_another_target_is_not_passed_over() {
+    let project = Project::empty("target-arm");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"arms\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn kind(n: u32) -> &'static str {\n    match n {\n        #[cfg(target_os = \"none\")]\n        0 => \"none\",\n        1 => \"one\",\n        #[cfg(not(target_os = \"none\"))]\n        _ => \"other\",\n        #[cfg(target_os = \"none\")]\n        _ => \"bare\",\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn each() {\n        assert_eq!(super::kind(1), \"one\");\n        assert_eq!(super::kind(2), \"other\");\n    }\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    project.supercov(&["--", "cargo", "test"]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    assert!(summary.contains("Branches   100.00% (3/3)"), "{summary}");
+}
+
 #[test]
 fn a_closure_in_a_static_is_measured_and_a_const_block_is_declined_in_a_counted_file() {
     let project = Project::empty("const-contexts");
@@ -9595,15 +9614,32 @@ fn server_logs(project: &Project, run: &str) -> Vec<(String, serde_json::Value)>
         .collect()
 }
 
-/// How many times each type of probe is in a log's numbers.
+/// The numbers of a log's text, in base 32: a digit up to `B` is a number's
+/// last.
+fn logged_numbers(log: &serde_json::Value) -> Vec<usize> {
+    let text = log["ids"].as_str().unwrap().as_bytes();
+    let numbers = text.split_inclusive(|byte| *byte <= b'B').map(|digits| {
+        digits.iter().rev().fold(0, |number, byte| {
+            let first = if *byte <= b'B' { b'#' } else { b']' };
+            32 * number + usize::from(byte - first)
+        })
+    });
+    numbers.collect()
+}
+
+/// How many times each type of probe is in a log.
 fn logged_types(log: &serde_json::Value) -> std::collections::BTreeMap<String, usize> {
     let mut types = std::collections::BTreeMap::new();
-    for id in log["ids"].as_array().unwrap() {
-        let id = id.as_u64().unwrap() as usize;
-        let own = &log["probes"][id / 4]["type"];
-        let named = ["hit", "logical", "decision"].get(id % 4).copied();
+    let mut numbers = logged_numbers(log).into_iter();
+    while let Some(number) = numbers.next() {
+        let own = &log["probes"][number / 4]["type"];
+        let named = ["hit", "logical", "decision"].get(number % 4).copied();
         let kind = named.unwrap_or_else(|| own.as_str().unwrap());
         *types.entry(kind.to_owned()).or_default() += 1;
+        // Which vector of the decision it is.
+        if kind == "decision" && number % 4 == 2 {
+            numbers.next();
+        }
     }
     types
 }
@@ -9740,7 +9776,7 @@ test('adds', () => {
     let [(_, log)] = &logs[..] else {
         panic!("one test's log, not {}", logs.len());
     };
-    let events = log["ids"].as_array().unwrap().len();
+    let events = logged_types(log).values().sum::<usize>();
     assert!(events > 262_144, "{events}");
     // Publication uses the already parsed records. Make the CLI read the
     // archive itself, including both repeated probes and the single final
@@ -29618,7 +29654,7 @@ import path from "node:path";
 test("writes a worker record", () => {
   const directory = path.join(process.env.SUPERCOV_SERVER_EVIDENCE_ROOT, process.env.SUPERCOV_RUN_ID);
   fs.mkdirSync(directory, { recursive: true });
-  const log = { modules: [], probes: [], contexts: [], marks: [], ids: [] };
+  const log = { modules: "", probes: [], contexts: [], marks: [], ids: "" };
   const record = { test: "empty worker", testId: "vitest:empty", status: "passed", runtime: [{ log }] };
   fs.writeFileSync(path.join(directory, "empty.mcdc.jsonl"), JSON.stringify(record) + "\n");
 });

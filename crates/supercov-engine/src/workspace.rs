@@ -2990,6 +2990,7 @@ pub fn console_names(root: &Path, workspace: &Path) -> crate::process_supervisio
     crate::process_supervision::ConsoleNames {
         places: copy_and_project(root, workspace),
         up_to_the_project: up,
+        heard: None,
     }
 }
 
@@ -3987,7 +3988,7 @@ fn clear_around(root: &Path, workspace: &Path) {
 /// `../../../tools/master`, beside the component's own repository rather
 /// than in it, so the repository alone does not hold what the build reads.
 fn ant_anchor(root: &Path) -> Option<(PathBuf, PathBuf)> {
-    if crate::jvm_project::detect_build(root) != crate::jvm_project::JvmBuild::Ant {
+    if crate::jvm_project::detect_build(root, &[]) != crate::jvm_project::JvmBuild::Ant {
         return None;
     }
     let build = crate::ant_build::read_ant_build(root, &std::collections::BTreeMap::new());

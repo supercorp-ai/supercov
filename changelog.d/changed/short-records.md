@@ -1,0 +1,1 @@
+- JavaScript: what each test reached is recorded as a few bytes of text. After an edit, Express takes about 40 ms less and markdown-it 20 ms.
