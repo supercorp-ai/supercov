@@ -75,3 +75,76 @@ reads as `(not A) or B`.
 | MoreLINQ | 2,424 | 77 | 0 |
 | Polly.Core | 1,032 | 53 | 0 |
 | Serilog | 2,358 | 103 | 0 |
+
+## The strong pass
+
+`csharp_strong.rs` drives it. Nothing is built for a mutant, and no test
+runner is started for one.
+
+**One compilation with all mutants.** The compiler has every project that
+tests run with once more, from what the last build asked of it, with each
+planned mutant behind `Supercov.S.M(<number>)`
+(`runtime/csharp/compiler/Switches.cs`). A change to an expression is a
+choice around the expression; where C# does not allow that, around the
+statement, then around the block. One the compiler refuses there too is
+`unviable`, with its error. Where the code decides whether a variable is
+always assigned, each suspect is compiled alone. Each loop counts its turns
+and each function looks at the stack, so that an endless one ends its test
+and not the process. A project the compiler does not take with its mutants is
+compiled as it is, and its own are an `error`.
+
+The libraries go into a copy of the directory each project's tests run from,
+beside it, so what tests look for by a path relative to it is there. The
+newest framework a project's tests are built for is the one they run on.
+
+If the copy's last build is not of the project as it is now, the test command
+runs in it once first: only that knows how to build what it tests.
+
+**One process, one mutant after another.** `runtime/csharp/worker/Worker.cs`
+is compiled for each project of tests, against the framework they run on, and
+runs them through their own framework's runner in the same process
+(`runtime/csharp/hooks/Run*.cs`). There are as many processes as processors,
+or `SUPERCOV_STRONG_WORKERS`. While the tests leave the machine idle, as
+those that wait for a timer do, there are up to three times as many.
+
+The tests and the code they test are loaded into a context of their own
+(`AssemblyLoadContext`), so a second copy starts with static fields as they
+were at first. A mutant is tried twice at most:
+
+1. In a copy that other mutants were tried in, whose code is compiled
+   already. Only a kill counts here, and only a certain one: the test fails by
+   itself with the mutant and passes by itself without it.
+2. In a copy of its own, where it survives or not. A kill is made certain the
+   same way, or by running the same tests in the same order without it.
+
+A test that fails without the mutant too finds nothing, and the mutant is
+tried again without that test.
+
+**Code that runs once.** A value kept in a static field is made by whichever
+test comes first, and any other may depend on it. So the tests are run twice
+without a mutant, the second time in the opposite order. A mutant that other
+tests reach then, or that is reached while a type is set up, is tried only in
+a copy of its own and with every test: those that reached it first, then those
+that share a fixture with them, then the rest.
+
+**Tests that cannot be set up twice.** Some libraries keep something for the
+whole process and refuse a second copy, as a web application's logger can. The
+project's mutants that need a copy of their own get a process of their own.
+This is what makes web applications slower here than other projects.
+
+**Time.** A test has 3 s and five times what it took without a mutant, and a
+loop a hundred times the turns of the longest test, and a million. A test that
+runs out of time is tried without the mutant before that counts. A process
+that hangs is ended, one with more than 1.5 GB is not used again, and none has
+more than 2 GB of managed memory.
+
+| Status | When |
+| --- | --- |
+| `killed` | a test fails with it and passes without it; or the process ends, or what sets the tests up fails, without a test to name |
+| `survived` | every test that can reach it passes; or its line runs and it is never evaluated |
+| `timeout` | a loop or a test ran out of its limit |
+| `unviable` | the compiler refuses it |
+| `error` | the project does not compile with it, its tests do not run here, or they fail with it and without it |
+
+Tests on .NET Framework, and those of frameworks other than xUnit, NUnit and
+MSTest, are not run with mutants.

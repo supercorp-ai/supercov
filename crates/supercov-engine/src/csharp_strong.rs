@@ -1232,3 +1232,99 @@ fn unreached(
         why.unwrap_or_else(|| "its tests fail in this pass without it too".into()),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mutant(id: &str) -> PlanMutant {
+        PlanMutant {
+            id: id.into(),
+            file: "src/a.cs".into(),
+            decided: None,
+            candidates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_mutant_is_found_by_its_id() {
+        let whole = mutant("src/a.cs:7:16-8:21:StringLiteral:a:b");
+        let expected = ([7, 16, 8, 21], "StringLiteral", "a:b");
+        assert_eq!(whole.place(), Some(expected));
+        assert_eq!(whole.line(), 7);
+        for id in [
+            "src/b.cs:7:16-7:21:A:b",
+            "src/a.cs",
+            "src/a.cs:7:16",
+            "src/a.cs:7:16:7:21:A:b",
+            "src/a.cs:7:x-7:21:A:b",
+            "src/a.cs:7:16-7:21:A",
+        ] {
+            assert_eq!((mutant(id).place(), mutant(id).line()), (None, 0), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_test_s_number_is_not_its_name() {
+        for (name, expected) in [
+            ("Tests.One", "Tests.One"),
+            ("Tests.One [2]", "Tests.One"),
+            ("Tests.One(a: [2])", "Tests.One(a: [2])"),
+            ("Tests.One [b]", "Tests.One [b]"),
+            ("Tests.One[2]", "Tests.One[2]"),
+        ] {
+            assert_eq!(unnumbered(name), expected);
+        }
+    }
+
+    #[test]
+    fn frameworks_are_told_apart_by_their_version() {
+        for (framework, expected) in [
+            ("net8.0", Some((8, 0))),
+            ("net10.0-windows10.0.19041", Some((10, 0))),
+            ("netcoreapp3.1", Some((3, 1))),
+            ("net48", None),
+            ("netstandard2.0", None),
+            ("uap10.0", None),
+        ] {
+            assert_eq!(version(framework), expected, "{framework}");
+        }
+    }
+
+    /// What one run of three tests recorded: what each reached, what was
+    /// reached for the first two of them, and for all.
+    fn recorded(reach: [&[usize]; 3], group: &[usize], outside: &[usize]) -> Recorded {
+        Recorded {
+            cases: Vec::new(),
+            seconds: vec![0.0; 3],
+            turns: vec![0; 3],
+            reach: reach.map(<[usize]>::to_vec).to_vec(),
+            groups: vec![(vec![0, 1], group.to_vec())],
+            outside: outside.to_vec(),
+            failed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn code_that_runs_once_has_every_test_tried() {
+        let own = recorded([&[1, 2], &[2], &[]], &[3], &[5]);
+        // The second test came first, and ran what the first one had.
+        let opposite = recorded([&[2], &[1, 2], &[]], &[3], &[]);
+        let choice = |all: bool, likely: &[usize]| Choice {
+            all,
+            likely: likely.to_vec(),
+        };
+        let expected = [
+            choice(false, &[]),
+            choice(true, &[0, 1]),
+            choice(false, &[0, 1]),
+            choice(false, &[0, 1]),
+            choice(false, &[]),
+            choice(true, &[]),
+        ];
+        let choices = choices(&own, &opposite, 5);
+        assert_eq!(choices, expected);
+        let none = choices.iter().map(Choice::is_none).collect::<Vec<_>>();
+        assert_eq!(none, [true, false, false, false, true, false]);
+    }
+}
