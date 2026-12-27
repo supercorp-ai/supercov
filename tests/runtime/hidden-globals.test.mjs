@@ -14,10 +14,12 @@ function said(source) {
 
 // Mocha's --check-leaks fails a test whose run adds an enumerable key to the
 // global object. Supercov's runtime first sets some of its globals while a
-// test runs: none of them may show among those keys.
+// test runs: none of them may show among those keys, nor among those of
+// `process`, which the runtime is on as well.
 test("the runtime's globals never show among the global object's keys", () => {
   const { added, testId, phaseId } = said(`
-    const before = new Set(Object.keys(globalThis));
+    const listed = () => [...Object.keys(globalThis), ...Object.keys(process)];
+    const before = new Set(listed());
     // One that is there keeps its value.
     globalThis.__SUPERCOV_PHASE_ID__ = 'a phase';
     const runtime = await import(${runtime});
@@ -25,7 +27,8 @@ test("the runtime's globals never show among the global object's keys", () => {
     runtime.activateCoverageScope('a scope');
     runtime.coverageHit('a point');
     runtime.activateCoverageScope(undefined);
-    const added = Object.keys(globalThis).filter(key => !before.has(key));
+    const added = listed().filter(key => !before.has(key));
+    if (process.__SUPERCOV_DIRECT_RUNTIME__ === undefined) throw new Error('not on process');
     console.log(JSON.stringify({ added, testId: globalThis.__SUPERCOV_MCDC_TEST_ID__, phaseId: globalThis.__SUPERCOV_PHASE_ID__ }));
   `);
   assert.deepEqual(added.filter(key => key.startsWith('__SUPERCOV_')), []);

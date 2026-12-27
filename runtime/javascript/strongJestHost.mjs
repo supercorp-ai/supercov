@@ -62,6 +62,8 @@ async function init(args) {
     if (base.projects?.length)
         process.env.SUPERCOV_ORIGINAL_JEST_PROJECTS = JSON.stringify(base.projects.map(String));
     delete base.projects;
+    // They would take the place of the one below.
+    delete base.reporters;
     // Read once, not for every job (no job is under way, so it leaves no
     // test file out: a job names its one file by its path). A job's outcome
     // is Supercov's reporter's alone: the project's reporters (a terminal's,

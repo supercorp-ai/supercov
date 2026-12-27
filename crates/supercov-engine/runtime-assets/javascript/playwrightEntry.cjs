@@ -1,6 +1,7 @@
 "use strict";
 // Playwright's command, and what a CommonJS file of a Playwright process gets
 // for Playwright's own `test`. An ES module gets it in the module hooks.
+const { relative, resolve } = require("node:path");
 const { modules } = require("./processStart.cjs");
 const { takeOperands } = require("./runnerEntry.cjs");
 const projectRoot = process.env.SUPERCOV_PROJECT_ROOT?.replaceAll("\\", "/").replace(/\/$/, "");
@@ -19,6 +20,8 @@ async function useGeneratedPlaywrightConfig(generatedPlaywrightConfig) {
             index -= 1;
         }
     }
+    if (process.argv[2] === "test")
+        keepReporter();
     process.argv.push("--config", generatedPlaywrightConfig, ...operands);
     // A strong pass spreads its serial spec files over every invocation of
     // Playwright that names spec files (playwrightStrong.mjs).
@@ -28,6 +31,28 @@ async function useGeneratedPlaywrightConfig(generatedPlaywrightConfig) {
         if (spread.length)
             console.log(`[supercov] strong pass: ${spread.length} spec file(s) with a serial describe run in this invocation too, each taking its own mutants of them: ${spread.join(", ")}`);
     }
+}
+
+/**
+ * Reporters named on the command line take the place of all a configuration
+ * has: Supercov's joins them. A strong pass has its own alone. A list of the
+ * tests is for whoever asked for it, in the form its reporter gives.
+ */
+function keepReporter() {
+    if (process.argv.includes("--list"))
+        return;
+    let named;
+    for (let index = 3; index < process.argv.length; index += 1) {
+        const [option, ...value] = process.argv[index].split("=");
+        if (option !== "--reporter")
+            continue;
+        named = value.length > 0 ? value.join("=") : process.argv[index + 1];
+        process.argv.splice(index, value.length > 0 ? 1 : 2);
+        index -= 1;
+    }
+    // The list is split at its commas, which the path to the project can have.
+    if (named && !process.env.SUPERCOV_STRONG_PLAN)
+        process.argv.push("--reporter", `${named},${relative(process.cwd(), resolve(__dirname, "playwrightReporter.mjs"))}`);
 }
 
 /** The name a file asks for Playwright by, and what one gets for it: nothing, for Playwright's own. */
