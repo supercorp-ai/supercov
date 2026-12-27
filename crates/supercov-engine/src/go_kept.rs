@@ -277,54 +277,20 @@ pub(crate) fn instrument_tests(
     (files, keep)
 }
 
-/// What the last run kept, and the files edited since instrumented again: what
-/// a run can do before its copy is made.
-#[derive(Default)]
-pub(crate) struct Ahead {
-    kept: Option<Kept>,
-    /// Each with the digest of what it was made from.
-    edited: HashMap<String, (String, Draft)>,
-}
-
-impl Ahead {
-    /// Of `project`, where the last run kept its files and a next run will
-    /// read them, whose `sources` they were.
-    pub(crate) fn of(project: &Path, sources: &[Source<'_>]) -> Self {
-        let Some(kept) = Kept::read(project) else {
-            return Self::default();
-        };
-        // One the last run did not have may not be a file to measure.
-        let known = sources
-            .iter()
-            .filter_map(|source| Some((source, &kept.files.get(source.file)?.1)))
-            .collect::<Vec<_>>();
-        let edited = crate::threads::parallel_map_up_to(&known, known.len(), |(source, last)| {
-            let from = made_from(source);
-            let draft = Draft::of(source, &from, Some(last), None);
-            (source.file.to_owned(), (from, draft))
-        });
-        Self {
-            edited: edited.into_iter().collect(),
-            kept: Some(kept),
-        }
-    }
-}
-
-/// Every source instrumented. `ahead` is what the last run kept, for a run
-/// that keeps its own for the next; `facts` what the type checker knows of
+/// Every source instrumented. `project` is where the last run kept its files,
+/// where a next run will read them; `facts` what the type checker knows of
 /// each file, for a run that lists its mutants, which keeps nothing.
 pub(crate) fn instrument(
     sources: &[Source<'_>],
-    ahead: Option<Ahead>,
+    project: Option<&Path>,
     facts: Option<&HashMap<String, HashMap<usize, SiteFacts>>>,
 ) -> Project {
-    let ahead = ahead.filter(|_| facts.is_none());
-    let keep = ahead.is_some();
-    ahead
-        .filter(|ahead| ahead.kept.is_some())
-        .and_then(|ahead| place(sources, ahead, true, facts))
+    let project = project.filter(|_| facts.is_none());
+    project
+        .and_then(Kept::read)
+        .and_then(|kept| place(sources, Some(kept), true, facts))
         .unwrap_or_else(|| {
-            place(sources, Ahead::default(), keep, facts)
+            place(sources, None, project.is_some(), facts)
                 .expect("tables of its own hold every file")
         })
 }
@@ -339,53 +305,32 @@ enum Draft {
     Unparsed(String),
 }
 
-impl Draft {
-    /// Of `source`, whose digest is `from`, and which was `last` in the last
-    /// run.
-    fn of(
-        source: &Source<'_>,
-        from: &str,
-        last: Option<&Instrumented>,
-        facts: Option<&HashMap<String, HashMap<usize, SiteFacts>>>,
-    ) -> Self {
-        if last.is_some_and(|last| last.from == from) {
-            return Self::Same;
-        }
-        let tree = match crate::go_instrumenter::parse(source.text) {
-            Ok(tree) => tree,
-            Err(error) => return Self::Unparsed(error.to_string()),
-        };
-        let start = last.map_or_else(Sizes::default, |last| last.start);
-        let instrumented = Instrumented::at(source, &tree, start, facts);
-        match last.filter(|last| last.room.holds(instrumented.room)) {
-            Some(last) => Self::InPlace(Box::new(Instrumented {
-                room: last.room,
-                ..instrumented
-            })),
-            None => Self::New(tree, instrumented.room),
-        }
-    }
-}
-
 /// `None` where the files no longer fit the tables kept: numbered afresh, the
 /// slots of files that are gone are given back.
 fn place(
     sources: &[Source<'_>],
-    Ahead { kept, edited }: Ahead,
+    kept: Option<Kept>,
     read_again: bool,
     facts: Option<&HashMap<String, HashMap<usize, SiteFacts>>>,
 ) -> Option<Project> {
     let known = |file: &str| Some(&kept.as_ref()?.files.get(file)?.1);
-    let edited = std::sync::Mutex::new(edited);
     let drafts = crate::threads::parallel_map_up_to(sources, sources.len(), |source| {
-        let from = made_from(source);
-        let ahead = edited
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(source.file);
-        match ahead {
-            Some((made_from, draft)) if made_from == from => draft,
-            _ => Draft::of(source, &from, known(source.file), facts),
+        let last = known(source.file);
+        if last.is_some_and(|last| last.from == made_from(source)) {
+            return Draft::Same;
+        }
+        let tree = match crate::go_instrumenter::parse(source.text) {
+            Ok(tree) => tree,
+            Err(error) => return Draft::Unparsed(error.to_string()),
+        };
+        let start = last.map_or_else(Sizes::default, |last| last.start);
+        let instrumented = Instrumented::at(source, &tree, start, facts);
+        match last.filter(|last| last.room.holds(instrumented.room)) {
+            Some(last) => Draft::InPlace(Box::new(Instrumented {
+                room: last.room,
+                ..instrumented
+            })),
+            None => Draft::New(tree, instrumented.room),
         }
     });
     let mut end = sources
@@ -515,7 +460,7 @@ mod tests {
                 language: 22,
             })
             .collect::<Vec<_>>();
-        let project = instrument(&sources, root.map(|root| Ahead::of(root, &sources)), None);
+        let project = instrument(&sources, root, None);
         root.zip(project.keep.as_deref())
             .into_iter()
             .for_each(|(root, data)| write(root, Some(data), None));
@@ -593,32 +538,6 @@ mod tests {
         assert_eq!(fixed.files[0].as_ref().unwrap().start, Sizes::default());
     }
 
-    /// What was instrumented before the copy was made is taken for the file as
-    /// the copy has it, and for no other.
-    #[test]
-    fn a_file_instrumented_ahead_is_the_copys_or_is_instrumented_again() {
-        let root = project("ahead");
-        let (one, two, four) = (text(1), text(2), text(4));
-        let of = |text| {
-            [Source {
-                file: "a.go",
-                text,
-                language: 22,
-            }]
-        };
-        run(Some(&root), &[("a.go", &one)]);
-        let files = |ahead, text| instrument(&of(text), Some(ahead), None).files;
-        for edited in [&two, &four, "func {"] {
-            let ahead = || Ahead::of(&root, &of(edited));
-            assert_eq!(ahead().edited.len(), 1);
-            let late = Ahead::of(&root, &[]);
-            assert!(late.edited.is_empty());
-            assert_eq!(files(ahead(), edited), files(late, edited));
-            // The project changed between the two.
-            assert_eq!(files(ahead(), &one), files(Ahead::of(&root, &[]), &one));
-        }
-    }
-
     /// The Go a file is compiled as decides its probes, and another Supercov
     /// instruments differently.
     #[test]
@@ -631,9 +550,8 @@ mod tests {
             language: 17,
         }];
         let keep = |data: &[u8]| write(&root, Some(data), None);
-        let again = || instrument(&older, Some(Ahead::of(&root, &older)), None).keep;
-        keep(&again().unwrap());
-        assert!(again().is_none());
+        keep(&instrument(&older, Some(&root), None).keep.unwrap());
+        assert!(instrument(&older, Some(&root), None).keep.is_none());
         assert!(run(Some(&root), &[("a.go", &one)]).keep.is_some());
         let kept = Kept::read(&root).unwrap();
         let line = String::from_utf8(kept.data.clone()).unwrap();

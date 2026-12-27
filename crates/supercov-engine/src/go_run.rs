@@ -321,10 +321,10 @@ fn instrument_sources(
     files: crate::go_project::GoFiles,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
-    ahead: Option<crate::threads::Thread<crate::go_kept::Ahead>>,
+    keep: bool,
 ) -> Result<InstrumentedSources, String> {
     let project =
-        crate::go_project::prepare_go_project(workspace, project_root, files, roots, tags, ahead)?;
+        crate::go_project::prepare_go_project(workspace, project_root, files, roots, tags, keep)?;
 
     // A go.work repository has several modules and no module at its root, so
     // each gets a runtime of its own: an import is resolved against the module
@@ -439,7 +439,6 @@ fn instrument_workspace(
     serialised: bool,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
-    ahead: crate::threads::Thread<crate::go_kept::Ahead>,
 ) -> Result<InstrumentedWorkspace, String> {
     let files = crate::go_project::discover_go_files(workspace)?;
     // Each test file's text is instrumented on its own, so all of them are
@@ -481,7 +480,7 @@ fn instrument_workspace(
         std::thread::scope(|scope| {
             let tests = crate::threads::spawn_scoped(scope, instrument_tests);
             let instrumented =
-                instrument_sources(project_root, workspace, files, roots, tags, Some(ahead));
+                instrument_sources(project_root, workspace, files, roots, tags, true);
             let tests = tests.join().unwrap_or_else(crate::threads::rethrow);
             (instrumented, tests)
         });
@@ -845,7 +844,6 @@ pub fn run_direct_go(
 
         let adapter_started = Instant::now();
         let files = crate::go_project::discover_go_files(&root)?;
-        let ahead = crate::go_project::instrument_ahead(&root, &files);
         let source_roots = crate::source_discovery::configured_source_roots(
             &std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
         );
@@ -889,7 +887,6 @@ pub fn run_direct_go(
             serialised,
             roots.as_ref(),
             &build_tags(&root, &request.command),
-            ahead,
         )?;
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
@@ -1328,7 +1325,7 @@ impl GoServer {
                 files,
                 roots.as_ref(),
                 &build_tags(root, command),
-                None,
+                false,
             )
         })?;
         let widths = sources
@@ -1441,10 +1438,6 @@ impl GoServer {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    fn ahead() -> crate::threads::Thread<crate::go_kept::Ahead> {
-        crate::threads::spawn(Default::default)
-    }
-
     #[test]
     fn a_run_with_mutants_records_each_go_test_its_command_starts() {
         let work =
@@ -1766,16 +1759,8 @@ mod tests {
         // harness.
         write(&root.join("none/n.go"), "package none\n\nfunc N() {}\n").unwrap();
         write(&root.join("none/n_test.go"), "// nothing here\n").unwrap();
-        let instrumented = instrument_workspace(
-            &root,
-            &root,
-            &root.join("evidence"),
-            false,
-            None,
-            "",
-            ahead(),
-        )
-        .unwrap();
+        let instrumented =
+            instrument_workspace(&root, &root, &root.join("evidence"), false, None, "").unwrap();
         let size = root.join(RUNTIME_DIRECTORY).join(SIZE_FILE);
         let size = fs::read_to_string(size).unwrap();
         assert!(size.contains("const size = 1024\n"), "{size}");
@@ -1802,7 +1787,7 @@ mod tests {
         assert_eq!(packages, ["."]);
         // A workspace that cannot be listed is refused.
         assert!(
-            instrument_workspace(&root, &root.join("gone"), &root, false, None, "", ahead())
+            instrument_workspace(&root, &root.join("gone"), &root, false, None, "")
                 .is_err_and(|error| error.contains("could not read"))
         );
         fs::remove_dir_all(&root).ok();
@@ -1936,7 +1921,7 @@ mod tests {
             crate::go_project::discover_go_files(&root).unwrap(),
             None,
             "",
-            None,
+            false,
         )
         .unwrap()
         .probes

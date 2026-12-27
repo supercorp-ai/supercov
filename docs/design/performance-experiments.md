@@ -286,6 +286,8 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 | Main's full Self Coverage (the map) every three hours, not on every merge (#400) | 127 job-minutes per merge before; about 105 saved per merge at two merges an hour | Kept |
 | Cancel the queue's superseded runs (queue-sweep.yml) | Twelve superseded runs held about 110 jobs at once before | Kept |
 | More concurrent queue groups (`max_entries_to_build` above 3) | Runners saturated (43 running, 121 waiting): more groups only add waiting jobs | Not done |
+| A test's hits and decisions in the archive as runs of small numbers; each Ruby test's result built beside the others; a run checked while its archive's entries are made; the process ends without mimalloc's collection; rustc asked about its target once and the answer kept for the next run | After an edit, 15 paired rounds on Linux against the build before: Ruby i18n −15 ms, semver −64, indexmap −67, Jinja −106 on a noisy machine, markdown-it −1. i18n's archive went from 2.11 to 1.08 MB; every entry reads back the same | Yes |
+| Go: the edited file instrumented on a thread while the copy is made | In the same rounds: cobra 0 ms, urfave/cli +15, zap −42 (faster in 22 of 45 pairs): chance | No |
 
 ## Ideas not yet tried
 

@@ -517,59 +517,13 @@ pub(crate) fn unparseable_limitation(file: &str, reason: &str) -> serde_json::Va
 /// where the run's caches are (the project the workspace `root` is a copy
 /// of), and `tags` the build tags the command builds with. `keep` where a
 /// later run of the project reads what this one instrumented.
-fn source_texts(root: &Path, files: &[String]) -> Vec<Option<String>> {
-    files
-        .iter()
-        .map(|relative| crate::fault_fs::read_to_string(root.join(relative)).ok())
-        .collect()
-}
-
-/// Those of `files` whose text could be read.
-fn sources_of<'a>(
-    root: &Path,
-    files: &'a [String],
-    texts: &'a [Option<String>],
-) -> Vec<crate::go_kept::Source<'a>> {
-    files
-        .iter()
-        .zip(texts)
-        .filter_map(|(file, text)| {
-            let text = text.as_deref()?;
-            Some(crate::go_kept::Source {
-                file,
-                text,
-                language: language_minor(root, file, text),
-            })
-        })
-        .collect()
-}
-
-/// `project`'s edited sources instrumented while its copy is made. An edit to
-/// one long file was 20 ms of a run's preparation, all of it on one core.
-pub(crate) fn instrument_ahead(
-    project: &Path,
-    files: &GoFiles,
-) -> crate::threads::Thread<crate::go_kept::Ahead> {
-    let (project, files) = (project.to_owned(), files.sources.clone());
-    crate::threads::spawn(move || {
-        crate::fault::aside(|| {
-            // Such a run instruments every file for itself.
-            if crate::go_run::mutants_requested() {
-                return Default::default();
-            }
-            let texts = source_texts(&project, &files);
-            crate::go_kept::Ahead::of(&project, &sources_of(&project, &files, &texts))
-        })
-    })
-}
-
 pub(crate) fn prepare_go_project(
     root: &Path,
     project: &Path,
     mut files: GoFiles,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     tags: &str,
-    ahead: Option<crate::threads::Thread<crate::go_kept::Ahead>>,
+    keep: bool,
 ) -> Result<PreparedGoProject, String> {
     match roots {
         Some(roots) => {
@@ -618,17 +572,32 @@ pub(crate) fn prepare_go_project(
     let facts = requested.then(|| {
         crate::go_strong::site_facts(root, project, &files.sources, tags).unwrap_or_default()
     });
-    let texts = source_texts(root, &files.sources);
+    let texts = files
+        .sources
+        .iter()
+        .map(|relative| crate::fault_fs::read_to_string(root.join(relative)).ok())
+        .collect::<Vec<_>>();
     // Weak mutation's value probes, where the run lists its mutants: a file
     // that has one is compiled as Go 1.21 at least, whose inference of
     // untyped operands the probe's generic call leans on.
-    let sources = sources_of(root, &files.sources, &texts);
-    let ahead = ahead.map(|ahead| ahead.join().unwrap_or_else(crate::threads::rethrow));
+    let sources = files
+        .sources
+        .iter()
+        .zip(&texts)
+        .filter_map(|(file, text)| {
+            let text = text.as_deref()?;
+            Some(crate::go_kept::Source {
+                file,
+                text,
+                language: language_minor(root, file, text),
+            })
+        })
+        .collect::<Vec<_>>();
     let crate::go_kept::Project {
         files: numbered,
         sizes,
         keep,
-    } = crate::go_kept::instrument(&sources, ahead, facts.as_ref());
+    } = crate::go_kept::instrument(&sources, keep.then_some(project), facts.as_ref());
     let mut decision_slots = Vec::new();
     // A slot no file has is a decision of one condition nothing evaluates.
     let mut decision_widths = vec![1; sizes.decisions as usize];
@@ -940,7 +909,7 @@ mod tests {
             discover_go_files(&root).unwrap(),
             Some(&explicit_roots(&root, &["app.go"])),
             "",
-            None,
+            false,
         )
         .unwrap();
         assert_eq!(project.files.sources, ["app.go"], "{:?}", project.files);
@@ -1009,7 +978,7 @@ mod tests {
             discover_go_files(&root).unwrap(),
             None,
             "",
-            None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1057,7 +1026,7 @@ mod tests {
             discover_go_files(&root).unwrap(),
             Some(&explicit_roots(&root, &["examples"])),
             "",
-            None,
+            false,
         )
         .unwrap();
         assert_eq!(named.files.sources, ["examples/echo/main.go"]);
@@ -1136,7 +1105,7 @@ mod tests {
             discover_go_files(&root).unwrap(),
             None,
             "",
-            None,
+            false,
         )
         .unwrap();
         assert_eq!(project.unparseable.len(), 1);
@@ -1178,7 +1147,7 @@ mod tests {
                 discover_go_files(&root).unwrap(),
                 None,
                 "",
-                None
+                false
             )
             .is_err()
         );
