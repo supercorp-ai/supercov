@@ -280,6 +280,10 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 | Main's full Self Coverage (the map) every three hours, not on every merge (#400) | 127 job-minutes per merge before; about 105 saved per merge at two merges an hour | Kept |
 | Cancel the queue's superseded runs (queue-sweep.yml) | Twelve superseded runs held about 110 jobs at once before | Kept |
 | More concurrent queue groups (`max_entries_to_build` above 3) | Runners saturated (43 running, 121 waiting): more groups only add waiting jobs | Not done |
+| Go, Python, Ruby, Java, Rust: ask git when a run starts, take its answer as the tests start | cobra after an edit: setup 17 → 4 ms (macOS); the git state recorded is the same | Kept |
+| A test's hits and decisions written straight into a sized buffer, not value by value through the JSON writer | i18n 2,085 → 1,743 million instructions, jinja 6,880 → 6,319; the same bytes | Kept |
+| Python: a transport's records checked and parsed side by side; ids marked in a bitmap, not sorted | jinja's evidence step 98 → 74 ms (macOS); all 14 views and the evidence equal | Kept |
+| Go and the languages on its evidence format: a test's probes made into a map at once, claimed probes counted in an array | cobra's evidence step 13.5 → 9 ms (macOS) | Kept |
 
 ## Ideas not yet tried
 
@@ -288,7 +292,3 @@ GitHub-hosted runners, about 43 jobs at once for the account; no added runner sp
 - After the tests: more view-building cuts.
 - Mutation: a shared, automatic plan for cost-based sharding.
 - Go: copying and re-instrumenting the workspace (about 0.3 s per run).
-| Go, Python, Ruby, Java, Rust: ask git when a run starts, take its answer as the tests start | cobra after an edit: setup 17 → 4 ms (macOS); the git state recorded is the same | Kept |
-| A test's hits and decisions written straight into a sized buffer, not value by value through the JSON writer | i18n 2,085 → 1,743 million instructions, jinja 6,880 → 6,319; the same bytes | Kept |
-| Python: a transport's records checked and parsed side by side; ids marked in a bitmap, not sorted | jinja's evidence step 98 → 74 ms (macOS); all 14 views and the evidence equal | Kept |
-| Go and the languages on its evidence format: a test's probes made into a map at once, claimed probes counted in an array | cobra's evidence step 13.5 → 9 ms (macOS) | Kept |
