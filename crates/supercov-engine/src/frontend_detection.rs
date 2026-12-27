@@ -748,6 +748,30 @@ mod tests {
         }
     }
 
+    /// A Swift package has a `package.json` for the tools around it, unless a
+    /// script of it runs tests.
+    #[test]
+    fn a_swift_package_s_tools_are_no_javascript_tests() {
+        use FrontendLanguage::{JavaScript, Swift};
+        for (manifest, expected) in [
+            (r#"{"scripts":{"lint":"prettier ."}}"#, vec![Swift]),
+            (
+                r#"{"scripts":{"test":"vitest run"}}"#,
+                vec![Swift, JavaScript],
+            ),
+        ] {
+            let root = fixture("swift-with-package-json");
+            fs::write(root.join("Package.swift"), "").unwrap();
+            fs::write(root.join("package.json"), manifest).unwrap();
+            let mut found = detect_frontends(&root, &["make".into(), "test".into()]).frontends;
+            found.sort();
+            let mut expected = expected;
+            expected.sort();
+            assert_eq!(found, expected, "{manifest}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// A PHP application often has a `package.json` too, for what its pages
     /// are built with: an opaque command runs JavaScript tests only where a
     /// script of it does.
