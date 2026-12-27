@@ -197,7 +197,12 @@ fn name_the_copy(root: &Path, workspace: &Path) {
     crate::threads::parallel_map(&files, |file| {
         let path = workspace.join(file);
         // fault-site: cpp-run.name-the-copy
-        let Ok(text) = fs::read_to_string(&path) else {
+        let bytes = fs::read(&path).unwrap_or_default();
+        let mut from_it = from.iter().filter(|name| !name.is_empty());
+        if !from_it.any(|name| memchr::memmem::find(&bytes, name.as_bytes()).is_some()) {
+            return;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
             return;
         };
         let named = named(&text, from, &workspace.to_string_lossy());

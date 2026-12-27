@@ -550,10 +550,9 @@ pub(crate) fn instrument(
     parser
         .set_language(&grammar.into())
         .expect("the grammar fits the library");
-    let tree = parser
-        .parse(&masked.text, None)
-        .expect("parsing has no time limit");
     let lexed = Lexed::of(source);
+    let tree = parser.parse(lexed.to_parse(&masked.text), None);
+    let tree = tree.expect("parsing has no time limit");
     let regions = Regions::of(&lexed);
     let left_out = macros.left_out(&lexed);
     let braces = braces(&lexed);
