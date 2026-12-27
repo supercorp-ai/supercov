@@ -1997,7 +1997,7 @@ fn embedded_files(
     embedded
 }
 
-/// For each changed JVM or C# file whose declarations changed, the names a
+/// For each changed JVM, C# or Swift file whose declarations changed, the names a
 /// test file may use to reach it: its top-level classes and its own name.
 fn named_by_tests<'a>(
     changes: &BTreeMap<&'a str, FileChange<'_>>,
@@ -2005,7 +2005,7 @@ fn named_by_tests<'a>(
     changes
         .iter()
         .filter(|(file, _)| {
-            [".java", ".kt", ".kts", ".groovy", ".scala", ".cs"]
+            [".java", ".kt", ".kts", ".groovy", ".scala", ".cs", ".swift"]
                 .iter()
                 .any(|extension| file.ends_with(extension))
         })
@@ -2687,7 +2687,15 @@ mod tests {
         let csharp = "class Price<T> { static int of = 5; class Row<U> { } }\n";
         let csharp_before = FileFingerprint::read("src/Prices.cs", csharp);
         let csharp_after = FileFingerprint::read("src/Prices.cs", &csharp.replace('5', "6"));
+        let swift = "enum Price<T> { static let of = 5 }\nlet limit = 5\n";
+        let swift_before = FileFingerprint::read("Sources/Shop/Rows.swift", swift);
+        let swift_after =
+            FileFingerprint::read("Sources/Shop/Rows.swift", &swift.replace('5', "6"));
         let changes = BTreeMap::from([
+            (
+                "Sources/Shop/Rows.swift",
+                file_change(Some(&swift_before), Some(&swift_after), Some(&[])).unwrap(),
+            ),
             (
                 "src/Prices.cs",
                 file_change(Some(&csharp_before), Some(&csharp_after), Some(&[])).unwrap(),
@@ -2714,6 +2722,10 @@ mod tests {
         assert_eq!(
             named.get("src/Prices.cs"),
             Some(&BTreeSet::from(["Price".to_owned(), "Prices".to_owned()]))
+        );
+        assert_eq!(
+            named.get("Sources/Shop/Rows.swift"),
+            Some(&BTreeSet::from(["Price".to_owned(), "Rows".to_owned()]))
         );
         assert!(!named.contains_key("src/config.js"));
         assert!(!named.contains_key("src/app/Fresh.java"));

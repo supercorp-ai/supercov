@@ -288,6 +288,8 @@ jobs:
       - uses: ./.github/actions/flutter
         with:
           version: "3.50.4"
+      # Nor do the Swift ones run without it.
+      - uses: ./.github/actions/swift-toolchain
       # The Bun tests skip without it, and the map would then say they run
       # none of what CI's bun-bootstrap job runs them for.
       - uses: oven-sh/setup-bun@v2
@@ -570,6 +572,7 @@ jobs:
           SUPERCOV_REQUIRE_DOTNET: "1"
           SUPERCOV_REQUIRE_DART: "1"
           SUPERCOV_REQUIRE_CPP: "1"
+          SUPERCOV_REQUIRE_SWIFT: "1"
           # Each gate's time, kept with the slice's run.
           SUPERCOV_GATE_TIMINGS: ${{ runner.temp }}/out/gate-timings.tsv
           # And each test's, and its processor seconds; the merged libtest
