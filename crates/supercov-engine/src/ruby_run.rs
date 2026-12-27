@@ -1652,10 +1652,8 @@ pub fn run_strong_ruby(
         .collect::<Vec<_>>();
     sets.sort();
     let sets = sets.into_iter().map(|(_, tests)| tests).collect::<Vec<_>>();
-    let jobs = std::env::var("SUPERCOV_STRONG_JOBS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
+    let jobs =
+        crate::strong_copies::workers(&["SUPERCOV_STRONG_JOBS"], |name| std::env::var(name).ok());
     let ruby_plan = serde_json::json!({
         "root": root.display().to_string(),
         "files": files,
@@ -1703,28 +1701,21 @@ pub fn run_strong_ruby(
         BOOTSNAP_COMPILE_CACHE.1.into(),
     );
     let environment = environment.into_iter().collect::<Vec<_>>();
-    let execution_plan = ExecutionPlan {
-        preparation: Vec::new(),
-        test: ExecutionPhase {
-            name: "strong".into(),
-            kind: PhaseKind::Test,
-            command: CommandSpec {
-                program: pass.command[0].clone().into(),
-                arguments: pass.command[1..].iter().map(OsString::from).collect(),
-                cwd: root.clone(),
-                environment: Some(environment),
-                captured_output: None,
-                keep_failed_output: false,
-                console: None,
-            },
-        },
-    };
     let options = crate::fault::or(
         "ruby-strong-supervision",
         || Err("injected".to_owned()),
         || SupervisionOptions::from_environment().map_err(|error| error.to_string()),
     )?;
-    let execution = execute_plan(&execution_plan, options, diagnostics, |_, _| Ok(()))
-        .map_err(|error| error.to_string())?;
+    let command = crate::strong_copies::Command {
+        pass,
+        root: &root,
+        environment,
+        log: None,
+        mutants: mutants.len(),
+        workers: jobs,
+        linked: &["vendor/bundle".to_owned()],
+        options,
+    };
+    let execution = command.run(diagnostics)?;
     Ok(execution.exit_code)
 }
