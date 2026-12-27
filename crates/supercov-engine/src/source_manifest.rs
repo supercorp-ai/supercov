@@ -1475,6 +1475,29 @@ fn affected_in(
     let mut test_sources = BTreeMap::<&str, Option<String>>::new();
     let added = added_sources(&root, run, manifest, executions);
 
+    // What a C or C++ header says is a part of every file that includes it,
+    // and only its functions are run in the header itself.
+    let reshaped = changes.iter().filter_map(|(file, change)| {
+        let said = match change {
+            FileChange::Removed => format!("{file} removed"),
+            FileChange::Bytes => format!("{file} changed"),
+            FileChange::Code {
+                before,
+                after,
+                diff,
+                narrow: false,
+            } => format!("{file}: {} changed", describe(before, after, diff)),
+            _ => return None,
+        };
+        Some((*file, said))
+    });
+    let reshaped = reshaped.collect::<BTreeMap<_, _>>();
+    let includers = crate::cpp_outline::includers(
+        &root,
+        manifest.files.keys().map(String::as_str),
+        reshaped.keys().copied(),
+    );
+
     let mut affected = Vec::new();
     let mut undetermined = Vec::new();
     let mut unaffected = Vec::new();
@@ -1633,6 +1656,19 @@ fn affected_in(
             if reached {
                 reasons.push(format!(
                     "{asset} changed (embedded by {source}: {what}, which this test ran)"
+                ));
+            }
+        }
+        for (file, by) in &includers {
+            if record.files.contains_key(*file) {
+                continue; // what it ran there already decided
+            }
+            let said = &reshaped[file];
+            if by.contains(record.test.file.as_str()) {
+                reasons.push(format!("{said} (this test's file includes it)"));
+            } else if let Some(by) = by.iter().find(|by| record.files.contains_key(**by)) {
+                reasons.push(format!(
+                    "{said} (included by {by}, which this test ran code in)"
                 ));
             }
         }
