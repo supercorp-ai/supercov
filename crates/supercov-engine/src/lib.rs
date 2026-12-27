@@ -177,6 +177,7 @@ pub mod support_reach;
 pub mod swift_build;
 mod swift_command;
 pub mod swift_evidence;
+mod swift_facts;
 pub mod swift_map;
 mod swift_outline;
 pub mod swift_project;

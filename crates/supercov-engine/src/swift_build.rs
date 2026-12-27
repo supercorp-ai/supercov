@@ -572,21 +572,35 @@ impl Build<'_> {
     /// `words` that targets are compiled with.
     fn ask(&mut self) -> Result<(), String> {
         let targets = self.package.targets.iter().filter(|it| it.is_measured());
-        let words = targets.map(|target| &target.words).collect::<BTreeSet<_>>();
+        let words = targets.clone().map(|target| &target.words);
+        let words = words.collect::<BTreeSet<_>>();
         let mut facts = BTreeMap::new();
+        let mut names = None;
         for words in words {
             let key = words.join(" ");
             let known = self.package.facts.remove(&key);
-            let known = known.map_or_else(
-                || {
-                    let mut asked = vec!["-frontend", "-print-static-build-config"];
-                    asked.extend(words.iter().map(String::as_str));
-                    let output = self.toolchain.run("swiftc", &asked, None)?;
-                    serde_json::from_slice(&output.stdout)
-                        .map_err(|error| format!("swiftc -print-static-build-config: {error}"))
-                },
-                Ok::<_, String>,
-            )?;
+            let mut asked = vec!["-frontend", "-print-static-build-config"];
+            asked.extend(words.iter().map(String::as_str));
+            let told = || {
+                let output = self.toolchain.run("swiftc", &asked, None).ok()?;
+                serde_json::from_slice(&output.stdout).ok()
+            };
+            // One that was told holds for any source, and one that was asked
+            // for holds for the names that the sources had then.
+            let known = known.filter(|known| known["asked"].is_null()).or_else(told);
+            let known = match known {
+                Some(known) => known,
+                None => {
+                    let paths = targets.clone().flat_map(|target| &target.sources);
+                    let names = names.get_or_insert_with(|| {
+                        let texts = paths.filter_map(|path| self.bytes(path).ok());
+                        texts
+                            .flat_map(|text| crate::swift_facts::asked_of(&text))
+                            .collect()
+                    });
+                    crate::swift_facts::ask(self.toolchain, &self.place, words, names)?
+                }
+            };
             facts.insert(key, known);
         }
         self.package.facts = facts;

@@ -26,7 +26,7 @@ struct Job: Decodable {
   let files: [File]
   /// Whether to say how decisions came out, and not only what ran.
   let branches: Bool
-  let configs: [StaticBuildConfiguration]
+  let configs: [Facts]
   /// What `canImport` may answer yes to.
   let modules: [String]
   /// The project's other files: `files` may use what these declare.
@@ -37,25 +37,39 @@ struct Job: Decodable {
   let next: Int
 }
 
+/// What the compiler says of itself and of what it builds for. Swift 6.2 has no type for it.
+struct Facts: Decodable {
+  struct Version: Decodable { let components: [Int] }
+  let customConditions, features, attributes: Set<String>
+  let targetOSs, targetArchitectures, targetEnvironments, targetRuntimes: Set<String>
+  let targetPointerAuthenticationSchemes, targetObjectFileFormats: Set<String>
+  let targetPointerBitWidth: Int
+  let targetAtomicBitWidths: [Int]
+  let endianness: String
+  let languageMode, compilerVersion: Version
+}
+
 /// The compiler's own facts, plus which modules it could import.
 struct Config: BuildConfiguration {
-  var facts: StaticBuildConfiguration
+  let facts: Facts
   let modules: Set<String>
-  func isCustomConditionSet(name: String) throws -> Bool { try facts.isCustomConditionSet(name: name) }
-  func hasFeature(name: String) throws -> Bool { try facts.hasFeature(name: name) }
-  func hasAttribute(name: String) throws -> Bool { try facts.hasAttribute(name: name) }
-  func canImport(importPath: [(TokenSyntax, String)], version: CanImportVersion) throws -> Bool { modules.contains(importPath.first?.1 ?? "") }
-  func isActiveTargetOS(name: String) throws -> Bool { try facts.isActiveTargetOS(name: name) }
-  func isActiveTargetArchitecture(name: String) throws -> Bool { try facts.isActiveTargetArchitecture(name: name) }
-  func isActiveTargetEnvironment(name: String) throws -> Bool { try facts.isActiveTargetEnvironment(name: name) }
-  func isActiveTargetRuntime(name: String) throws -> Bool { try facts.isActiveTargetRuntime(name: name) }
-  func isActiveTargetPointerAuthentication(name: String) throws -> Bool { try facts.isActiveTargetPointerAuthentication(name: name) }
-  func isActiveTargetObjectFormat(name: String) throws -> Bool { try facts.isActiveTargetObjectFormat(name: name) }
+  func isCustomConditionSet(name: String) -> Bool { name.first == "$" ? facts.features.contains(String(name.dropFirst())) : facts.customConditions.contains(name) }
+  func hasFeature(name: String) -> Bool { facts.features.contains(name) }
+  func hasAttribute(name: String) -> Bool { facts.attributes.contains(name) }
+  func canImport(importPath: [(TokenSyntax, String)], version: CanImportVersion) -> Bool { modules.contains(importPath.first?.1 ?? "") }
+  func isActiveTargetOS(name: String) -> Bool { facts.targetOSs.contains(name) }
+  func isActiveTargetArchitecture(name: String) -> Bool { facts.targetArchitectures.contains(name) }
+  func isActiveTargetEnvironment(name: String) -> Bool { facts.targetEnvironments.contains(name) }
+  func isActiveTargetRuntime(name: String) -> Bool { facts.targetRuntimes.contains(name) }
+  func isActiveTargetPointerAuthentication(name: String) -> Bool { facts.targetPointerAuthenticationSchemes.contains(name) }
+  /// By the name that Swift 6.2 has for it, and by that of later ones.
+  func isActiveTargetObjectFileFormat(name: String) -> Bool { facts.targetObjectFileFormats.contains(name) }
+  func isActiveTargetObjectFormat(name: String) -> Bool { facts.targetObjectFileFormats.contains(name) }
   var targetPointerBitWidth: Int { facts.targetPointerBitWidth }
   var targetAtomicBitWidths: [Int] { facts.targetAtomicBitWidths }
-  var endianness: Endianness { facts.endianness }
-  var languageVersion: VersionTuple { facts.languageVersion }
-  var compilerVersion: VersionTuple { facts.compilerVersion }
+  var endianness: Endianness { Endianness(rawValue: facts.endianness) ?? .little }
+  var languageVersion: VersionTuple { VersionTuple(components: facts.languageMode.components) }
+  var compilerVersion: VersionTuple { VersionTuple(components: facts.compilerVersion.components) }
 }
 
 struct Rewritten: Encodable {
