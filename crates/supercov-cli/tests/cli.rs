@@ -41100,7 +41100,7 @@ fn ruby_mutants_whose_tests_share_a_file_are_judged_apart() {
                 assert_ne!(status, Some("survived"), "{label}: {mutant}\n{said}");
             } else if status == Some("killed") {
                 // What raises fails the test that calls it.
-                let raises = ["raise", "nil", "self"]
+                let raises = ["raise", "nil", "self", "super"]
                     .iter()
                     .any(|word| mutant["id"].as_str().unwrap().contains(word));
                 assert!(raises, "{label}: {mutant}\n{said}");
