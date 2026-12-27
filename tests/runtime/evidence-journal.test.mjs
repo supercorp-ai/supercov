@@ -300,6 +300,51 @@ async function recorded(t, name, work) {
   return results;
 }
 
+// Records some hits and decisions in a process of its own, and says what its
+// log has of them.
+function loggedAlone({ before = '', flags = [] } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-logged-alone-'));
+  try {
+    const result = spawnSync(process.execPath, [...flags, '--input-type=module', '-e', `
+      ${before}
+      const runtime = await import(${JSON.stringify(new URL('../../runtime/javascript/runtime.mjs', import.meta.url).href)});
+      const { runnerExecutionScope } = await import(${JSON.stringify(runner)});
+      const scope = runnerExecutionScope({ runner: 'node:test', name: 'alone' });
+      runtime.beginBufferedServerEvidence(scope);
+      const file = runtime.registerProbeV2({ key: 'alone', points: 9000, pointAliases: [], decisionWidths: Array(9000).fill(1) });
+      runtime.withCoverageCarrier({ version: 1, scope }, () => {
+        for (let place = 0; place < 9000; place++) {
+          file.hit(8999 - place);
+          file.end(place, 2, 1);
+        }
+      });
+      const { log } = runtime.flushBufferedServerEvidence(scope, true);
+      console.log('LOG ' + JSON.stringify([log.modules, log.ids]));
+    `], { encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, SUPERCOV_SERVER_EVIDENCE_ROOT: root, SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: '0' } });
+    assert.equal(result.status, 0, result.stderr);
+    return { output: result.stdout, log: /^LOG (.*)$/m.exec(result.stdout)[1] };
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('a log says the same where the runtime has no quick way to its text', () => {
+  const { log } = loggedAlone();
+  // More than is made into text at a time.
+  assert.ok(JSON.parse(log)[1].length > 2 * 8192, log.slice(0, 100));
+  assert.equal(loggedAlone({ before: 'delete Buffer.prototype.latin1Slice;' }).log, log);
+});
+
+test('V8 inlines neither what records a hit nor what records a decision', () => {
+  // It inlines no function of more than 460 bytes of bytecode. Inlined, they
+  // make a hot hit too large to be inlined itself.
+  for (const name of ['recordHit', 'recordVector']) {
+    const { output } = loggedAlone({ flags: ['--print-bytecode', `--print-bytecode-filter=${name}`] });
+    const length = Number(/Bytecode length: (\d+)/.exec(output)?.[1]);
+    assert.ok(length > 460, `${name}: ${length}`);
+  }
+});
+
 test("a module's probes are numbers of the process", async t => {
   const [{ flushed, events }, other] = await recorded(t, 'every kind', (runtime, within, how) => {
     const file = runtime.registerProbeV2({
