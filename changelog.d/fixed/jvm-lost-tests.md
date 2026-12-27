@@ -12,3 +12,5 @@
   - JUnit 4 projects that use Kotest's assertions alone.
   - Maven modules with a `module-info.java`: the copy runs their tests on the
     class path, where the listener is found.
+  - Gradle builds that lower JUnit to an earlier version than their files
+    name: the copy takes the version the build settles on.
