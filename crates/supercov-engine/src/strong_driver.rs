@@ -776,6 +776,9 @@ mod tests {
         assert!(drives("go", "go-test") && !drives("javascript", "go-test"));
         assert!(drives("dart", "flutter-test") && !drives("javascript", "dart-test"));
         assert!(!drives("dart", "go-test"));
+        assert!(drives("cpp", "googletest") && !drives("cpp", "jest"));
+        assert!(drives("csharp", "xunit") && !drives("csharp", "jest"));
+        assert!(!drives("swift", "jest"));
         assert_eq!(drives("swift", "xctest"), cfg!(unix));
         assert_eq!(drives("swift", "swift-testing"), cfg!(unix));
         assert!(!drives("javascript", "xctest"));
