@@ -348,7 +348,7 @@ pub(crate) fn spelled_id(
     format!("{file}:{line}:{column}-{end_line}:{end_column}:{mutator}:{replacement}")
 }
 
-fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
+pub(crate) fn mutant_id(file: &str, mutant: &CandidateMutant) -> String {
     spelled_id(
         file,
         mutant.start,

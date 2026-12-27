@@ -153,7 +153,10 @@ fn string(bytes: &[u8], at: usize) -> Option<usize> {
 /// Where the value ends whose bracket opens at `at` within a string.
 fn value(bytes: &[u8], mut at: usize) -> usize {
     let mut depth = 0;
-    while at < bytes.len() {
+    loop {
+        if at >= bytes.len() {
+            return at;
+        }
         if let Some(end) = comment(bytes, at).or_else(|| string(bytes, at)) {
             at = end;
             continue;
@@ -161,10 +164,9 @@ fn value(bytes: &[u8], mut at: usize) -> usize {
         depth += i32::from(bytes[at] == b'(') - i32::from(bytes[at] == b')');
         at += 1;
         if depth == 0 {
-            break;
+            return at;
         }
     }
-    at
 }
 
 /// Where the pattern `/…/` ends that may begin at `at`: on its line, and with
@@ -172,12 +174,16 @@ fn value(bytes: &[u8], mut at: usize) -> usize {
 fn pattern(bytes: &[u8], at: usize) -> Option<usize> {
     let line = &bytes[at + 1..line_end(bytes, at)];
     let mut end = 0;
-    while line.get(end)? != &b'/' {
-        end += 1 + usize::from(line[end] == b'\\');
+    loop {
+        match line.get(end)? {
+            b'/' => break,
+            b'\\' => end += 2,
+            _ => end += 1,
+        }
     }
-    let spaced = |byte: &u8| byte.is_ascii_whitespace();
-    let closed = end > 0 && !spaced(&line[0]) && !spaced(&line[end - 1]);
-    closed.then_some(at + end + 2)
+    // It has something in it: `//` begins a comment.
+    let spaced = line[0].is_ascii_whitespace() || line[end - 1].is_ascii_whitespace();
+    (!spaced).then_some(at + end + 2)
 }
 
 fn is_word(byte: u8) -> bool {
@@ -572,13 +578,16 @@ pub(crate) fn outline(source: &str) -> Outline {
         found: Vec::new(),
         bodies: Vec::new(),
     };
-    declarations.bodies.push(0..file.tokens.len());
-    while let Some(body) = declarations.bodies.pop() {
+    let mut left = Some(0..file.tokens.len());
+    let bodies = std::iter::from_fn(|| {
+        let body = left.take().or_else(|| declarations.bodies.pop())?;
         let mut at = body.start;
         while at < body.end {
             at = declarations.next(at, body.end);
         }
-    }
+        Some(())
+    });
+    bodies.for_each(drop);
     let declarations = declarations.found;
     Outline {
         comments: file.comments,
@@ -702,6 +711,57 @@ run { print(actor) }
         }
     }
 
+    /// A `/` begins a pattern only where a value does, and only with no space
+    /// at either end of it.
+    #[test]
+    fn a_pattern_is_told_from_a_division() {
+        for text in [
+            "/}/ ",
+            "(1) / 2 // /}",
+            "[1][0] / 2",
+            "/ 2 /",
+            "/2 /",
+            "/\\/}/",
+        ] {
+            let source = format!("{text}\nfunc a() {{}}\n");
+            assert_eq!(declared(&source), ["method a() 2"], "{text}");
+        }
+    }
+
+    /// Where the words in front of a declaration end, and where one begins
+    /// that follows another without a body.
+    #[test]
+    fn declarations_are_told_apart_by_their_first_words() {
+        let source = r#"protocol P {
+    func a(); func b()
+    @objc func c()
+    public func d()
+    func e()
+        -> Int
+    var f: Int
+    @objc var g: Int { get }
+    var h: Int; var i: Int { get }
+}
+class A {
+    class override func a() {}
+    class let b = 1
+        + 2
+    @objc (c:) func c() {}
+    class var d: Int { 1 }
+}
+"#;
+        assert_eq!(
+            declared(source),
+            [
+                "protocol P 1",
+                "class A 11",
+                "method A.a() 12",
+                "method A.c() 15",
+                "get A.d.get 16",
+            ]
+        );
+    }
+
     /// A text that does not end, or whose brackets do not match, is one whole.
     #[test]
     fn what_does_not_compile_is_read_as_far_as_it_can_be() {
@@ -723,6 +783,13 @@ run { print(actor) }
             "extension",
             "let x = `",
             "/* a",
+            "/*",
+            "",
+            "#",
+            "let a = \"",
+            "let a = \"\\(",
+            "let a = /b",
+            "var a: Int {}",
         ] {
             let found = declared(source);
             assert!(found.len() <= 1, "{source:?}: {found:?}");

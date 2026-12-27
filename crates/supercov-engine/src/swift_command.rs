@@ -220,6 +220,7 @@ mod tests {
                 "-Xswiftc -DA --jobs=2",
             ),
             ("build --product tool -v", "--product tool -v"),
+            ("build -DA=1", "-DA=1"),
             (
                 "run -c release tool -c debug --package-path x",
                 "-c release",

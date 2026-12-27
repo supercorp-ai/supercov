@@ -26,8 +26,8 @@ use crate::fault_process::Launch as _;
 use crate::swift_command::{Launch, Traits};
 use crate::swift_project::MANIFEST;
 use crate::swift_tools::{
-    CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, LINES_VARIABLE, Toolchain, environment_of,
-    found, text_of, version,
+    CLIENT_VARIABLE, COPY_VARIABLE, HOME_VARIABLE, LINES_VARIABLE, PASS_VARIABLE, Toolchain,
+    environment_of, found, text_of, version,
 };
 
 /// Where the copy keeps what builds of its packages leave.
@@ -101,7 +101,8 @@ impl Target {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Refused {
     of: String,
-    edits: BTreeSet<String>,
+    /// Each with what the compiler said of it.
+    edits: BTreeMap<String, String>,
 }
 
 /// A file in the place of the project's own, by the digests of the two.
@@ -117,6 +118,8 @@ pub(crate) struct Source {
     room: u32,
     pub(crate) slots: u32,
     pub(crate) records: Records,
+    /// In the order of their numbers.
+    pub(crate) mutants: Vec<Mutant>,
     groups: Vec<String>,
     places: Vec<(usize, usize)>,
     /// What it was rewritten from and without.
@@ -133,6 +136,28 @@ pub(crate) struct Records {
     pub(crate) branches: Vec<Branch>,
     pub(crate) decisions: Vec<Decision>,
     pub(crate) limits: Vec<Limit>,
+}
+
+/// A change that a test should notice, and what became of it in this build
+/// (`runtime/swift/rewriter/Mutants.swift`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Mutant {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) name: String,
+    pub(crate) text: String,
+    /// The mark that says its code ran.
+    pub(crate) by: u32,
+    pub(crate) placed: bool,
+    /// Whether it is itself what the compiler refused.
+    pub(crate) refused: bool,
+}
+
+impl Mutant {
+    /// The name of the edit that puts it into its file.
+    fn edit(&self) -> String {
+        format!("m:{}:{}:{}", self.start, self.end, self.name)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -214,6 +239,24 @@ struct Answer {
     cases: Vec<Vec<Case>>,
 }
 
+/// The modules that `canImport` finds on this system, and that no directory
+/// of the toolchain names.
+#[cfg(target_os = "macos")]
+const OF_THE_SYSTEM: &[&str] = &[
+    "AppKit",
+    "Combine",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CryptoKit",
+    "Darwin",
+    "ObjectiveC",
+    "Security",
+    "SwiftUI",
+    "os",
+];
+#[cfg(not(target_os = "macos"))]
+const OF_THE_SYSTEM: &[&str] = &["Glibc"];
+
 fn digest(bytes: &[u8]) -> String {
     short(Sha256::new_with_prefix(bytes))
 }
@@ -223,7 +266,6 @@ fn plain(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for part in path.components() {
         match part {
-            Component::CurDir => {}
             Component::ParentDir => {
                 plain.pop();
             }
@@ -247,9 +289,8 @@ fn place_of(copy: &Path, directory: &str) -> PathBuf {
 fn places_in(copy: &Path) -> Vec<PathBuf> {
     // fault-site: swift-build.packages-of
     let entries = fs::read_dir(copy.join(STATE)).into_iter().flatten();
-    let mut places = entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .collect::<Vec<_>>();
+    let places = entries.flatten().map(|entry| entry.path());
+    let mut places = places.collect::<Vec<_>>();
     places.sort();
     places
 }
@@ -362,6 +403,28 @@ struct Build<'a> {
     package: Package,
     /// Whether to say how decisions came out, and not only what ran.
     branches: bool,
+    /// Whether to put the mutants in, and no probes.
+    mutants: bool,
+}
+
+/// A package that was built, for whoever runs its tests.
+pub(crate) struct Built {
+    pub(crate) copy: PathBuf,
+    pub(crate) launch: Launch,
+    pub(crate) toolchain: Toolchain,
+    /// Where the command runs.
+    pub(crate) from: PathBuf,
+    /// Where the package is kept.
+    pub(crate) place: PathBuf,
+    pub(crate) package: Package,
+}
+
+impl Package {
+    /// What the compiler said of a mutant that it refused.
+    pub(crate) fn said_of(&self, file: &str, mutant: &Mutant) -> Option<&str> {
+        let refused = self.refused.get(file)?;
+        refused.edits.get(&mutant.edit()).map(String::as_str)
+    }
 }
 
 impl Build<'_> {
@@ -411,9 +474,9 @@ impl Build<'_> {
         seen.update(version());
         seen.update(&self.toolchain.identity);
         seen.update(format!("{:?}", self.launch.options));
-        for manifest in &manifests {
-            seen.update(self.bytes(manifest)?);
-        }
+        let texts = manifests.iter().map(|manifest| self.bytes(manifest));
+        let texts = texts.collect::<Result<Vec<_>, _>>()?;
+        texts.iter().for_each(|text| seen.update(text));
         let resolved = self.directory.join("Package.resolved");
         seen.update(fs::read(resolved).unwrap_or_default());
         files_below(&self.directory, &mut |file| {
@@ -423,10 +486,8 @@ impl Build<'_> {
         if seen == self.package.described {
             return Ok(());
         }
-        for manifest in &manifests {
-            let bytes = self.bytes(manifest)?;
-            write(&self.copy.join(manifest), &bytes)?;
-        }
+        let mut texts = manifests.iter().zip(&texts);
+        texts.try_for_each(|(manifest, text)| write(&self.copy.join(manifest), text))?;
         let asked = |last: &[&str]| {
             let place = self.launch.place.iter().map(String::as_str);
             let arguments = std::iter::once("package").chain(place);
@@ -452,7 +513,8 @@ impl Build<'_> {
     fn manifests(&self) -> Vec<String> {
         let entries = fs::read_dir(&self.directory).into_iter().flatten();
         let mut names = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| name.starts_with("Package") && name.ends_with(".swift"))
             .filter_map(|name| self.local(&self.directory.join(name)))
             .collect::<Vec<_>>();
@@ -631,22 +693,6 @@ impl Build<'_> {
         let mut found = targets
             .map(|target| target.module.clone())
             .collect::<BTreeSet<_>>();
-        let known: &[&str] = if cfg!(target_os = "macos") {
-            &[
-                "AppKit",
-                "Combine",
-                "CoreFoundation",
-                "CoreGraphics",
-                "CryptoKit",
-                "Darwin",
-                "ObjectiveC",
-                "Security",
-                "SwiftUI",
-                "os",
-            ]
-        } else {
-            &["Glibc"]
-        };
         let common = [
             "Dispatch",
             "Foundation",
@@ -655,12 +701,18 @@ impl Build<'_> {
             "XCTest",
             "_Concurrency",
         ];
-        found.extend(known.iter().chain(&common).map(|name| (*name).to_owned()));
+        found.extend(
+            OF_THE_SYSTEM
+                .iter()
+                .chain(&common)
+                .map(|name| (*name).to_owned()),
+        );
         for directory in &self.toolchain.modules {
             let entries = fs::read_dir(directory).into_iter().flatten().flatten();
-            found.extend(entries.filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                Some(name.strip_suffix(".swiftmodule")?.to_owned())
+            let names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
+            found.extend(names.filter_map(|name| {
+                let name = name.strip_suffix(".swiftmodule");
+                name.map(str::to_owned)
             }));
         }
         found.into_iter().collect()
@@ -685,24 +737,19 @@ impl Build<'_> {
                 let from = digest(&bytes);
                 let refused = self.package.refused.get(path);
                 let refused = refused.filter(|refused| refused.of == format!("{version} {from}"));
-                let refused = refused.map(|refused| &refused.edits);
-                let of = digest(
-                    format!("{version} {from} {words} {refused:?} {}", self.branches).as_bytes(),
-                );
+                let refused =
+                    refused.map(|refused| refused.edits.keys().cloned().collect::<Vec<_>>());
+                let mode = (self.branches, self.mutants);
+                let of =
+                    digest(format!("{version} {from} {words} {refused:?} {mode:?}").as_bytes());
                 kept.insert(path.clone());
                 let known = self.package.files.get(path);
-                if known.is_some_and(|known| known.of == of)
-                    && self
-                        .package
-                        .written
-                        .get(path)
-                        .is_some_and(|written| written.from == from)
-                {
+                if known.is_some_and(|known| known.of == of) {
                     others.push(self.authored(path));
                     continue;
                 }
                 let (base, room) = known.map_or((0, 0), |known| (known.base, known.room));
-                let skip = refused.cloned().unwrap_or_default();
+                let skip = refused.unwrap_or_default();
                 jobs.push(json!({
                     "from": self.keep(path, &bytes)?,
                     "to": self.copy.join(path),
@@ -740,6 +787,7 @@ impl Build<'_> {
         let job = json!({
             "files": jobs,
             "branches": self.branches,
+            "mutants": self.mutants,
             "configs": self.package.facts.values().collect::<Vec<_>>(),
             "modules": self.modules(),
             "others": others,
@@ -755,12 +803,14 @@ impl Build<'_> {
             &words.each_ref().map(String::as_str),
             None,
         )?;
-        let answer = fs::read(&answered).map_err(|error| failed(&answered, error))?;
-        let answer = serde_json::from_slice::<Answer>(&answer)
-            .map_err(|error| failed(&answered, error.into()))?;
+        // fault-site: swift-build.answer
+        let answer = fs::read(&answered)
+            .and_then(|answer| Ok(serde_json::from_slice::<Answer>(&answer)?))
+            .map_err(|error| failed(&answered, error))?;
         self.package.next = answer.next;
         for ((path, from, of), mut source) in files.into_iter().zip(answer.files) {
             let file = self.copy.join(&path);
+            // fault-site: swift-build.rewritten
             let to = digest(&fs::read(&file).map_err(|error| failed(&file, error))?);
             source.of = of;
             self.package
@@ -867,7 +917,8 @@ package.targets += [
         }
         words.extend(self.launch.options.iter().cloned());
         let words = words.iter().map(String::as_str).collect::<Vec<_>>();
-        for attempt in 0.. {
+        let mut attempts = 0;
+        loop {
             let mut command = Command::new(found(&self.toolchain.environment, "swift"));
             let environment = self.toolchain.environment.iter();
             command
@@ -885,14 +936,14 @@ package.targets += [
                 return Ok(Ok(said));
             }
             let blamed = self.blame(&without_colours(&said), &mut errors);
-            if attempt == ATTEMPTS || !blamed {
+            if attempts == ATTEMPTS || !blamed {
                 // The project's own mistake says nothing of the edits.
                 self.package.refused = before;
                 return Ok(Err(said));
             }
             self.rewrite()?;
+            attempts += 1;
         }
-        unreachable!("the last attempt returns")
     }
 
     /// Notes the edits that the compiler's errors point into, the innermost of
@@ -926,18 +977,20 @@ package.targets += [
             if refused.of != of {
                 *refused = Refused {
                     of,
-                    edits: BTreeSet::new(),
+                    edits: BTreeMap::new(),
                 };
             }
             let around = source.groups.iter().zip(&source.places);
             let around = around.filter(|(_, (start, end))| *start <= at && at <= *end);
             let mut around = around
-                .filter(|(name, _)| !refused.edits.contains(*name))
+                .filter(|(name, _)| !refused.edits.contains_key(*name))
                 .collect::<Vec<_>>();
             around.sort_by_key(|(_, (start, end))| end - start);
             if *times > 2 {
                 any |= !around.is_empty();
-                let names = around.iter().map(|(name, _)| (*name).clone());
+                let names = around
+                    .iter()
+                    .map(|(name, _)| ((*name).clone(), message.to_owned()));
                 refused.edits.extend(names);
                 continue;
             }
@@ -945,21 +998,21 @@ package.targets += [
                 continue;
             };
             if name.starts_with("f:") {
-                bodies.push((path, (*name).clone(), **place));
+                bodies.push((path, (*name).clone(), **place, message));
                 continue;
             }
-            refused.edits.insert((*name).clone());
+            refused.edits.insert((*name).clone(), message.to_owned());
             small.push((path, at));
             any = true;
         }
         // Where something in it was, the rest may be what followed from that.
-        for (path, name, (start, end)) in bodies {
+        for (path, name, (start, end), message) in bodies {
             let explained = small
                 .iter()
                 .any(|(file, at)| *file == path && start <= *at && *at <= end);
             if !explained {
                 let refused = self.package.refused.entry(path).or_default();
-                any |= refused.edits.insert(name);
+                any |= refused.edits.insert(name, message.to_owned()).is_none();
             }
         }
         any
@@ -1003,7 +1056,12 @@ package.targets += [
         let built = if is_built {
             Ok(Vec::new())
         } else {
-            eprintln!("[supercov] building the copy with probes");
+            let what = if self.mutants {
+                "its mutants"
+            } else {
+                "probes"
+            };
+            eprintln!("[supercov] building the copy with {what}");
             self.build()?
         };
         self.package.built = match built {
@@ -1105,10 +1163,9 @@ fn without_colours(said: &[u8]) -> String {
 fn error_in(line: &str) -> Option<(&str, usize, usize, &str)> {
     let split = |mark| line.split_once(mark);
     let (place, message) = split(": error: ").or_else(|| split(": fatal error: "))?;
-    let mut parts = place.rsplitn(3, ':');
-    let column = parts.next()?.parse().ok()?;
-    let line = parts.next()?.parse().ok()?;
-    let path = parts.next()?;
+    let (place, column) = place.rsplit_once(':')?;
+    let (path, line) = place.rsplit_once(':')?;
+    let (line, column) = (line.parse().ok()?, column.parse().ok()?);
     Some((path.trim_start(), line, column, message))
 }
 
@@ -1129,10 +1186,18 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
     let home = of(HOME_VARIABLE).unwrap_or_default();
     let environment = environment_of(std::env::vars_os());
     let mut arguments = arguments.to_vec();
-    if let (Some(copy), Ok(from)) = (of(COPY_VARIABLE), std::env::current_dir()) {
-        match ready(&home, &copy, &from, &environment, &mut arguments) {
+    let pass = std::env::var_os(PASS_VARIABLE).map(PathBuf::from);
+    if let Some(copy) = of(COPY_VARIABLE) {
+        let from = std::env::current_dir().unwrap_or_default();
+        let mutants = pass.is_some();
+        match ready(&home, &copy, &from, &environment, &mut arguments, mutants) {
             Ok(None) => {}
-            Ok(Some(said)) => {
+            Ok(Some(Ok(built))) => {
+                if let Some(results) = pass.filter(|_| built.launch.tests) {
+                    return crate::swift_judge::judge(built, &results, &arguments);
+                }
+            }
+            Ok(Some(Err(said))) => {
                 use std::io::Write as _;
                 let _ = std::io::stderr().write_all(&said);
                 return 1;
@@ -1170,8 +1235,8 @@ fn instead(mut command: Command, swift: &Path) -> i32 {
     }
 }
 
-/// Builds the package that `arguments` are about, with probes in it: `None`
-/// where Swift can do what it was asked, and what the build said where the
+/// Builds the package that `arguments` are about, with probes in it or its
+/// mutants: `None` where they are about none, and what the build said where the
 /// project does not compile.
 fn ready(
     home: &Path,
@@ -1179,23 +1244,25 @@ fn ready(
     from: &Path,
     environment: &[(OsString, OsString)],
     arguments: &mut Vec<OsString>,
-) -> Result<Option<Vec<u8>>, String> {
+    mutants: bool,
+) -> Result<Option<Result<Built, Vec<u8>>>, String> {
     let words = arguments.iter().map(|word| word.to_string_lossy());
     let words = words.map(std::borrow::Cow::into_owned).collect::<Vec<_>>();
     let Some(launch) = Launch::read(&words) else {
         return Ok(None);
     };
-    let mut directory = plain(&from.join(&launch.package));
-    // SwiftPM looks for the package upwards from where it is started.
-    while !directory.join(MANIFEST).is_file() && directory.starts_with(copy) && directory.pop() {}
-    let Ok(local) = directory.strip_prefix(copy) else {
-        // A package that is not of the copy, as a test may make one.
+    let named = plain(&from.join(&launch.package));
+    // SwiftPM looks for the package upwards from where it is started. One that
+    // is not of the copy, as a test may make one, is left alone.
+    let around = named.ancestors().filter_map(|around| {
+        let local = around.strip_prefix(copy).ok()?;
+        Some((around, local))
+    });
+    let mut around = around.filter(|(around, _)| around.join(MANIFEST).is_file());
+    let Some((directory, local)) = around.next() else {
         return Ok(None);
     };
-    let local = local.to_string_lossy().into_owned();
-    if !directory.join(MANIFEST).is_file() {
-        return Ok(None);
-    }
+    let (directory, local) = (directory.to_owned(), local.to_string_lossy().into_owned());
     let started = Instant::now();
     let toolchain = Toolchain::of(environment.to_vec())?;
     let place = place_of(copy, &local);
@@ -1215,7 +1282,12 @@ fn ready(
         },
         directory,
         branches: std::env::var_os(LINES_VARIABLE).is_none(),
+        mutants,
     };
+    if mutants {
+        // What an earlier `swift test` of the same command recorded.
+        let _ = fs::remove_dir_all(evidence_in(&build.place));
+    }
     // How long the last run's took is not of this one.
     if !evidence_in(&build.place).is_dir() {
         build.package.took = 0;
@@ -1228,7 +1300,7 @@ fn ready(
     });
     let (is_built, built) = done.inspect_err(|_| build.undo())?;
     match built {
-        Err(said) => return Ok(Some(said)),
+        Err(said) => return Ok(Some(Err(said))),
         Ok(said) => {
             use std::io::Write as _;
             let _ = std::io::stderr().write_all(&said);
@@ -1259,7 +1331,15 @@ fn ready(
                 .for_each(drop),
         }
     }
-    Ok(None)
+    let Build { place, package, .. } = build;
+    Ok(Some(Ok(Built {
+        copy: copy.to_owned(),
+        launch,
+        toolchain,
+        from: from.to_owned(),
+        place,
+        package,
+    })))
 }
 
 /// The variables that a stand-in finds its run by.
@@ -1281,7 +1361,12 @@ mod tests {
 
     #[test]
     fn parts_of_a_path_that_lead_back_are_taken_out() {
-        for (path, read) in [("/a/./b/../c", "/a/c"), ("a/..", ""), ("/a", "/a")] {
+        for (path, read) in [
+            ("/a/./b/../c", "/a/c"),
+            ("a/..", ""),
+            ("/a", "/a"),
+            ("", ""),
+        ] {
             assert_eq!(plain(Path::new(path)), Path::new(read), "{path}");
         }
     }
@@ -1365,6 +1450,7 @@ mod tests {
             std::env::temp_dir().join(format!("supercov-swift-blame-{}", std::process::id()));
         let text = "0123456789\n0123456789\n";
         write(&root.join("a.swift"), text.as_bytes()).unwrap();
+        write(&root.join("b.swift"), text.as_bytes()).unwrap();
         let launch = Launch::default();
         let toolchain = Toolchain {
             environment: Vec::new(),
@@ -1378,6 +1464,7 @@ mod tests {
             room: 0,
             slots: 0,
             records: Records::default(),
+            mutants: Vec::new(),
             groups: ["f:0", "c:1", "s:2", "f:11"].map(str::to_owned).to_vec(),
             places: vec![(0, 9), (1, 8), (2, 5), (11, 20)],
             of: String::new(),
@@ -1393,7 +1480,7 @@ mod tests {
                 "a.swift".into(),
                 Refused {
                     of: "another text".into(),
-                    edits: ["s:2".to_owned()].into(),
+                    edits: [("s:2".to_owned(), "no".to_owned())].into(),
                 },
             )]),
             ..Package::default()
@@ -1408,6 +1495,7 @@ mod tests {
             directory: root.clone(),
             package,
             branches: true,
+            mutants: false,
         };
         let mut errors = BTreeMap::new();
         let mut blamed = |places: &[(usize, usize)]| {
@@ -1417,10 +1505,15 @@ mod tests {
                     root.display()
                 )
             });
-            let said = said.collect::<String>() + "/elsewhere.swift:1:1: error: no\n";
+            // Neither what is not of the copy nor what is not measured.
+            let others = format!(
+                "/elsewhere.swift:1:1: error: no\n{}/b.swift:1:1: error: no\n",
+                root.display()
+            );
+            let said = said.collect::<String>() + &others;
             let any = build.blame(&said, &mut errors);
             let refused = &build.package.refused["a.swift"].edits;
-            (any, refused.iter().cloned().collect::<Vec<_>>().join(" "))
+            (any, refused.keys().cloned().collect::<Vec<_>>().join(" "))
         };
         // The body of the first line is not at fault for what is in it, and
         // what was refused of another text is forgotten.
@@ -1446,5 +1539,404 @@ mod tests {
             ..outputs
         };
         assert!(!outputs.hold(Path::new("report.txt")));
+    }
+
+    /// A body is at fault only where no smaller edit in it was: one of
+    /// another file, before it or after it is not in it.
+    #[test]
+    fn what_was_at_fault_elsewhere_does_not_explain_a_body() {
+        let work = Work::new("bodies", "", "");
+        let text = "0123456789\n0123456789\n";
+        let mut package = Package::default();
+        for name in ["a.swift", "b.swift"] {
+            write(&work.root.join(name), text.as_bytes()).unwrap();
+            let groups = ["f:0", "s:3", "f:11", "s:14"];
+            let places = vec![(0, 9), (3, 4), (11, 20), (14, 15)];
+            package
+                .files
+                .insert(name.into(), source_of(&groups, places));
+            let written = Written {
+                from: name.into(),
+                to: String::new(),
+            };
+            package.written.insert(name.into(), written);
+        }
+        for (small, body, refused) in [
+            ("a.swift:1:4", "a.swift:2:1", "f:11 s:3"),
+            ("a.swift:2:4", "a.swift:1:1", "f:0 s:14"),
+            ("b.swift:1:4", "a.swift:1:1", "f:0"),
+            ("a.swift:1:4", "a.swift:1:1", "s:3"),
+        ] {
+            let mut build = work.build(Package {
+                refused: BTreeMap::new(),
+                files: std::mem::take(&mut package.files),
+                written: std::mem::take(&mut package.written),
+                ..Package::default()
+            });
+            // As the compiler names it, which may be by another way to it.
+            let link = work.root.with_extension("link");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&work.root, &link).unwrap();
+            let link = link.display();
+            let said = format!("{link}/{small}: error: a\n{link}/{body}: error: b\n");
+            assert!(build.blame(&said, &mut BTreeMap::new()));
+            let edits = build.package.refused["a.swift"].edits.keys();
+            let edits = edits.cloned().collect::<Vec<_>>().join(" ");
+            assert_eq!(edits, refused, "{small} {body}");
+            package = build.package;
+        }
+        fs::remove_file(work.root.with_extension("link")).unwrap();
+    }
+
+    /// A copy with a toolchain of scripts, `swift` and `swiftc`.
+    #[cfg(unix)]
+    struct Work {
+        root: PathBuf,
+        launch: Launch,
+        toolchain: Toolchain,
+    }
+
+    #[cfg(unix)]
+    impl Work {
+        fn new(name: &str, swift: &str, swiftc: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let name = format!("supercov-swift-{name}-{}", std::process::id());
+            let root = fs::canonicalize(std::env::temp_dir()).unwrap().join(name);
+            let _ = fs::remove_dir_all(&root);
+            let bin = root.join("bin");
+            for (name, script) in [("swift", swift), ("swiftc", swiftc)] {
+                let file = bin.join(name);
+                write(&file, format!("#!/bin/sh\n{script}\n").as_bytes()).unwrap();
+                fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let path = std::env::join_paths([&*bin, "/usr/bin".as_ref(), "/bin".as_ref()]);
+            Self {
+                launch: Launch {
+                    package: ".".into(),
+                    ..Launch::default()
+                },
+                toolchain: Toolchain {
+                    environment: vec![("PATH".into(), path.unwrap())],
+                    identity: "scripts".into(),
+                    version: (6, 4),
+                    modules: Vec::new(),
+                    host: PathBuf::new(),
+                },
+                root,
+            }
+        }
+
+        fn build(&self, package: Package) -> Build<'_> {
+            Build {
+                copy: &self.root,
+                launch: &self.launch,
+                toolchain: &self.toolchain,
+                home: &self.root,
+                from: &self.root,
+                place: self.root.join("place"),
+                directory: self.root.join("package"),
+                package,
+                branches: true,
+                mutants: false,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn source_of(groups: &[&str], places: Vec<(usize, usize)>) -> Source {
+        Source {
+            base: 0,
+            room: 0,
+            slots: 0,
+            records: Records::default(),
+            mutants: Vec::new(),
+            groups: groups.iter().map(|name| (*name).to_owned()).collect(),
+            places,
+            of: String::new(),
+        }
+    }
+
+    /// A package that says nothing of itself has nothing to rewrite or to
+    /// furnish but the runtime, and one that Swift cannot read says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_of_nothing_is_readied_and_built() {
+        let work = Work::new("nothing", "echo '{}'", "");
+        let mut build = work.build(Package {
+            next: 5000,
+            ..Package::default()
+        });
+        assert_eq!(build.all().unwrap(), (false, Ok(b"{}\n".to_vec())));
+        assert!(build.package.targets.is_empty() && build.manifests().is_empty());
+        let hits = build.directory.join(OURS).join("Runtime/include/sc_hits.h");
+        let hits = fs::read_to_string(hits).unwrap();
+        assert!(hits.contains("SC_LOW(4095)\nSC_HIGH(4096)\n"));
+        assert_eq!(build.all().unwrap(), (true, Ok(Vec::new())));
+        // Where the runtime would go is a file.
+        fs::remove_dir_all(build.directory.join(OURS)).unwrap();
+        fs::write(build.directory.join(OURS), "").unwrap();
+        assert!(build.all().unwrap_err().contains(OURS));
+        // A name of the copy that is no text is no file of the package.
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = work.root.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        assert_eq!(build.local(&odd), None);
+        for (swift, why) in [
+            ("exit 3", "swift package: "),
+            ("echo hello", "swift package describe: "),
+        ] {
+            let work = Work::new("unread", swift, "");
+            let why_not = work.build(Package::default()).describe().unwrap_err();
+            assert!(why_not.starts_with(why), "{why_not}");
+        }
+    }
+
+    /// Only a manifest is one, whatever is beside it.
+    #[cfg(unix)]
+    #[test]
+    fn manifests_are_found_by_their_names() {
+        let work = Work::new("manifests", "echo '{}'", "");
+        let mut build = work.build(Package::default());
+        for name in ["Package.swift", "Package@swift-6.swift", "Package.resolved"] {
+            write(&build.directory.join(name), b"// one\n").unwrap();
+        }
+        write(&build.directory.join("Make.swift"), b"").unwrap();
+        let names = ["package/Package.swift", "package/Package@swift-6.swift"];
+        assert_eq!(build.manifests(), names);
+        build.describe().unwrap();
+        build.furnish().unwrap();
+        let text = fs::read_to_string(work.root.join(names[0])).unwrap();
+        assert!(text.starts_with("// one\n") && text.contains("SupercovRuntime"));
+        // It is read as the project has it, once it is written to.
+        assert_eq!(build.bytes(names[0]).unwrap(), b"// one\n");
+        // Nothing is a manifest that is a directory, though it is named so.
+        fs::create_dir(build.directory.join("Package@swift-7.swift")).unwrap();
+        assert!(build.describe().is_err());
+    }
+
+    /// What a manifest says of a target that decides what is compiled.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_s_settings_are_told_as_the_compiler_has_them() {
+        let mut work = Work::new("settings", "", "");
+        let settings = [
+            json!({ "kind": "none" }),
+            json!({ "kind": { "define": "PLAIN" } }),
+            json!({ "kind": { "define": { "_0": "LOUD" } } }),
+            json!({ "kind": { "unsafeFlags": { "_0": ["-O", "-DUNSAFE"] } } }),
+            json!({ "kind": { "interoperabilityMode": { "_0": "Cxx" } } }),
+            json!({ "kind": { "swiftLanguageMode": { "_0": "5" } } }),
+        ];
+        let words = |work: &Work| {
+            let build = work.build(Package::default());
+            let words = build.words(&settings, &BTreeSet::new(), "6");
+            words.join(" ")
+        };
+        let rest = "-D PLAIN -D LOUD -D UNSAFE -swift-version 5";
+        let common = "-D SWIFT_PACKAGE -D DEBUG";
+        assert_eq!(words(&work), format!("{common} -D Xcode {rest}"));
+        work.launch.native = true;
+        assert_eq!(words(&work), format!("{common} {rest}"));
+        work.launch.native = false;
+        work.toolchain.version = (6, 3);
+        assert_eq!(words(&work), format!("{common} {rest}"));
+        // The newest mode that the package names is what is compiled with.
+        let dumped = json!({ "swiftLanguageVersions": ["5", "6", "4.2"] });
+        let described = json!({ "targets": [{ "name": "A", "sources": [] }] });
+        let targets = work.build(Package::default()).targets(&described, &dumped);
+        assert!(targets[0].words.join(" ").ends_with("-swift-version 6"));
+    }
+
+    fn target(module: &str, kind: &str, sources: &[&str]) -> Target {
+        Target {
+            name: module.into(),
+            module: module.into(),
+            kind: kind.into(),
+            swift: true,
+            words: Vec::new(),
+            sources: sources.iter().map(|source| (*source).to_owned()).collect(),
+        }
+    }
+
+    /// The rewriter's answer is checked, and so is what it is said to have
+    /// written.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewriter_that_goes_wrong_is_an_error() {
+        // The compiler makes a rewriter that copies the answer beside it.
+        let swiftc = "while [ \"$1\" != -o ]; do shift; done\nprintf '#!/bin/sh\\n[ ! -e %s/stop ] || exit 3\\ncat %s/told > \"$2\"\\n' \"$HERE\" \"$HERE\" > \"$2\"\nchmod +x \"$2\"";
+        let mut work = Work::new("rewriter", "echo '{}'", swiftc);
+        let here = work.root.clone();
+        work.toolchain
+            .environment
+            .push(("HERE".into(), here.clone().into()));
+        let told = |text: &str| fs::write(here.join("told"), text).unwrap();
+        write(&here.join("a.swift"), b"let a = 1\n").unwrap();
+        write(&here.join("t.swift"), b"let t = 1\n").unwrap();
+        let of = |targets: Vec<Target>| Package {
+            targets,
+            ..Package::default()
+        };
+        // A target may have no source at all.
+        let measured = || {
+            vec![
+                target("None", "library", &[]),
+                target("A", "library", &["a.swift"]),
+            ]
+        };
+        told("no answer");
+        let why = work.build(of(measured())).rewrite().unwrap_err();
+        assert!(why.contains("answer.json"), "{why}");
+        fs::write(here.join("stop"), "").unwrap();
+        let why = work.build(of(measured())).rewrite().unwrap_err();
+        assert!(why.contains("rewriter"), "{why}");
+        fs::remove_file(here.join("stop")).unwrap();
+        let source = serde_json::to_value(source_of(&["s:0"], vec![(0, 9)])).unwrap();
+        let answer = json!({ "next": 9, "files": [source], "cases": [] });
+        told(&answer.to_string());
+        // It took the file's place with nothing.
+        let why = work.build(of(measured())).rewrite().unwrap_err();
+        assert!(why.contains("a.swift"), "{why}");
+        for (kind, missing) in [("library", "b.swift"), ("test", "u.swift")] {
+            let mut build = work.build(of(vec![target("B", kind, &[missing])]));
+            assert!(build.rewrite().unwrap_err().contains(missing));
+        }
+        // One that cannot be kept, or asked for.
+        write(&here.join("a.swift"), b"let a = 1\n").unwrap();
+        for (place, targets) in [
+            ("authored", measured()),
+            ("job.json", vec![target("T", "test", &["t.swift"])]),
+        ] {
+            let mut build = work.build(of(targets));
+            build.place = here.join(format!("blocked-{place}"));
+            match place {
+                "authored" => write(&build.place.join(place), b"").unwrap(),
+                _ => fs::create_dir_all(build.place.join(place)).unwrap(),
+            }
+            let why = build.rewrite().unwrap_err();
+            assert!(why.contains(place), "{place}: {why}");
+        }
+    }
+
+    /// Each build takes out something more, and there is an end to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_that_never_builds_is_given_up() {
+        let swiftc = "while [ \"$1\" != -o ]; do shift; done\nprintf '#!/bin/sh\\necho x >> %s/again; [ ! -e %s/stop ] || exit 3\\necho \"let a = 1\" > %s/a.swift; cat %s/told > \"$2\"\\n' \"$HERE\" \"$HERE\" \"$HERE\" \"$HERE\" > \"$2\"\nchmod +x \"$2\"";
+        let swift = "echo x >> $HERE/builds; at=$(wc -l < $HERE/builds)\necho \"$HERE/a.swift:1:$((at + 1)): error: no $at\"; exit 1";
+        let mut work = Work::new("never", swift, swiftc);
+        let here = work.root.clone();
+        work.toolchain
+            .environment
+            .push(("HERE".into(), here.clone().into()));
+        write(&here.join("a.swift"), b"let a = 1\n").unwrap();
+        let names = (0..60).map(|at| format!("s:{at}")).collect::<Vec<_>>();
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let source = source_of(&names, (0..60).map(|at| (at, at)).collect());
+        let source = serde_json::to_value(source).unwrap();
+        let answer = json!({ "next": 9, "files": [source], "cases": [] });
+        fs::write(here.join("told"), answer.to_string()).unwrap();
+        let package = Package {
+            targets: vec![target("A", "library", &["a.swift"])],
+            ..Package::default()
+        };
+        let mut build = work.build(package);
+        build.rewrite().unwrap();
+        assert!(build.build().unwrap().is_err());
+        let builds = fs::read_to_string(here.join("builds")).unwrap();
+        assert_eq!(builds.lines().count(), ATTEMPTS + 1);
+        assert!(build.package.refused.is_empty());
+        // And where it cannot be rewritten without what was refused.
+        fs::remove_file(here.join("builds")).unwrap();
+        fs::write(here.join("stop"), "").unwrap();
+        assert!(build.build().unwrap_err().contains("rewriter"));
+    }
+
+    /// A new copy gets what was built, and a rewritten file only where the
+    /// project's and Supercov's are both as they were.
+    #[test]
+    fn a_new_copy_gets_what_is_as_it_was() {
+        let root =
+            std::env::temp_dir().join(format!("supercov-swift-carry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (old, new) = (root.join("old"), root.join("new"));
+        let mut package = Package::default();
+        for (name, now, was) in [
+            ("same.swift", "one", "ours"),
+            ("edited.swift", "two", "ours"),
+            ("touched.swift", "one", "theirs"),
+        ] {
+            write(&new.join(name), now.as_bytes()).unwrap();
+            write(&old.join(name), was.as_bytes()).unwrap();
+            let written = Written {
+                from: digest(b"one"),
+                to: digest(b"ours"),
+            };
+            package.written.insert(name.into(), written);
+        }
+        for (place, state) in [
+            ("a", serde_json::to_vec(&package).unwrap()),
+            ("b", serde_json::to_vec(&Package::default()).unwrap()),
+            ("c", b"not one".to_vec()),
+        ] {
+            write(&old.join(STATE).join(place).join("state.json"), &state).unwrap();
+        }
+        carry(&old, &new);
+        let now = |name: &str| fs::read_to_string(new.join(name)).unwrap();
+        assert_eq!(now("same.swift"), "ours");
+        assert_eq!(now("edited.swift"), "two");
+        assert_eq!(now("touched.swift"), "one");
+        assert_eq!(packages_of(&new).len(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A command that is about no package of the copy is Swift's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_is_looked_for_upwards_and_only_in_the_copy() {
+        let work = Work::new("ready", "echo '{}'", "echo '{}'");
+        let environment = work.toolchain.environment.clone();
+        let readied = |from: &Path, words: &str| {
+            let words = words.split_whitespace();
+            let mut words = words.map(OsString::from).collect::<Vec<_>>();
+            let ready = ready(
+                &work.root.join("home"),
+                &work.root,
+                from,
+                &environment,
+                &mut words,
+                false,
+            );
+            ready.map(|built| (built.is_some(), words))
+        };
+        let inside = work.root.join("app/Sources");
+        fs::create_dir_all(&inside).unwrap();
+        for (from, words) in [
+            (&*inside, "test"),
+            (Path::new("/"), "build"),
+            (Path::new(""), "build"),
+            (&*inside, "--version"),
+        ] {
+            assert!(!readied(from, words).unwrap().0, "{from:?} {words}");
+        }
+        write(&work.root.join("app/Package.swift"), b"").unwrap();
+        let (is_built, words) = readied(&inside, "test --event-stream-output-path a").unwrap();
+        assert!(is_built);
+        assert!(words.contains(&"--skip-build".into()));
+        // Where the events are to go is not to be noted, and then nothing is
+        // to be recorded at all.
+        let evidence = evidence_in(&place_of(&work.root, "app"));
+        let note = evidence.join(format!("{}.elsewhere", std::process::id()));
+        fs::remove_file(&note).unwrap();
+        fs::create_dir_all(&note).unwrap();
+        assert!(readied(&inside, "test --event-stream-output-path a").is_err());
+        fs::remove_dir_all(&evidence).unwrap();
+        fs::write(&evidence, "").unwrap();
+        assert!(readied(&inside, "test").is_err());
     }
 }

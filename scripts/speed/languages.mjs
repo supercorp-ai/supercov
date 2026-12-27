@@ -22,6 +22,8 @@ const reports = {
   ruby: { file: 'coverage/.last_run.json', covered: /"line":\s*[1-9]/ },
   // PHPUnit's summary.
   php: { covered: /^\s*Lines:\s+[1-9]/m },
+  // coverlet's report, from its first line.
+  csharp: { covered: /<coverage line-rate="(?:1|0\.\d*[1-9])/ },
   // Istanbul's, V8's and Node's own table.
   js: { covered: /^\W*all files\s*\|\s*[1-9]/im },
   // The fifth column is the instructions covered.
@@ -38,6 +40,7 @@ const edits = {
   go: (round) => `\nfunc supercovEdited() int { return ${round} }\n`,
   ruby: (round) => `\nmodule SupercovEdited\n  def self.value\n    ${round}\n  end\nend\n`,
   php: (round) => `\nfunction supercov_edited(): int\n{\n    return ${round};\n}\n`,
+  csharp: (round) => `\nstatic class SupercovEdited\n{\n    internal static int Value() => ${round};\n}\n`,
   js: (round) => `\nfunction supercovEdited() {\n  return ${round};\n}\n`,
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
   // Exported: a compiler told to refuse unused functions does.
@@ -63,6 +66,18 @@ const simplecov = '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0
 // plain run has none.
 const pcov = (source) => `php -d extension=pcov.so -d pcov.enabled=1 -d pcov.directory=${source} vendor/bin/phpunit --colors=never --coverage-text`;
 const xdebug = 'XDEBUG_MODE=coverage php -d zend_extension=xdebug.so vendor/bin/phpunit --colors=never --coverage-text';
+
+// coverlet as `dotnet test --collect` runs it, in a project that has it or
+// gets it, and its report's first line.
+const coverlet = ({ framework, tests, ...rest }) => {
+  const test = `dotnet test ${tests} -f ${framework}`;
+  return {
+    ...rest, test,
+    native: `rm -rf coverlet-results && ${test} --collect "XPlat Code Coverage" --results-directory coverlet-results && grep -h "<coverage " coverlet-results/*/coverage.cobertura.xml`,
+    nativeSetup: `grep -q coverlet.collector ${tests} || dotnet add ${tests} package coverlet.collector --version 10.1.1`,
+    setup: `dotnet restore ${tests}`,
+  };
+};
 
 const psr7 = {
   edit: 'src/Rfc7230.php',
@@ -174,6 +189,23 @@ const projects = {
     setup: 'COMPOSER_ROOT_VERSION=1.x-dev composer update --no-interaction --no-progress --quiet',
     test: 'vendor/bin/phpunit',
   },
+  // xUnit, and NUnit in MoreLINQ.
+  'csharp-guardclauses': coverlet({
+    edit: 'src/GuardClauses/Guard.cs', framework: 'net10.0', tests: 'test/GuardClauses.UnitTests/GuardClauses.UnitTests.csproj',
+    repo: 'https://github.com/ardalis/GuardClauses', ref: 'v6.0.0',
+  }),
+  'csharp-fluentvalidation': coverlet({
+    edit: 'src/FluentValidation/Internal/MessageFormatter.cs', framework: 'net10.0', tests: 'src/FluentValidation.Tests/FluentValidation.Tests.csproj',
+    repo: 'https://github.com/FluentValidation/FluentValidation', ref: '12.2.0',
+  }),
+  'csharp-mediatr': coverlet({
+    edit: 'src/MediatR/Mediator.cs', framework: 'net10.0', tests: 'test/MediatR.Tests/MediatR.Tests.csproj',
+    repo: 'https://github.com/LuckyPennySoftware/MediatR', ref: 'v15.0.0',
+  }),
+  'csharp-morelinq': coverlet({
+    edit: 'MoreLinq/MoreEnumerable.cs', framework: 'net9.0', tests: 'MoreLinq.Test/MoreLinq.Test.csproj',
+    repo: 'https://github.com/morelinq/MoreLINQ', ref: 'v4.4.0',
+  }),
   // One project per runner: Vitest, Jest, node:test and Mocha.
   'js-ufo': {
     edit: 'src/utils.ts',
