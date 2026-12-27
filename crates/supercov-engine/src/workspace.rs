@@ -330,6 +330,45 @@ fn tree_around<'a>(workspace: &'a Path, project: &Path) -> &'a Path {
 struct Beside {
     packages: Packages,
     dependents: Dependents,
+    /// What is around the copy, where that is laid out already.
+    around: Option<LaidOut>,
+}
+
+/// What is around a run's copy before that is there. Of a run that ends first,
+/// nothing is left of it.
+#[derive(Debug)]
+struct LaidOut {
+    root: PathBuf,
+    workspace: PathBuf,
+    whole: Vec<Whole>,
+    /// The newest time of a file that was copied.
+    newest: SystemTime,
+    /// Whether the copy is there.
+    stays: bool,
+}
+
+impl LaidOut {
+    fn new(root: &Path, workspace: PathBuf, beside: &Beside) -> Self {
+        let mut operations = TimedOperations { newest: UNIX_EPOCH };
+        // fault-site: workspace.laid-out
+        let _ = fs::create_dir_all(workspace.parent().expect("workspace parent"));
+        let whole = link_repository_around(root, &workspace, beside, &mut operations);
+        Self {
+            root: root.to_owned(),
+            workspace,
+            whole,
+            newest: operations.newest,
+            stays: false,
+        }
+    }
+}
+
+impl Drop for LaidOut {
+    fn drop(&mut self) {
+        if !self.stays {
+            clear_around(&self.root, &self.workspace);
+        }
+    }
 }
 
 impl Beside {
@@ -346,6 +385,7 @@ impl Beside {
         Self {
             packages,
             dependents,
+            around: None,
         }
     }
 
@@ -355,6 +395,7 @@ impl Beside {
         Self {
             packages: Packages { tree, project },
             dependents: Dependents::default(),
+            around: None,
         }
     }
 }
@@ -1634,12 +1675,14 @@ impl Linking<'_> {
         let name = within.file_name().expect("a directory has a name");
         // fault-site: workspace.link-shared.directory
         let mut links = links.directory(name)?;
+        // fault-site: workspace.link-shared.open
+        let there = fs::OpenDirectory::at(source).map_err(|error| io_error(source, error))?;
         // fault-site: workspace.link-shared.read-dir
         for entry in sorted_entries(source).map_err(|error| io_error(source, error))? {
             let (target, name) = (entry.path(), &entry.file_name());
             let link = within.join(name);
             // fault-site: workspace.link-shared.read-link
-            let Ok(text) = fs::read_link(&target) else {
+            let Ok(text) = there.read_link(name) else {
                 if is_scope(name) {
                     self.shared(&target, &link, &mut links)?;
                 } else if name == ".bin" {
@@ -1898,7 +1941,8 @@ pub(crate) fn patiently(step: impl Fn() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// The links to the project's dependencies, made from the run's start.
+/// The links to the project's dependencies, made from the run's start, and
+/// what is around its copy.
 pub(crate) struct Dependencies(Ahead<Result<Linked, WorkspaceError>>);
 
 struct Linked {
@@ -1909,13 +1953,15 @@ struct Linked {
 
 impl Dependencies {
     /// Starts linking those of the project at `root`, a path without links,
-    /// for a run of `command` whose copy replaces `last`.
-    pub(crate) fn start(root: &Path, command: &[String], at: PathBuf, last: PathBuf) -> Self {
+    /// for a run of `command`, whose copy will be `workspace`: the last one is
+    /// there still.
+    pub(crate) fn start(root: &Path, command: &[String], at: PathBuf, workspace: PathBuf) -> Self {
         let (root, command) = (root.to_owned(), command.to_owned());
         Self(Ahead::start(at, move |at| {
             crate::fault::aside(|| {
-                let beside = Beside::of(&root, &command);
-                let own = link_dependencies(&root, &beside, Some(&last), at)?;
+                let mut beside = Beside::of(&root, &command);
+                let own = link_dependencies(&root, &beside, Some(&workspace), at)?;
+                beside.around = Some(LaidOut::new(&root, workspace, &beside));
                 Ok(Linked { beside, own })
             })
         }))
@@ -2145,11 +2191,12 @@ pub(crate) fn prepare_timed_workspace(
         &mut operations,
     )?;
     let beside = std::mem::take(&mut swapped.beside);
+    let newest = operations.newest.max(swapped.newest);
     let (workspace, left_out) = swapped.without_the_last(root)?;
     let_copy_be_scanned(&workspace);
     Ok(TimedCopy {
         workspace,
-        newest: operations.newest,
+        newest,
         left_out,
         beside,
     })
@@ -2274,6 +2321,8 @@ struct Swapped {
     left_out: BTreeMap<String, fs::Metadata>,
     /// See [`TimedCopy::beside`].
     beside: Vec<Whole>,
+    /// The newest time of a file in them, where they were copied first.
+    newest: SystemTime,
 }
 
 impl Swapped {
@@ -2381,12 +2430,22 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
         dependents
             .leave_in(&workspace)
             .map_err(|error| io_error(&workspace, error))?;
-        let beside = link_repository_around(root, &workspace, &beside, operations);
+        let (beside, newest) = match beside.around {
+            Some(mut around) => {
+                around.stays = true;
+                (std::mem::take(&mut around.whole), around.newest)
+            }
+            None => (
+                link_repository_around(root, &workspace, &beside, operations),
+                UNIX_EPOCH,
+            ),
+        };
         Ok(Swapped {
             workspace: workspace.clone(),
             replaced: moved_previous.then(|| previous.clone()),
             left_out,
             beside,
+            newest,
         })
     })();
     if !swapped {
@@ -8527,6 +8586,12 @@ mod tests {
             assert_ne!(made(&modules).0, before.0, "{site}");
             assert_eq!(laid_out(&around), right, "{site}");
         }
+        // So is one that lies in what cannot be read.
+        copy(1, "");
+        let before = made(&around.join("node_modules"));
+        copy(1, "fs.open#workspace.link-shared.open");
+        assert_ne!(made(&around.join("node_modules")).0, before.0);
+        assert_eq!(laid_out(&around), right);
         // Where that is not possible either, and for a package in place of
         // which something is that stays, it is the checkout's.
         for (fault, spoiled, linked) in [

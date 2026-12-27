@@ -19,6 +19,8 @@ pub(crate) struct Links<'a> {
     /// The project in whose store the directory is.
     root: &'a Path,
     at: PathBuf,
+    #[cfg(unix)]
+    opened: fs::OpenDirectory,
     /// The names of what was there that nothing was put at yet.
     left: BTreeSet<OsString>,
 }
@@ -36,7 +38,13 @@ impl<'a> Links<'a> {
             remove(root, &at)?;
             fs::create_dir_all(&at).map_err(|error| io_error(&at, error))?;
         }
-        Ok(Self { root, at, left })
+        Ok(Self {
+            root,
+            #[cfg(unix)]
+            opened: fs::OpenDirectory::at(&at).map_err(|error| io_error(&at, error))?,
+            at,
+            left,
+        })
     }
 
     /// The directory of links `name` in it.
@@ -47,11 +55,11 @@ impl<'a> Links<'a> {
     }
 
     /// Puts a link at `name` that says `text`.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(unix)]
     #[track_caller]
     pub(crate) fn link(&mut self, name: &OsStr, text: &Path) -> Result<(), WorkspaceError> {
-        let at = self.at.join(name);
-        if self.left.contains(name) && fs::read_link(&at).is_ok_and(|there| there == text) {
+        let there = |links: &Self| links.opened.read_link(name);
+        if self.left.contains(name) && there(self).is_ok_and(|there| there == text) {
             self.left.remove(name);
             return Ok(());
         }
@@ -200,6 +208,7 @@ mod tests {
         let unremovable = "fs.remove_file,fs.remove_dir";
         for (fault, there) in [
             ("fs.create_dir_all", "nothing"),
+            ("fs.open", "nothing"),
             ("fs.symlink", "nothing"),
             ("fs.create_dir_all@2", "nothing"),
             ("fs.read_dir", "links"),

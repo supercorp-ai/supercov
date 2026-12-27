@@ -12069,6 +12069,48 @@ fn the_links_to_what_is_installed_are_kept_and_right_in_every_run() {
     }
 }
 
+/// What is around a package's copy is laid out before the copy is made. A run
+/// that ends before it has one leaves nothing of it, for the project's own
+/// runner to find its tests in twice.
+#[cfg(unix)]
+#[test]
+fn a_run_that_ends_before_its_copy_is_there_leaves_nothing_beside_it() {
+    let (repository, project) = money_and_its_users("stopped-early");
+    let around = project.root.join(".supercov/workspaces/workspace");
+    let around = around.join(repository.root.file_name().unwrap());
+    let beside = || {
+        let mut found = Vec::new();
+        for level in [&around, &around.join("packages")] {
+            for entry in std::fs::read_dir(level).into_iter().flatten().flatten() {
+                found.push(entry.file_name().into_string().unwrap());
+            }
+        }
+        found.retain(|name| !["packages", "money", "node_modules"].contains(&&**name));
+        found
+    };
+    for (variable, value, said) in [
+        ("SUPERCOV_SOURCE_ROOTS", "nowhere", "nowhere"),
+        (
+            "SUPERCOV_TEST_FAULT",
+            "fs.rename#workspace.dependencies.place",
+            "node_modules: injected fault",
+        ),
+        (
+            "SUPERCOV_TEST_FAULT",
+            "fs.write#dependents.leave-in.write",
+            "injected fault",
+        ),
+    ] {
+        let ran = project.supercov_with(&["--", "npm", "test"], &[(variable, value)]);
+        assert_eq!(ran.code(), 1, "{value}: {}", ran.stderr());
+        contains_all(&ran.stderr(), &[said]);
+        assert!(around.join("node_modules").is_dir(), "it was laid out");
+        assert_eq!(beside(), [""; 0], "{value}");
+    }
+    project.supercov(&["--", "npm", "test"]).succeeds();
+    assert_eq!(beside(), [""; 0]);
+}
+
 /// A package entered by its build is the copy's for those that use it where
 /// the command makes that build. Where it does not, they have the one the
 /// checkout has.
