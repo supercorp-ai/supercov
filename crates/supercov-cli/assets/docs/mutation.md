@@ -1283,6 +1283,29 @@ mutant has no test-unit or Cucumber integration; on ostruct 0.6.3 (test-unit,
 shares, one a runner) every mutant the pass ran was run again by hand with
 the whole suite, with no disagreement.
 
+### C#, against Stryker.NET 5.2.0
+
+On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
+one after the other on one machine, Stryker.NET with as many tests at once as
+it was fastest with. Supercov's time is its measured run and the pass, builds
+included, the first time and then again:
+
+| Project | Mutants | Stryker.NET | Supercov, first / again |
+| --- | ---: | ---: | ---: |
+| GuardClauses (xUnit) | 225 | 81.2 s | 20.3 / 11.3 s |
+| MoreLINQ (NUnit) | 2,198 | 240.8 s | 89.9 / 70.2 s |
+| FluentValidation (xUnit) | 4,744 | 2,028.5 s | 115.6 / 105.4 s |
+| Polly.Core (xUnit) | 1,047 | 1,097.6 s | 196.5 / 178.5 s |
+| Serilog (xUnit) | 2,087 | 651.7 s | 301.1 / 287.3 s |
+
+Of the mutants both tools judged, GuardClauses' 225 and MoreLINQ's 2,091 got
+the same verdict from both, and so did 4,546 of FluentValidation's 4,553, 989
+of Polly's 990 and 1,921 of Serilog's 2,034. The others were written into the
+source, one at a time, and the project's own tests run on it: @@
+
+Where the tests of a web application cannot be set up twice in one process,
+Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
+
 ## Cost, and turning it off
 
 Mutation testing costs nothing until it is asked for:
