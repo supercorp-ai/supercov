@@ -210,13 +210,13 @@ mod tests {
 
     #[test]
     fn a_source_s_questions_are_those_of_features_and_attributes() {
-        let text = b"#if hasFeature(Macros) && compiler(>=6)\n#elseif $Typed && $\n#endif\n// hasAttribute ( main ), hasFeature, hasAttribute()\nlet a = $0\n";
+        let text = b"#if hasFeature(Macros) && compiler(>=6)\n#elseif $Typed_Throws && $\n#endif\n// hasAttribute ( main ), hasFeature, hasAttribute()\nlet a = $0\n";
         assert_eq!(
             asked_of(text),
             [
                 "hasFeature(Macros)",
                 "hasAttribute(main)",
-                "hasFeature(Typed)"
+                "hasFeature(Typed_Throws)"
             ]
         );
     }
@@ -243,6 +243,9 @@ mod tests {
         ] {
             assert_eq!(facts(mode)["languageMode"]["components"], version, "{mode}");
         }
+        let mac = BTreeSet::from(["os(macOS)"]);
+        let mac = super::facts(&mac, &toolchain, &[], &BTreeSet::new());
+        assert_eq!(mac["targetObjectFileFormats"], json!(["MachO"]));
         let facts = facts("6");
         assert_eq!(facts["targetOSs"], json!(["Linux"]));
         assert_eq!(facts["targetObjectFileFormats"], json!(["ELF"]));
@@ -250,5 +253,20 @@ mod tests {
         assert_eq!(facts["targetAtomicBitWidths"], json!([64]));
         assert_eq!(facts["targetPointerBitWidth"], 64);
         assert_eq!(facts["endianness"], "big");
+    }
+
+    /// A compiler that cannot be started answers nothing.
+    #[test]
+    fn a_question_that_is_not_answered_is_an_error() {
+        let toolchain = Toolchain {
+            environment: vec![("PATH".into(), "/nowhere".into())],
+            identity: String::new(),
+            version: (6, 2),
+            modules: Vec::new(),
+            host: "/usr".into(),
+        };
+        let place = std::env::temp_dir();
+        let why = ask(&toolchain, &place, &[], &BTreeSet::new()).unwrap_err();
+        assert!(why.starts_with("swiftc: "), "{why}");
     }
 }

@@ -15,6 +15,8 @@ extern "C" {
 
 /// Where hits go: the running test's bytes, or null while tests run in parallel.
 extern SC_OWN uint8_t *_Nullable __sc_region;
+/// The number of the mutant that is on, or 0.
+extern SC_OWN uint32_t __sc_active;
 /// The bytes of the test that the current task belongs to.
 uint8_t *_Nonnull __sc_find(void);
 
@@ -65,6 +67,9 @@ SC_INLINE uint8_t *_Nonnull __sc_here(void) {
 }
 /// Code was reached: `__sc_h0()`, `__sc_h1()` and so on, a function for each number, so that the number is part of the code.
 #include "sc_hits.h"
+/// Whether a mutant is on, or one of `count`.
+SC_INLINE bool __sc_is(intptr_t at) { return __sc_active == (uint32_t)at; }
+SC_INLINE bool __sc_some(intptr_t at, intptr_t count) { return __sc_active - (uint32_t)at < (uint32_t)count; }
 #ifdef __cplusplus
 }
 #endif

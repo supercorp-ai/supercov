@@ -26,6 +26,8 @@
 
 static uint8_t nowhere[SC_SLOTS + 1];
 SC_OWN uint8_t *__sc_region = nowhere;
+SC_OWN uint32_t __sc_active = 0;
+#define SC_MUTANT "SUPERCOV_SWIFT_MUTANT"
 static uint8_t *_Atomic blocks[SC_BLOCKS];
 static char **_Atomic labels[SC_BLOCKS];
 static pthread_mutex_t adding = PTHREAD_MUTEX_INITIALIZER;
@@ -174,6 +176,12 @@ static void install(void) { if (__sc_install) __sc_install(); }
 #endif
 
 __attribute__((constructor)) static void start(void) {
+  const char *mutant = getenv(SC_MUTANT);
+  if (mutant) {
+    // Whether its tests pass is all that is asked of it.
+    __sc_active = (uint32_t)strtoul(mutant, 0, 10);
+    return;
+  }
   // A program that is started again after the run finds nobody who waits for what it did.
   if (access(SC_FOLDER, W_OK) != 0) return;
   struct timespec now;
@@ -196,28 +204,30 @@ __attribute__((constructor)) static void start(void) {
 }
 
 #ifdef __linux__
-// A program that a test starts gets the test's name, and what it needs to report.
+// A program that a test starts gets the test's name and the mutant that is on, also where it is given none of the rest.
 typedef int spawner(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *, char *const *, char *const *);
 
 static int spawn(const char *which, pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *how, char *const *words, char *const *given) {
-  static const char mark[] = "SUPERCOV_SWIFT_TEST=";
+  static const char *const marks[2] = {"SUPERCOV_SWIFT_TEST=", SC_MUTANT "="};
   spawner *real = (spawner *)dlsym(RTLD_NEXT, which);
   int32_t test = names < 0 ? 0 : whose();
-  const char *label = test ? labels[test / SC_BLOCK][test % SC_BLOCK] : 0;
-  size_t count = 0;
+  const char *values[2] = {test ? labels[test / SC_BLOCK][test % SC_BLOCK] : 0, getenv(SC_MUTANT)};
+  size_t count = 0, used = 0;
   while (given && given[count]) count++;
-  char **all = label ? calloc(count + 2, sizeof *all) : 0, *text = label ? malloc(sizeof mark + strlen(label)) : 0;
-  int answer;
-  if (all && text) {
-    size_t used = 0;
-    strcpy(stpcpy(text, mark), label);
-    all[used++] = text;
-    for (size_t i = 0; i < count; i++) if (strncmp(given[i], mark, sizeof mark - 1) != 0) all[used++] = given[i];
-    answer = real(pid, path, actions, how, words, all);
-  } else {
-    answer = real(pid, path, actions, how, words, given);
+  char **all = values[0] || values[1] ? calloc(count + 3, sizeof *all) : 0, *texts[2] = {0, 0};
+  for (int i = 0; i < 2 && all; i++) {
+    if (!values[i]) continue;
+    texts[i] = malloc(strlen(marks[i]) + strlen(values[i]) + 1);
+    if (texts[i]) { strcpy(stpcpy(texts[i], marks[i]), values[i]); all[used++] = texts[i]; }
   }
-  free(text);
+  for (size_t i = 0; i < count && all; i++) {
+    bool ours = false;
+    for (int j = 0; j < 2; j++) ours |= texts[j] && strncmp(given[i], marks[j], strlen(marks[j])) == 0;
+    if (!ours) all[used++] = given[i];
+  }
+  int answer = real(pid, path, actions, how, words, all ? all : given);
+  free(texts[0]);
+  free(texts[1]);
   free(all);
   return answer;
 }
