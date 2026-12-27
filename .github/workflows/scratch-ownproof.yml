@@ -28,8 +28,8 @@ jobs:
         include:
           - { name: markdown-it, repo: markdown-it/markdown-it, ref: "14.1.0", setup: "npm install --no-audit --no-fund --silent", test: "npx mocha --ignore test/pathological.mjs --ignore test/cjs.js" }
           - { name: express, repo: expressjs/express, ref: "v5.1.0", setup: "npm install --no-audit --no-fund --silent && sudo sysctl -q -w net.ipv4.tcp_max_tw_buckets=0", test: "npm test" }
-          - { name: commander, repo: tj/commander.js, ref: "v12.1.0", setup: "npm ci --no-audit --no-fund --silent && npm i --silent --no-save jest", test: "npx jest" }
-          - { name: ufo, repo: unjs/ufo, ref: "v1.5.4", setup: "npx --yes pnpm@9.15.4 install --frozen-lockfile", test: "npx vitest run" }
+          - { name: commander, repo: tj/commander.js, ref: "v15.1.0", setup: "npm ci --no-audit --no-fund --silent", test: "node --test" }
+          - { name: ufo, repo: unjs/ufo, ref: "v1.6.4", setup: "corepack enable && pnpm install --frozen-lockfile", test: "npx vitest run" }
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
