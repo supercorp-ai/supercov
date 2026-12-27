@@ -15,6 +15,9 @@ use memchr::memchr;
 
 use crate::cpp_lex::{Lexed, Token, TokenKind, closing, is_of_a_word};
 
+/// What a macro reads as that catches and says what it then does.
+const CAUGHT: &[u8] = b"catch(...){}";
+
 /// What a macro's name reads as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -455,7 +458,7 @@ impl Macros {
             .iter()
             .map(|definition| self.class_of(definition));
         let classes = classes.collect::<Vec<_>>();
-        let keyword = |class: &&Class| matches!(class, Class::Word(b"try" | b"catch"));
+        let keyword = |class: &&Class| matches!(class, Class::Word(b"try" | b"catch" | CAUGHT));
         if let Some(keyword) = classes.iter().find(keyword) {
             return *keyword;
         }
@@ -506,6 +509,8 @@ impl Macros {
             [b"try"] => return Class::Word(b"try"),
             [b"else"] => return Class::Word(b"else"),
             [b"private" | b"public" | b"protected"] => return Class::Word(b"private"),
+            // With what it does when it catches.
+            [b"catch", .., b"}"] => return Class::Word(CAUGHT),
             [b"catch", ..] if function => return Class::Word(b"catch"),
             [b",", ..] if !function => return Class::Blank,
             // `int &get() REF_QUALIFIER {`
@@ -519,10 +524,43 @@ impl Macros {
             _ => {}
         }
         // A declaration. A statement begins with a word of its own.
-        if (holds(b";") || holds(b"{")) && !STATEMENTS.contains(&words[0]) {
+        if (holds(b";") || holds(b"{")) && !STATEMENTS.contains(&self.first_word(words[0])) {
             return Class::Blank;
         }
         Class::Code
+    }
+
+    /// The word that `name` begins with, whichever macros it is made of.
+    fn first_word<'d>(&'d self, mut name: &'d [u8]) -> &'d [u8] {
+        // One may name itself.
+        for _ in 0..8 {
+            let definitions = self.definitions.get(name).into_iter().flatten();
+            let mut filled = definitions.filter(|definition| !definition.tokens.is_empty());
+            let Some(definition) = filled.next() else {
+                break;
+            };
+            name = definition.text(0);
+        }
+        name
+    }
+
+    /// Whether a macro has a label for `goto`, or is given one that may:
+    /// `REPEAT(CASE)`.
+    pub(crate) fn may_hold_a_label(&self, text: &[u8]) -> bool {
+        let lexed = Lexed::of(text);
+        let labels = |definition: &Definition| {
+            let asks = [&b"?"[..], b"case", b"default", b"for"];
+            !definition.texts().any(|word| asks.contains(&word))
+                && (1..definition.tokens.len()).any(|index| {
+                    definition.text(index) == b":"
+                        && !matches!(definition.text(index - 1), b":" | b")")
+                        && definition.text(index + 1) != b":"
+                })
+        };
+        (0..lexed.tokens.len()).any(|index| {
+            let definitions = self.definitions.get(lexed.text(index));
+            definitions.is_some_and(|definitions| definitions.iter().any(labels))
+        })
     }
 
     /// Whether a macro is an operator with what it is applied to.
@@ -772,6 +810,14 @@ impl Macros {
             }
             // As something else than an access label it is no `private`.
             Class::Word(b"private") if lexed.text(index + 1) != b":" => {}
+            Class::Word(CAUGHT) => {
+                if CAUGHT.len() <= past - start {
+                    fill(&mut out[start..past], b' ');
+                    out[start..start + CAUGHT.len()].copy_from_slice(CAUGHT);
+                    whole.push((start, past));
+                }
+                return last + 1;
+            }
             Class::Word(word) if word.len() <= end - start => {
                 fill(&mut out[start..end], b' ');
                 out[start..start + word.len()].copy_from_slice(word);
@@ -1325,6 +1371,11 @@ mod tests {
             ("#define A public", Word(b"private")),
             ("#define A(x) catch (x)", Word(b"catch")),
             ("#define A catch (x)", Code),
+            ("#define A catch (...) { b(); }", Word(CAUGHT)),
+            (
+                "#define A(x) catch (T &) { b(x); } catch (...) {}",
+                Word(CAUGHT),
+            ),
             ("#define A &", Word(b"&")),
             ("#define A &&", Word(b"&")),
             ("#define A(x) &&", Code),
@@ -1369,10 +1420,13 @@ mod tests {
         let macros = macros(
             "#define DLL __declspec(dllexport)\n#define API DLL inline\n#define KEEP(x) x\n\
              #define TYPE(x) API KEEP(const x)\n#define NOTHING(x)\n#define BOTH NOTHING(1) DLL\n\
-             #define BARE NOTHING DLL\n",
+             #define BARE NOTHING DLL\n#define BEGIN do {\n#define END } while (0)\n\
+             #define ERR(x) BEGIN bad(x); return; END\n#define SELF SELF\n",
         );
         for (name, class) in [
-            (&b"DLL"[..], Class::Blank),
+            (&b"ERR"[..], Class::Code),
+            (b"SELF", Class::Code),
+            (b"DLL", Class::Blank),
             (b"API", Class::Blank),
             (b"KEEP", Class::Argument),
             (b"TYPE", Class::Argument),
@@ -1745,6 +1799,24 @@ mod tests {
         assert!(
             macros.is_a_macro(b"DONE") && macros.is_a_macro(b"MY_X") && !macros.is_a_macro(b"f")
         );
+    }
+
+    #[test]
+    fn a_macro_may_hold_a_label() {
+        let macros = macros(
+            "#define SEP(i) at_##i: if (a) goto end;\n#define TWICE(x) x(1) x(2)\n\
+             #define PICK(a) ((a) ? 1 : 2)\n#define SCOPED(a) A::B(a)\n#define FAIL() assert(0)\n",
+        );
+        for (text, expected) in [
+            ("SEP(1)", true),
+            ("TWICE(SEP);", true),
+            ("PICK(1);", false),
+            ("SCOPED(1);", false),
+            ("FAIL();", false),
+            ("other(1);", false),
+        ] {
+            assert_eq!(macros.may_hold_a_label(text.as_bytes()), expected, "{text}");
+        }
     }
 
     #[test]

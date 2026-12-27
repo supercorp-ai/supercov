@@ -37,6 +37,7 @@ mod cpp_instrumenter;
 mod cpp_lex;
 mod cpp_macros;
 mod cpp_manifest;
+pub mod cpp_natives;
 pub mod cpp_project;
 pub mod cpp_run;
 mod cpp_writer;

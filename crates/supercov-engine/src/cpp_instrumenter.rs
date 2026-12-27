@@ -25,6 +25,7 @@ use crate::coverage_analysis::PointKind;
 use crate::coverage_report::{BranchAlternativeMeta, BranchMeta, DecisionMeta, PointMeta};
 use crate::cpp_lex::{Lexed, Lines, Token, TokenKind};
 use crate::cpp_macros::{Macros, Masked};
+use crate::cpp_natives::Natives;
 use crate::cpp_writer::{
     Condition, Decision, Edit, Flow, Insertion, Next, Piece, Rank, flat, sort,
 };
@@ -468,6 +469,8 @@ struct Collector<'s> {
     calling: Vec<usize>,
     /// What is given to macros that may leave it out.
     left_out: Vec<(usize, usize)>,
+    /// Which names of the function being read are numbers or pointers.
+    natives: Option<Natives<'s>>,
     /// What is in braces that are no namespace's.
     braces: Vec<(usize, usize)>,
     /// The region each number is written in.
@@ -520,6 +523,7 @@ pub(crate) fn instrument(file: &str, source: &[u8], cpp: bool, macros: &Macros) 
         leaving,
         calling,
         left_out,
+        natives: None,
         braces,
         written: Vec::new(),
         used: BTreeSet::new(),
@@ -1002,6 +1006,12 @@ impl<'s> Collector<'s> {
 
     /// Whether a function is `constexpr`, by a macro in front of it too.
     fn is_constexpr(&self, function: Node) -> bool {
+        if function.kind() == "lambda_expression" {
+            let start = function.start_byte();
+            let body = function.child_by_field_name("body");
+            let body = body.map_or(start, |body| body.start_byte());
+            return self.macros.is_constant(&self.source[start..body]);
+        }
         let declarator = function.child_by_field_name("declarator");
         let end = self.token_at(declarator.unwrap_or(function).start_byte());
         // A `friend` and a `template <…>` are no part of the function.
@@ -1045,13 +1055,18 @@ impl<'s> Collector<'s> {
             );
             return;
         }
-        let constant = node.kind() == "function_definition" && self.is_constexpr(node);
+        let constant = self.is_constexpr(node);
         let guarded = constant || node.kind() == "lambda_expression";
         let outer = (
             std::mem::replace(&mut self.guarded, guarded),
             std::mem::replace(&mut self.constant, constant),
             std::mem::take(&mut self.switches),
         );
+        // One in another knows the names of the other.
+        let outermost = self.cpp && self.natives.is_none();
+        if outermost {
+            self.natives = Some(Natives::of(node, self.source));
+        }
         let label = self.name_of(node);
         if let Some(name) = label.as_deref().filter(|_| !constant) {
             let name = name.rsplit("::").next().unwrap_or(name).to_owned();
@@ -1077,6 +1092,9 @@ impl<'s> Collector<'s> {
             }
         }
         (self.guarded, self.constant, self.switches) = outer;
+        if outermost {
+            self.natives = None;
+        }
     }
 
     fn body(&mut self, whole: (usize, usize), label: Option<String>, body: Node) {
@@ -1198,6 +1216,12 @@ impl<'s> Collector<'s> {
             return !holds(node, &calls, &[])
                 && !within(&self.calling, node.start_byte(), node.end_byte());
         }
+        let natives = self.natives.as_ref();
+        if natives.is_some_and(|natives| {
+            natives.read(node, self.source).is_some() || natives.declares(node, self.source)
+        }) {
+            return true;
+        }
         // Any operator may be a function, and any class has constructors.
         let native = node.child_by_field_name("type");
         let native =
@@ -1247,8 +1271,9 @@ impl<'s> Collector<'s> {
         let mut region = self.regions.at(begins);
         for node in block {
             let start = node.start_byte();
-            // A macro the parser does not see may be whole statements.
-            if start > last && within(&self.leaving, last, start) {
+            // A macro the parser does not see may be whole statements, and so
+            // is what an `#else` has that is not read.
+            if start > last && self.may_hide(last, start) {
                 now.numbers.clear();
                 now.dead = false;
                 through = false;
@@ -1272,6 +1297,20 @@ impl<'s> Collector<'s> {
                     "code-in-a-macro",
                     false,
                     "the macro that is given this may leave it out of the program, so whether it ran is not observed",
+                );
+                now = after(End::Unknown, Vec::new());
+                through = false;
+                continue;
+            }
+            if now.dead
+                && node.kind() == "expression_statement"
+                && self.macros.may_hold_a_label(&self.source[start..last])
+            {
+                self.limitation(
+                    (start, last),
+                    "code-in-a-macro",
+                    false,
+                    "only a label inside this macro leads here, so whether it ran is not observed",
                 );
                 now = after(End::Unknown, Vec::new());
                 through = false;
@@ -1317,7 +1356,7 @@ impl<'s> Collector<'s> {
             now = after(end, now.numbers);
         }
         let end = holder.end_byte();
-        if last < end && within(&self.leaving, last, end) {
+        if last < end && self.may_hide(last, end) {
             return End::Unknown;
         }
         let home = self.regions.at(end - 1);
@@ -1330,6 +1369,11 @@ impl<'s> Collector<'s> {
         } else {
             End::At(now.numbers)
         }
+    }
+
+    /// Whether something between statements may run that is not read.
+    fn may_hide(&self, from: usize, to: usize) -> bool {
+        within(&self.leaving, from, to) || overlaps(&self.masked.unread, from, to)
     }
 
     /// Whether this is no statement of C++, where a function holds no other.
@@ -1501,12 +1545,25 @@ impl<'s> Collector<'s> {
     }
 
     fn caught(&mut self, clause: Node) {
-        if let Some(body) = child_of_kind(clause, "compound_statement") {
+        let body = child_of_kind(clause, "compound_statement");
+        // `CATCH_AND_LOG()` has its body in the macro.
+        if let Some(body) = body.filter(|body| self.is_written(*body)) {
             self.nested(body, Vec::new(), Vec::new());
         }
     }
 
     // Branches.
+
+    /// How `node` ends for one at `from`. If an `#if` may leave it out, other
+    /// code may be there instead, which ends as it likes.
+    fn as_seen_from(&self, from: usize, node: Node, end: End) -> End {
+        let (outer, inner) = (self.regions.at(from), self.regions.at(node.start_byte()));
+        if self.regions.holds(inner, outer) {
+            end
+        } else {
+            End::Unknown
+        }
+    }
 
     fn if_statement(&mut self, node: Node) -> End {
         let at = (node.start_byte(), node.end_byte());
@@ -1562,6 +1619,11 @@ impl<'s> Collector<'s> {
         let (second, no) = match alternative {
             Some(alternative) => self.nested(alternative, no, Vec::new()),
             None => (End::Through, no),
+        };
+        let first = self.as_seen_from(at.0, consequence, first);
+        let second = match alternative {
+            Some(alternative) => self.as_seen_from(at.0, alternative, second),
+            None => second,
         };
         if first == End::Through && second == End::Through && self.goes_through(expression) {
             return End::Through;
@@ -1674,7 +1736,10 @@ impl<'s> Collector<'s> {
             // `while (T *x = next())`: its body says that it held, and what
             // follows that it did not, if nothing else leaves the loop.
             let (_, yes) = self.nested(body, Vec::new(), Vec::new());
-            if breaks(body) || !self.together(at.0, at.1) {
+            if breaks(body)
+                || self.may_hide(body.start_byte(), body.end_byte())
+                || !self.together(at.0, at.1)
+            {
                 self.limitation(
                     at,
                     "condition-declares",
@@ -1716,13 +1781,10 @@ impl<'s> Collector<'s> {
             yes
         };
         self.nested(body, first, Vec::new());
-        if no.is_empty()
-            || breaks(body)
-            || within(&self.leaving, body.start_byte(), body.end_byte())
-        {
+        if no.is_empty() || breaks(body) || self.may_hide(body.start_byte(), body.end_byte()) {
             End::Unknown
         } else {
-            End::At(no)
+            self.as_seen_from(at.0, body, End::At(no))
         }
     }
 
@@ -2533,5 +2595,31 @@ mod tests {
             let at = memchr::memmem::find(source, name.as_bytes()).unwrap();
             assert_eq!(inside(&braces, at), expected, "{name}");
         }
+    }
+
+    /// Of each statement: its line and the numbers that say whether it ran.
+    fn statements_of(source: &str) -> Vec<(usize, Vec<u32>)> {
+        let mut macros = Macros::default();
+        macros.collect(source.as_bytes());
+        macros.classify();
+        let plan = instrument("a.cpp", source.as_bytes(), true, &macros);
+        let points = plan.points.iter();
+        let of = |point: &CppPoint| (point.meta.line, point.numbers.clone());
+        points.map(of).collect()
+    }
+
+    #[test]
+    fn what_ends_in_one_branch_of_an_if_says_nothing_of_another() {
+        let source = "void f(int a) {\nif (a == 0)\n#ifdef X\nreturn;\n#else\na = 3;\n#endif\na++;\n\
+                      while (a < 9)\n#ifdef X\na++;\n#else\nbreak;\n#endif\na--;\n}\n";
+        let statements = statements_of(source);
+        let on = |line: usize| {
+            let found = statements.iter().find(|statement| statement.0 == line);
+            found.unwrap().1.clone()
+        };
+        // The condition's two numbers are 1 and 2, the loop's 5 and 6.
+        assert_eq!(on(8).len(), 1);
+        assert!(!on(2).contains(&on(8)[0]) && !(1..3).contains(&on(8)[0]));
+        assert!(on(15).iter().all(|number| on(15).len() == 1 && *number > 5));
     }
 }
