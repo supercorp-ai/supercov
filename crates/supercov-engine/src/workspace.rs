@@ -476,7 +476,7 @@ pub(crate) fn owned_workspace_path(path: &Path) -> bool {
             .is_ok_and(|contents| contents == WORKSPACE_MARKER_CONTENTS)
 }
 
-fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
+pub(crate) fn ensure_container(root: &Path) -> Result<PathBuf, WorkspaceError> {
     let container = workspace_container(root);
     let mut created = false;
     match fs::symlink_metadata(&container) {

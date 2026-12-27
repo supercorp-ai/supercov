@@ -38,20 +38,20 @@ times out, or the process crashes. The change depends on the statement:
 
 | Statement | Change |
 | --- | --- |
-| `if` (and `elif`, `elsif`, `unless`, `else if`) | the condition inverted, each way separately (asserted if either is caught); a Rust `if let` is made not to match |
+| `if` (and `elif`, `elsif`, `elseif`, `unless`, `else if`) | the condition inverted, each way separately (asserted if either is caught); a Rust `if let` is made not to match |
 | `return x`, and a block's value in Ruby, Rust and Kotlin | returns a stand-in for nothing, without evaluating `x` |
 | a `when`, `switch`, `try`, `loop` or Kotlin `throw` a function ends on | every value it returns becomes that stand-in (skipping it would leave the function nothing to return) |
 | declaration or assignment with a value | the value becomes that stand-in, without being evaluated |
 | JSX expression | the value becomes undefined |
-| `return true`/`false`, or a declaration of `true`/`false` (JavaScript, TypeScript, Python) | the boolean becomes the other one: `false` becoming `undefined` changes nothing a truthiness check reads |
-| `return undefined` or `return None` | skipped, since returning the stand-in would be the same code |
+| `return true`/`false`, or a declaration of `true`/`false` (JavaScript, TypeScript, Python, PHP) | the boolean becomes the other one: `false` becoming `undefined` changes nothing a truthiness check reads |
+| `return undefined`, `return None` or `return null` | skipped, since returning the stand-in would be the same code |
 | `throw` in TypeScript | throws a bare `new Error()` instead: deleting a throw seldom compiles, because it usually guards the narrowing the next line relies on |
 | anything else | skipped: the statement does not run |
 
 A constructor's `super(...)` is not assessed: skipping it does not compile.
 
-The stand-in is `undefined` in JavaScript and TypeScript, `None` in Python and
-`nil` in Ruby. Go and the JVM languages replace a value after it is computed,
+The stand-in is `undefined` in JavaScript and TypeScript, `None` in Python,
+`nil` in Ruby and `null` in PHP. Go and the JVM languages replace a value after it is computed,
 as their mutation testers do: the zero value in Go, and `null`, `0` or `false`
 in Java and Kotlin. Rust has no value that fits every type, so it takes a
 different value of the same type, from the function's signature or the
@@ -239,6 +239,9 @@ Measured on four JavaScript and TypeScript projects (7,393 executed statements):
   its element type; six of its sampled changes cannot be made, because no value
   of an unknown `T` can be written.
 
+PHP has not been checked this way yet. Its questions are asked as Python's are,
+with PHPUnit's and Pest's own rules said beside them.
+
 The share is a good measure of a project; a single statement's verdict is a
 judgment worth checking before acting on it. Supercov does not run mutated code
 for this: nothing is executed, and your tests are never slowed.
@@ -247,5 +250,6 @@ for this: nothing is executed, and your tests are never slowed.
 
 Runs of any language Supercov measures: JavaScript and TypeScript, Python
 (pytest, unittest), Ruby (RSpec, Minitest, test-unit, Cucumber), Go, Rust
-(libtest, nextest, doctests), and Java and Kotlin (JUnit, TestNG); and
+(libtest, nextest, doctests), Java and Kotlin (JUnit, TestNG), and PHP
+(PHPUnit, Pest), but not C# yet; and
 `TYPESAFE_API_KEY` for `assess`. Reading a saved result needs neither.

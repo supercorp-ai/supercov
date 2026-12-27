@@ -37,6 +37,20 @@ pub struct ServedTest {
     pub attempt_id: Option<String>,
 }
 
+impl ServedTest {
+    pub(crate) fn told(&self) -> crate::coverage_report::Told<'_> {
+        crate::coverage_report::Told {
+            id: &self.test_id,
+            name: &self.name,
+            role: "test",
+            retry: Some(self.retry),
+            status: Some(&self.status),
+            expected_status: Some(&self.expected_status),
+            flaky: false,
+        }
+    }
+}
+
 /// A server's run, built from what it ran, waiting for the metadata it is
 /// published under: its id, and the runs published beside it. Each server's
 /// run is built before any is published, so every run can name the others.
