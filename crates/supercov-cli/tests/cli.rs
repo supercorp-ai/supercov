@@ -27335,6 +27335,57 @@ fn a_python_test_whose_process_ends_during_it_is_failed_and_credited() {
     contains_all(&summary, &["Passed      1", "Failed      1"]);
 }
 
+/// Half of a surrogate pair is no character, and a test's title can hold it
+/// all the same: one that says how a serializer treats such a text does. The
+/// run is recorded, with what a terminal shows of the title, and a mutation
+/// pass finds the test by it.
+#[test]
+fn a_title_that_is_no_whole_text_loses_no_run() {
+    let project = Project::empty("half-a-character");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("package.json", r#"{"type":"module"}"#);
+    project.write(
+        "src/fee.js",
+        "export const fee = (count) => count > 2 ? 0 : 5;\n",
+    );
+    project.write(
+        "test/fee.test.js",
+        "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { fee } from '../src/fee.js';\n\ntest('half \\ud83d of a pair', () => { assert.equal(fee(2), 5); assert.equal(fee(3), 0); });\n",
+    );
+    project.write("shop/__init__.py", "");
+    project.write(
+        "shop/fee.py",
+        "def fee(count):\n    return 0 if count > 2 else 5\n",
+    );
+    project.write("tests/__init__.py", "");
+    project.write(
+        "tests/test_fee.py",
+        "import unittest\n\nfrom shop.fee import fee\n\n\nclass Fee(unittest.TestCase):\n    pass\n\n\ndef test(self):\n    self.assertEqual((fee(2), fee(3)), (5, 0))\n\n\nsetattr(Fee, \"test_half_\\ud83d_of_a_pair\", test)\n",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("fixture");
+    for (command, title) in [
+        (&["node", "--test"][..], "half \u{fffd} of a pair"),
+        (
+            &[
+                "python3", "-m", "unittest", "discover", "-s", "tests", "-t", ".",
+            ],
+            "test_half_\u{fffd}_of_a_pair",
+        ),
+    ] {
+        passes_plainly(&project, command);
+        project.supercov(&[&["--"], command].concat()).succeeds();
+        let ran = project
+            .supercov(&["runs", "latest", "test", title])
+            .succeeds();
+        contains_all(&ran, &[title, "outcome passed", "/fee."]);
+        let judged = project
+            .supercov(&[&["mutants", "--"], command].concat())
+            .succeeds();
+        contains_all(&judged, &["mutation score 100.0%", "survived      0"]);
+    }
+}
+
 /// A JavaScript test can take a built-in away while the code it tests runs, or
 /// put one that throws in its place: zod's delete `Date`, `Set` and `Map` in
 /// turn, one of XState's has `Date.now` throw. Every global and every method of
