@@ -416,7 +416,7 @@ fn nothing_recorded(
         );
     }
     if packages.is_empty() {
-        return "no Swift package was built in Supercov's copy of the project, so nothing was measured, though the command passed. Supercov stands in for `swift` on the PATH: have the command start it by that name, and not by the path of one toolchain; no run was published".into();
+        return "Supercov measured no build of a Swift package or an Xcode project in its copy, though the command passed. What it says above is why, or `swift` and `xcodebuild` were not started from the PATH, where Supercov stands in for them: have the command start them by those names, and not by the path of one toolchain; no run was published".into();
     }
     if measured.sources.is_empty() {
         return "the command built a Swift package that has no source files Supercov measures; no run was published".into();
