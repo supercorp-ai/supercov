@@ -1,0 +1,1 @@
+- **Rust: the count of `vec![x; n]` is measured.** An `if` or another decision in it was taken for part of an array's length, which the compiler works out, and left unmeasured, so `supercov check` could not judge such a run.
