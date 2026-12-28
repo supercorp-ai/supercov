@@ -50,6 +50,9 @@ concurrency:
 # that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  # Cargo's own 3 tries were over in ten seconds of a lost connection to
+  # crates.io (2026-12-26); it waits up to ten seconds between more.
+  CARGO_NET_RETRY: "10"
 
 jobs:
   # Each test step has a limit of its own, about twice its slowest run:
