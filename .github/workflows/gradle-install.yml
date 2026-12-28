@@ -35,7 +35,19 @@ jobs:
           X
           echo 'package a; public class A { public static int sign(int n) { if (n < 0) { return -1; } return 1; } }' > src/main/java/a/A.java
           echo 'package a; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.*; class ATest { @Test void positive() { assertEquals(1, A.sign(5)); } }' > src/test/java/a/ATest.java
-          gradle tasks --all | grep -i supercov
-          gradle supercovTest
-          gradle supercovTest | tail -5
-          ls .supercov/runs
+          run() { gradle "$@" > out.txt 2>&1 || { cat out.txt; exit 1; }; tail -12 out.txt; }
+          echo "== build.gradle.kts"; run supercovTest; run supercovTest; ls .supercov/runs
+          echo "== settings.gradle.kts, a range"; rm -r .supercov
+          sed -i.bak '/com.supercov/d' build.gradle.kts
+          printf 'plugins { id("com.supercov") version "5.+" }\nrootProject.name = "p"\n' > settings.gradle.kts
+          run supercovTest; ls .supercov/runs
+          run supercov --args="runs latest gaps"
+          echo "== init script"; rm -r .supercov; echo 'rootProject.name = "p"' > settings.gradle.kts
+          cat > init.gradle <<'X'
+          initscript {
+              repositories { gradlePluginPortal() }
+              dependencies { classpath 'com.supercov:supercov-gradle-plugin:5.3.0' }
+          }
+          apply plugin: com.supercov.gradle.SupercovPlugin
+          X
+          run -I init.gradle supercovTest; ls .supercov/runs
