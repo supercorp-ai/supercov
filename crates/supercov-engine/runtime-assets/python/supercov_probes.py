@@ -82,7 +82,7 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 12
+PROBE_VERSION = 13
 # A context's hit array is a slot file mapped into memory. Its first bytes
 # name the context for the reader, so obligations are numbered from here.
 SLOT_HEADER = 16
@@ -154,6 +154,9 @@ class FileProbes:
         self.boolops: dict[tuple[int, int, int, int], int] = {}
         self.decision_plans: list = []
         self.boolop_groups: list = []
+        # First region byte of each decision an `if` or `while` can record in
+        # its branches.
+        self.regions: dict[int, int] = {}
         # Loops by the iterable's span: (entered k, zero k). Tries by their
         # body's first statement: (success k, [(selected k, missed k, bare)],
         # raised k). Matches by the statement's span: ([(selected k, missed k,
@@ -281,6 +284,7 @@ class FileProbes:
                     sorted(self.loop_heads.items()),
                     sorted(self.single_heads.items()),
                     sorted(self.value_decisions),
+                    sorted(self.regions.items()),
                     [sorted(probe.items()) for probe in self.mutant_probes],
                 )
             ).encode("utf-8")
@@ -366,6 +370,11 @@ class PlanIndex:
         implied: dict[int, list[int]] = {}
         for probes in self.files.values():
             probes.singles = {span: self.regions[d] for span, d in probes.singles.items()}
+            probes.regions = {
+                d: self.regions[d]
+                for d in probes.decisions.values()
+                if self.regions[d] >= 0 and d not in probes.value_decisions
+            }
             for entry, head in probes.entry_heads.items():
                 implied.setdefault(head, []).append(entry)
             for entered, head in probes.loop_heads.items():
