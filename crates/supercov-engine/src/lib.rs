@@ -47,6 +47,7 @@ pub mod cpp_project;
 pub mod cpp_run;
 mod cpp_streams;
 mod cpp_strong;
+mod cpp_tree;
 mod cpp_writer;
 mod cpp_yard;
 mod csharp_command;

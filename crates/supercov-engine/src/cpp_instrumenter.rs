@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::coverage_analysis::PointKind;
@@ -27,6 +28,7 @@ use crate::cpp_lex::{Lexed, Lines, Token, TokenKind};
 use crate::cpp_macros::{Macros, Masked};
 use crate::cpp_mutants::{CppMutant, Mutable};
 use crate::cpp_natives::Natives;
+use crate::cpp_tree::Parts as _;
 use crate::cpp_writer::{
     Condition, Decision, Edit, Flow, Insertion, Next, Piece, Rank, flat, sort,
 };
@@ -46,7 +48,7 @@ const MOST_COPIED: usize = 1024;
 const MOST_TOGETHER: usize = 6;
 
 /// A part of a file the preprocessor keeps or drops as one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CppRegion {
     /// The region around it. None for the file.
     pub(crate) outer: Option<usize>,
@@ -56,7 +58,7 @@ pub(crate) struct CppRegion {
     pub(crate) marked: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CppPoint {
     pub(crate) meta: PointMeta,
     pub(crate) region: usize,
@@ -64,13 +66,13 @@ pub(crate) struct CppPoint {
     pub(crate) numbers: Vec<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CppArm {
     pub(crate) region: usize,
     pub(crate) numbers: Vec<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CppBranch {
     pub(crate) meta: BranchMeta,
     pub(crate) region: usize,
@@ -78,7 +80,7 @@ pub(crate) struct CppBranch {
     pub(crate) arms: Vec<CppArm>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CppDecision {
     pub(crate) meta: DecisionMeta,
     pub(crate) region: usize,
@@ -89,7 +91,7 @@ pub(crate) struct CppDecision {
     pub(crate) vectors: Vec<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CppLimitation {
     pub(crate) value: serde_json::Value,
     pub(crate) region: usize,
@@ -97,7 +99,7 @@ pub(crate) struct CppLimitation {
 
 /// What there is to cover in a file, and how to write its copy. Numbers count
 /// from the file's own start.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) struct CppFile {
     pub(crate) points: Vec<CppPoint>,
     pub(crate) branches: Vec<CppBranch>,
@@ -111,6 +113,7 @@ pub(crate) struct CppFile {
     /// part of its name, and where it is.
     pub(crate) functions: Vec<((bool, String), usize, usize)>,
     /// The mutants whose switches the copy has.
+    #[serde(skip)]
     pub(crate) mutants: Vec<CppMutant>,
     /// Where each of `points` is.
     pub(crate) places: Vec<(usize, usize)>,
@@ -491,7 +494,7 @@ fn read<'t>(node: Node<'t>, enters: impl Fn(Node) -> bool) -> impl Iterator<Item
 
 /// What the grammar has in every node of its kind.
 fn part<'t>(node: Node<'t>, field: &str) -> Node<'t> {
-    let part = node.child_by_field_name(field);
+    let part = node.part(field);
     part.expect("the grammar asks for it")
 }
 
@@ -991,7 +994,7 @@ impl<'s> Collector<'s> {
             "expression_statement" => {
                 let first = node.named_child(0);
                 let call = first.filter(|first| first.kind() == "call_expression");
-                let name = call.and_then(|call| call.child_by_field_name("function"));
+                let name = call.and_then(|call| call.part("function"));
                 name.or(first)
                     .is_some_and(|name| !self.macros.is_a_macro(self.source_of(name)))
             }
@@ -1099,11 +1102,11 @@ impl<'s> Collector<'s> {
     fn is_constexpr(&self, function: Node) -> bool {
         if function.kind() == "lambda_expression" {
             let start = function.start_byte();
-            let body = function.child_by_field_name("body");
+            let body = function.part("body");
             let body = body.map_or(start, |body| body.start_byte());
             return self.macros.is_constant(&self.source[start..body]);
         }
-        let declarator = function.child_by_field_name("declarator");
+        let declarator = function.part("declarator");
         let end = self.token_at(declarator.unwrap_or(function).start_byte());
         // A `friend` and a `template <…>` are no part of the function.
         let begin = (0..end).rev().find(|index| {
@@ -1116,8 +1119,8 @@ impl<'s> Collector<'s> {
 
     /// What a function is called, `A::f`.
     fn name_of(&self, function: Node) -> Option<String> {
-        let mut at = function.child_by_field_name("declarator")?;
-        while let Some(inner) = at.child_by_field_name("declarator") {
+        let mut at = function.part("declarator")?;
+        while let Some(inner) = at.part("declarator") {
             at = inner;
         }
         let name = String::from_utf8_lossy(self.source_of(at));
@@ -1127,7 +1130,7 @@ impl<'s> Collector<'s> {
 
     fn function(&mut self, node: Node) {
         let whole = (node.start_byte(), node.end_byte());
-        let declarator = node.child_by_field_name("declarator");
+        let declarator = node.part("declarator");
         let takes = |declarator| holds(declarator, FUNCTIONS, &[]);
         if node.kind() == "function_definition" && !declarator.is_some_and(takes) {
             // `class A_MACRO B : public C {`, with what is in it.
@@ -1172,7 +1175,7 @@ impl<'s> Collector<'s> {
         let parts = children(node).into_iter().chain(initializers);
         let given = parts.filter(|child| child.kind() == "field_initializer_list");
         given.for_each(|child| self.expressions(child));
-        let body = holder.child_by_field_name("body");
+        let body = holder.part("body");
         let body = body.or_else(|| child_of_kind(holder, "compound_statement"));
         if let Some(body) = body.filter(|body| body.kind() == "compound_statement") {
             self.body(whole, label, body);
@@ -1229,7 +1232,7 @@ impl<'s> Collector<'s> {
         // `return {1, 2};` is no expression, and a name in parentheses is
         // another type to `decltype(auto)`.
         let function = statement.parent().and_then(|body| body.parent());
-        let of = function.and_then(|function| function.child_by_field_name("type"));
+        let of = function.and_then(|function| function.part("type"));
         let plain = of.is_some_and(|of| of.kind() == "primitive_type");
         let value = statement.named_child(0).filter(|value| {
             !matches!(value.kind(), "initializer_list" | "comment")
@@ -1288,7 +1291,7 @@ impl<'s> Collector<'s> {
         let mut cursor = node.walk();
         let declarators = node.children_by_field_name("declarator", &mut cursor);
         let declarators = declarators.collect::<Vec<_>>();
-        let native = node.child_by_field_name("type").is_none_or(|of| {
+        let native = node.part("type").is_none_or(|of| {
             matches!(
                 of.kind(),
                 "primitive_type" | "sized_type_specifier" | "enum_specifier"
@@ -1302,7 +1305,7 @@ impl<'s> Collector<'s> {
             // `T a(b);` and `T a(b());` are variables, or functions that take
             // a `b`.
             "function_declarator" => {
-                let given = declarator.child_by_field_name("parameters");
+                let given = declarator.part("parameters");
                 let given = given.map(statements).unwrap_or_default();
                 let names = ["type_identifier", "qualified_identifier"];
                 let called = ["type_identifier", "qualified_identifier", "template_type"];
@@ -1471,7 +1474,7 @@ impl<'s> Collector<'s> {
 
     /// Whether this is no statement of C++, where a function holds no other.
     fn is_misplaced(&self, node: Node) -> bool {
-        let typed = node.child_by_field_name("type").is_some();
+        let typed = node.part("type").is_some();
         match node.kind() {
             "template_declaration" | "namespace_definition" | "linkage_specification" => true,
             "function_definition" => self.cpp && typed,
@@ -1650,9 +1653,9 @@ impl<'s> Collector<'s> {
 
     fn if_statement(&mut self, node: Node) -> End {
         let at = (node.start_byte(), node.end_byte());
-        let clause = node.child_by_field_name("condition");
+        let clause = node.part("condition");
         let consequence = part(node, "consequence");
-        let alternative = node.child_by_field_name("alternative");
+        let alternative = node.part("alternative");
         // Where an `#if` has the `else`, what is behind it may be what the
         // `if` runs.
         let sure = alternative.is_none_or(|clause| self.together(at.0, clause.start_byte()));
@@ -1747,7 +1750,7 @@ impl<'s> Collector<'s> {
     /// The expression of a condition, none where it declares something.
     fn condition_of<'t>(&mut self, clause: Node<'t>) -> Option<Node<'t>> {
         let value = if clause.kind() == "condition_clause" {
-            if let Some(initializer) = clause.child_by_field_name("initializer") {
+            if let Some(initializer) = clause.part("initializer") {
                 self.expressions(initializer);
             }
             part(clause, "value")
@@ -1771,10 +1774,10 @@ impl<'s> Collector<'s> {
 
     fn looped(&mut self, node: Node, reached: Vec<u32>) -> End {
         let at = (node.start_byte(), node.end_byte());
-        if let Some(initializer) = node.child_by_field_name("initializer") {
+        if let Some(initializer) = node.part("initializer") {
             self.expressions(initializer);
         }
-        if let Some(update) = node.child_by_field_name("update") {
+        if let Some(update) = node.part("update") {
             self.expressions(update);
         }
         let body = part(node, "body");
@@ -1793,7 +1796,7 @@ impl<'s> Collector<'s> {
         } else {
             Vec::new()
         };
-        let clause = node.child_by_field_name("condition");
+        let clause = node.part("condition");
         let Some(clause) = clause else {
             self.limitation(
                 at,
@@ -1875,7 +1878,7 @@ impl<'s> Collector<'s> {
     fn ranged(&mut self, node: Node) {
         let at = (node.start_byte(), node.end_byte());
         for field in ["initializer", "right"] {
-            if let Some(child) = node.child_by_field_name(field) {
+            if let Some(child) = node.part(field) {
                 self.expressions(child);
             }
         }
@@ -2146,7 +2149,7 @@ impl<'s> Collector<'s> {
         // middle of it.
         let around = match clause {
             Some(clause) if !whole => {
-                let initializer = clause.child_by_field_name("initializer");
+                let initializer = clause.part("initializer");
                 let start = initializer.map_or(clause.start_byte() + 1, |init| init.end_byte());
                 (start, clause.end_byte() - 1)
             }
@@ -2294,13 +2297,13 @@ impl<'s> Collector<'s> {
     /// What a `!` in front of a decision is about: one of a single condition
     /// is part of it.
     fn negated<'t>(&self, node: Node<'t>) -> Option<Node<'t>> {
-        let operator = node.child_by_field_name("operator");
+        let operator = node.part("operator");
         let not = node.kind() == "unary_expression"
             && operator.is_some_and(|operator| self.reads(operator, &["!", "not"]));
-        let mut inner = unparenthesized(node.child_by_field_name("argument").filter(|_| not)?);
+        let mut inner = unparenthesized(node.part("argument").filter(|_| not)?);
         let negated = inner;
         while let Some(argument) = inner
-            .child_by_field_name("argument")
+            .part("argument")
             .filter(|_| inner.kind() == "unary_expression")
         {
             inner = unparenthesized(argument);
@@ -2390,14 +2393,14 @@ impl<'s> Collector<'s> {
                 }
                 "conditional_expression" => {
                     let condition = part(node, "condition");
-                    let consequence = node.child_by_field_name("consequence");
+                    let consequence = node.part("consequence");
                     if consequence.is_some() && !self.is_constant(condition) {
                         self.decide(at, "ternary", condition, None);
                     } else {
                         left.push(condition);
                     }
                     left.extend(consequence);
-                    left.extend(node.child_by_field_name("alternative"));
+                    left.extend(node.part("alternative"));
                 }
                 _ if self.connective(node).is_some() => {
                     self.decide(at, "value", node, None);
@@ -2422,7 +2425,7 @@ impl<'s> Collector<'s> {
         };
         let operator = found.operator;
         let operands = ["left", "right", "argument"].iter();
-        let operands = operands.filter_map(|field| node.child_by_field_name(field));
+        let operands = operands.filter_map(|field| node.part(field));
         let plain = operands.map(|operand| {
             let text = flat(self.source_of(operand));
             text.and_then(|text| String::from_utf8(text).ok())
@@ -2465,12 +2468,12 @@ impl<'s> Collector<'s> {
             let removable = self.is_a_statement(node) && !self.is_of_a_macro(node);
             return removable.then(|| Mutable::call(at));
         }
-        let operator = node.child_by_field_name("operator")?;
+        let operator = node.part("operator")?;
         let first = operator.start_byte() == at.0;
         let text = std::str::from_utf8(self.source_of(operator)).unwrap_or_default();
         let found = Mutable::of(node.kind(), text, first)?;
         let operands = ["left", "right", "argument"].iter();
-        let operands = operands.filter_map(|field| node.child_by_field_name(field));
+        let operands = operands.filter_map(|field| node.part(field));
         let operands = operands.collect::<Vec<_>>();
         let literal = |kinds: &[&str]| operands.iter().any(|node| kinds.contains(&node.kind()));
         // What the compiler knows is no code, and text has no numbers in it.
@@ -2504,7 +2507,7 @@ impl<'s> Collector<'s> {
     /// Whether a macro is what a call calls: what it stands for may be no
     /// expression.
     fn is_of_a_macro(&self, call: Node) -> bool {
-        let name = call.child_by_field_name("function");
+        let name = call.part("function");
         name.is_none_or(|name| {
             let name = self.source_of(name);
             self.macros.is_a_macro(name) || crate::cpp_mutants::is_a_macro(name)
@@ -2593,7 +2596,7 @@ impl<'s> Collector<'s> {
 
     /// Whether a call is a macro's that keeps the text of its arguments.
     fn is_kept(&self, call: Node) -> bool {
-        let name = call.child_by_field_name("function");
+        let name = call.part("function");
         name.is_some_and(|name| self.macros.keeps_text(self.source_of(name)))
     }
 

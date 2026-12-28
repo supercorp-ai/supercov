@@ -11,6 +11,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::cpp_lex::Lexed;
 use crate::cpp_macros::Macros;
+use crate::cpp_tree::Parts as _;
 use crate::source_units::{Item, Outline, universally_significant};
 
 /// The comments between two tokens, but for what speaks to Supercov.
@@ -45,7 +46,7 @@ fn children(node: Node) -> Vec<Node> {
 fn innermost(declarator: Node) -> Node {
     let mut at = declarator;
     loop {
-        let inner = at.child_by_field_name("declarator");
+        let inner = at.part("declarator");
         // `T &&a` and `T...a` say so of no field.
         let of_a_reference = matches!(
             at.kind(),
@@ -62,9 +63,9 @@ fn innermost(declarator: Node) -> Node {
 /// `int *, const T &`: what tells an overload from another.
 fn parameters(source: &str, list: Node) -> String {
     let one = |parameter: &Node| {
-        let declarator = parameter.child_by_field_name("declarator");
+        let declarator = parameter.part("declarator");
         let end = parameter
-            .child_by_field_name("default_value")
+            .part("default_value")
             .map_or(parameter.end_byte(), |value| value.start_byte());
         let named = declarator.map(innermost);
         let named = named.filter(|name| name.kind().ends_with("identifier"));
@@ -85,14 +86,14 @@ fn parameters(source: &str, list: Node) -> String {
 
 /// A function's name, with what it takes, and what kind it is.
 fn function<'n>(source: &str, node: Node<'n>, of_a_type: bool) -> Option<(String, &'static str)> {
-    let inner = |node: Node<'n>| node.child_by_field_name("declarator");
+    let inner = |node: Node<'n>| node.part("declarator");
     let mut declarators = std::iter::successors(inner(node), |declarator| {
         inner(*declarator).or_else(|| declarator.named_child(0))
     });
     let declarator = declarators.find(|one| one.kind() == "function_declarator")?;
     let text = |name: Node| collapsed(&source[name.byte_range()]);
     let name = inner(declarator).map_or(String::new(), text);
-    let list = declarator.child_by_field_name("parameters");
+    let list = declarator.part("parameters");
     let list = list.map_or(String::new(), |list| parameters(source, list));
     let kind = if of_a_type || name.contains("::") {
         "method"
@@ -144,7 +145,7 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
     while let Some((node, begins, of_a_type)) = left.pop() {
         let start = begins.unwrap_or(node.start_byte());
         let mut begun = None;
-        let body = node.child_by_field_name("body");
+        let body = node.part("body");
         let mut inside = of_a_type;
         let declared = match node.kind() {
             "function_definition" if !node.has_error() => function(source, node, of_a_type),
@@ -165,7 +166,7 @@ pub(crate) fn outline(source: &str, cpp: bool) -> Outline {
                     "union_specifier" => "union",
                     _ => "enum",
                 };
-                let name = node.child_by_field_name("name");
+                let name = node.part("name");
                 let name = name.map(|name| collapsed(&source[name.byte_range()]));
                 name.map(|name| (name, kind))
             }

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use memchr::memchr;
+use sha2::{Digest as _, Sha256};
 
 use crate::cpp_lex::{Lexed, Token, TokenKind, closing, is_of_a_word};
 
@@ -345,6 +346,27 @@ impl Macros {
         {
             self.definitions.entry(name).or_default().push(definition);
         }
+    }
+
+    /// Tells these macros from any others.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        let mut say = |text: &[u8]| {
+            digest.update(text.len().to_le_bytes());
+            digest.update(text);
+        };
+        for (name, definitions) in &self.definitions {
+            say(name);
+            say(&definitions.len().to_le_bytes());
+            definitions.iter().for_each(|definition| {
+                let parameters = definition.parameters.as_ref();
+                let count = parameters.map_or(0, |all| all.len() + 1);
+                say(&count.to_le_bytes());
+                parameters.into_iter().flatten().for_each(|one| say(one));
+                say(&definition.body);
+            });
+        }
+        digest.finalize().into()
     }
 
     /// Works out what each macro is, once all are known.

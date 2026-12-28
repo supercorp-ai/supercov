@@ -75,6 +75,28 @@ test)
 esac
 "#;
 
+/// What a test reached is told whole, however much of it there is: it is
+/// written 1,024 numbers at a time.
+#[test]
+fn a_test_may_reach_more_than_is_written_at_once() {
+    if !has(&MAKE) {
+        return;
+    }
+    let mut source = "int doubled(int n)\n{\n    int sum = 0;\n".to_owned();
+    source.extend((0..2500).map(|_| "    sum += n > 5 ? 2 : 1;\n"));
+    source.push_str("    return sum / 1250;\n}\n");
+    let project = project("cpp-many", &[("src/w.c", &source)]);
+    project.supercov(&["--", "make", "test"]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &[
+            "Lines      100.00% (2503/2503)",
+            "Branches   50.00% (2500/5000)",
+        ],
+    );
+}
+
 /// A build that Meson set up is set up in the copy with the same options and
 /// compiler, and one that is not there yet as Meson would.
 #[cfg(unix)]
