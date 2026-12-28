@@ -1,1 +1,0 @@
-- A JavaScript run is shorter: where the command is a Node program such as `npx mocha`, `npm test` or `node --test`, its process starts while Supercov makes the copy it runs in, and waits for it, instead of starting afterwards.

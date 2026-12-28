@@ -2371,8 +2371,8 @@ pub(crate) fn rust_runner_declaration(runner: &str) -> FrontendRunnerDeclaration
 /// Obligations in files the build never read, declined rather than counted.
 /// Returns the manifest to report against and the files it declined.
 ///
-/// A file of a crate that was built is behind a `#[cfg]` that was off, as a
-/// module for another system is: no test of this build could run it, so nothing
+/// A file of a crate that was built is behind a `#[cfg]` that was off, as the
+/// module of a feature may be: no test of this build could run it, so nothing
 /// is owed for it, as for an item left out so (`settle_cfg_gates`). What a
 /// crate that was not built has stays in the manifest, as `unmeasured`: that is
 /// what the report reads to take an obligation out of the covered/uncovered

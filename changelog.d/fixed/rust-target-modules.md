@@ -1,1 +1,0 @@
-- **Rust: a module for another system no longer stops `supercov runs check`.** A file behind a `#[cfg]` that was off, as `#[cfg(windows)] mod console;` is on Linux, left its code "unmeasured", and `check` then judged nothing. It is out of the count now, as a function behind a `#[cfg]` already was.

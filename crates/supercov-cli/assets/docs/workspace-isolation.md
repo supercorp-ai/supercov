@@ -83,7 +83,8 @@ The run prints where the synced files went, what stayed behind and what the
 command deleted, by top-level directory (`test-results/ 6`, `.next/ 2547`).
 
 The copy starts without build output: `dist/`, `build/`, `.next/` and the
-like are not copied, because they hold code that was never instrumented.
+like are not copied, because they hold code that was never instrumented. Files in
+them that git tracks are copied, as they are part of your source.
 Supercov runs the command you give it and no build of its own, so a suite that
 needs build output has the build in its command:
 

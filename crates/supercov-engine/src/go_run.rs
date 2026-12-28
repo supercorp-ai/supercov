@@ -1146,10 +1146,12 @@ pub fn run_direct_go(
         // Before anything is written: a run that cannot be read back is not a
         // run, and finding that out at publication is far better than finding
         // it out when someone asks for the report.
-        validate_frontend_report_request(&run.declaration, &run.request)
-            .map_err(|error| error.to_string())?;
+        let (valid, mut entries) = crate::threads::both(
+            || validate_frontend_report_request(&run.declaration, &run.request),
+            || run.archive_entries(),
+        );
+        valid.map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
-        let mut entries = run.archive_entries();
         // `SUPERCOV_MUTANTS=1` (as `supercov mutants` measures): the
         // mutants of every file measured, listed with the run.
         if mutants_requested() {
