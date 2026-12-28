@@ -13,11 +13,4 @@ jobs:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
       - uses: ./.github/actions/swift-toolchain
-      - uses: actions/download-artifact@v4
-        with: { name: supercov, path: bin, run-id: "52305276520", github-token: "${{ github.token }}" }
-      - run: |
-          chmod +x bin/supercov; nproc; swift --version
-          git clone -q --depth 1 -b 1.18.0 https://github.com/apple/swift-log a
-          (cd a && swift package resolve)
-          cp -R a s1; (cd s1; $PWD/../bin/supercov -- swift test | tail -2)
-          bash scripts/scratch/variants.sh
+      - run: bash scripts/scratch/interfaces.sh
