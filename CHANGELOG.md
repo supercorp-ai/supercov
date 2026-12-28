@@ -21,6 +21,7 @@
 **Fixed**
 
 - **Rust: a module of a feature that is off (`#[cfg(feature = "extra")] mod extra;`) no longer keeps `supercov runs latest check` from judging a run.** Its code is out of the count, as a function of such a feature already was, and `supercov runs latest line` says that the build did not compile it.
+- **Rust: a module that only a test compiles, through `#[path = "../src/extra.rs"]`, is measured.** Its lines read as not covered although the tests ran them.
 - **Rust: the count of `vec![x; n]` is measured.** An `if` or another decision in it was left unmeasured, so `supercov runs latest check` could not judge such a run.
 - **Dart: an enum whose constructor is written without `const` compiles under Supercov.** Every test that imported one failed to load.
 - **Dart: one mutant that changes a type the compiler infers no longer keeps the others from being run.** On riverpod it kept all 1,386.

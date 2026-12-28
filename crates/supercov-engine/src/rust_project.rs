@@ -308,8 +308,19 @@ fn push_workspace_source(path: &str, workspace: &Path, compiled: &mut BTreeSet<S
     } else {
         candidate
     };
+    // rustc writes the path as the program does: `#[path = "../src/a.rs"]` in
+    // `tests/t.rs` is `tests/../src/a.rs`, and a source is named without it.
     // A part of a `str` cut at a separator is still UTF-8: nothing is lost.
-    compiled.insert(relative.to_string_lossy().replace('\\', "/"));
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in relative.split('/') {
+        if part != ".." {
+            parts.push(part);
+        } else if parts.pop().is_none() {
+            return;
+        }
+    }
+    compiled.insert(parts.join("/"));
 }
 
 /// The files rustc compiles for the given crate roots: each root and,
@@ -2483,6 +2494,18 @@ fn integration_choice() {
         assert_eq!(
             compiled.into_iter().collect::<Vec<_>>(),
             ["src/x.rs", "src/y.rs"]
+        );
+        // A module a test includes by its path is the source it names; one
+        // outside the workspace is none.
+        let mut compiled = BTreeSet::new();
+        collect_depinfo_sources(
+            "t: tests/../src/a.rs tests\\..\\src\\b.rs /w/tests/x/../../src/c.rs ../out/d.rs\n",
+            Path::new("/w"),
+            &mut compiled,
+        );
+        assert_eq!(
+            compiled.into_iter().collect::<Vec<_>>(),
+            ["src/a.rs", "src/b.rs", "src/c.rs"]
         );
         let root = Path::new("/w");
         assert_eq!(

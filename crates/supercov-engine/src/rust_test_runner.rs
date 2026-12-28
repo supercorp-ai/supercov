@@ -5884,6 +5884,45 @@ mod tests {
         assert_eq!(empty.exit_code, 0);
         assert!(empty.request.raw_results.is_empty());
         fs::remove_dir_all(&root).ok();
+        // A test that includes that module by its path compiles it, though the
+        // library does not: what it ran counts.
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+        write(
+            "Cargo.toml",
+            "[package]\nname='fixture'\nversion='0.0.0'\nedition='2024'\n\n[features]\nextra=[]\n",
+        );
+        write("src/lib.rs", "#[cfg(feature = \"extra\")]\nmod extra;\n");
+        write(
+            "src/extra.rs",
+            "pub fn sign(value: i32) -> i32 {\n    if value > 0 { 1 } else { 0 }\n}\n",
+        );
+        write(
+            "tests/extra.rs",
+            "#[path = \"../src/extra.rs\"]\nmod extra;\n#[test]\nfn both() {\n    assert_eq!(extra::sign(2), 1);\n    assert_eq!(extra::sign(-2), 0);\n}\n",
+        );
+        let project = prepare_rust_project(&root, None).unwrap();
+        let run = run_prepared_rust_tests(
+            &project,
+            &["cargo".into(), "test".into(), "--tests".into()],
+            "rust-fixture-path",
+            "2026-08-26T00:00:00.000Z",
+            None,
+            &[],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(run.exit_code, 0);
+        let manifest = &run.request.manifest;
+        assert!(manifest.points.iter().any(|it| it.file == "src/extra.rs"));
+        assert!(manifest.unmeasured.is_empty(), "{:?}", manifest.unmeasured);
+        let report =
+            crate::frontend_protocol::analyze_frontend_results(&run.declaration, &run.request)
+                .unwrap();
+        assert_eq!(report.view.summary.lines.percentage, 100.0);
+        assert_eq!(report.view.summary.branches.percentage, 100.0);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
