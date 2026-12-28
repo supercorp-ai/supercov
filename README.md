@@ -308,7 +308,7 @@ brew install supercorp-ai/tap/supercov && supercov -- ctest --test-dir build   #
 
 A Go project needs Go and nothing else. Like any `go run` with a version suffix it resolves by module path and ignores the `go.mod` in your current directory, so it neither needs nor touches your module.
 
-PHP, .NET, Dart, Maven and Gradle projects each get Supercov from their own registry, as a small package that fetches the binary for your machine the first time it runs. In a .NET repository, `dotnet new tool-manifest && dotnet tool install supercov` keeps the version with the project, and `dotnet supercov` runs it. [The Gradle and Maven plugins](docs/supported-suites.md#gradle-and-maven-plugins) are one line in the build; Maven runs its own without any. C, C++ and Swift have no registry for command-line tools: take Homebrew above, `npx` if Node is already present, or the platform archive from the [latest release](https://github.com/supercorp-ai/supercov/releases/latest).
+PHP, .NET, Dart and Maven projects each get Supercov from their own registry, as a small package that fetches the binary for your machine the first time it runs. In a .NET repository, `dotnet new tool-manifest && dotnet tool install supercov` keeps the version with the project, and `dotnet supercov` runs it. [The Maven plugin](docs/supported-suites.md#gradle-and-maven-plugins) runs without a line in your POM; a Gradle one waits for the Plugin Portal's approval. Until then, for Gradle, and for C, C++ and Swift, which have no registry for command-line tools, take Homebrew above, `npx` if Node is already present, or the platform archive from the [latest release](https://github.com/supercorp-ai/supercov/releases/latest).
 
 For Java and Kotlin, Supercov adds the JUnit Platform launcher its measurement needs to the build file inside its own isolated workspace copy -- your `pom.xml` or `build.gradle` is never edited.
 
@@ -323,7 +323,7 @@ For Java and Kotlin, Supercov adds the JUnit Platform launcher its measurement n
 | [Ruby](https://supercov.com/docs/ruby) | Available | `gem install supercov` | `supercov -- bundle exec rspec` |
 | [Go](https://supercov.com/docs/go) | Available | nothing, `go run` fetches it | `go run github.com/supercorp-ai/supercov/cmd/supercov@latest -- go test ./...` |
 | [Java](https://supercov.com/docs/java) | Available | nothing, Maven fetches it | `mvn com.supercov:supercov-maven-plugin:test` |
-| [Kotlin](https://supercov.com/docs/kotlin) | Available | [`id("com.supercov")`](docs/supported-suites.md#gradle-and-maven-plugins) in `settings.gradle.kts` | `./gradlew supercovTest` |
+| [Kotlin](https://supercov.com/docs/kotlin) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- ./gradlew test` |
 | [PHP](https://supercov.com/docs/php) | Available | `composer require --dev supercorp-ai/supercov` | `vendor/bin/supercov -- vendor/bin/phpunit` |
 | [C#](https://supercov.com/docs/csharp) | Available | `dotnet tool install --global supercov` | `supercov -- dotnet test` |
 | [Dart and Flutter](https://supercov.com/docs/dart) | Available | `flutter pub add --dev supercov` | `dart run supercov -- flutter test` |

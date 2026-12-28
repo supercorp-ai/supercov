@@ -212,12 +212,10 @@ Maven runs its plugin from Maven Central, with nothing in the POM:
 mvn com.supercov:supercov-maven-plugin:test
 ```
 
-Gradle takes one line in `settings.gradle.kts`, and then has
-`./gradlew supercovTest`:
-[Gradle and Maven plugins](supported-suites.md#gradle-and-maven-plugins).
+More on it: [Gradle and Maven plugins](supported-suites.md#gradle-and-maven-plugins).
 
-Homebrew installs the same binary for everything else, C, C++ and Swift
-included:
+Homebrew installs the same binary for everything else, Gradle builds, C, C++
+and Swift included:
 
 ```sh
 brew install supercorp-ai/tap/supercov
