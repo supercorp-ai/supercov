@@ -594,7 +594,7 @@ const another = (of, name, tool) => { projects[`${of}-${name}`] = { ...projects[
 const pytest = '-m pytest -q -p no:cacheprovider';
 const slipcover = (source) => ({
   covered: /"percent_covered": [1-9]/,
-  native: `.venv/bin/python -m slipcover --branch --json --out slipcover.json --source ${source} ${pytest} && grep -o '"percent_covered": [1-9][0-9.]*' slipcover.json | tail -1`,
+  native: `.venv/bin/python -m slipcover --branch --json --out slipcover.json --source ${source} ${pytest} -W ignore::pytest.PytestAssertRewriteWarning && grep -o '"percent_covered": [1-9][0-9.]*' slipcover.json | tail -1`,
   nativeSetup: '.venv/bin/pip install -q slipcover==1.1.0',
 });
 another('python-click', 'slipcover', slipcover('src/click'));
@@ -607,7 +607,8 @@ const sysmon = (source) => ({
   nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
 });
 another('python-click', 'sysmon', sysmon('click'));
-another('python-jinja', 'sysmon', sysmon('jinja2'));
+another('python-h11', 'slipcover', slipcover('h11'));
+another('python-h11', 'sysmon', sysmon('h11'));
 const tarpaulin = (more) => ({
   covered: /^[1-9][\d.]*% coverage/m,
   native: `cargo tarpaulin --engine llvm --skip-clean --tests ${more}`,
@@ -620,7 +621,11 @@ const microsoft = ({ test }) => ({
 });
 another('csharp-guardclauses', 'microsoft', microsoft(projects['csharp-guardclauses']));
 another('csharp-mediatr', 'microsoft', microsoft(projects['csharp-mediatr']));
-another('csharp-fluentvalidation', 'microsoft', microsoft(projects['csharp-fluentvalidation']));
+// The one its tests bring is from before it was for Linux.
+another('csharp-fluentvalidation', 'microsoft', {
+  ...microsoft(projects['csharp-fluentvalidation']),
+  nativeSetup: 'dotnet add src/FluentValidation.Tests/FluentValidation.Tests.csproj package Microsoft.CodeCoverage --version 18.13.0',
+});
 another('jvm-kotlinpoet', 'kover', {
   covered: /<counter [^>]*covered="[1-9]/,
   native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'kover-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:koverXmlReport`,
