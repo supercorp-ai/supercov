@@ -1,0 +1,10 @@
+// Kover, Kotlin's own coverage tool, for every JVM project of a Gradle build.
+initscript {
+  repositories { gradlePluginPortal() }
+  dependencies { classpath 'org.jetbrains.kotlinx:kover-gradle-plugin:0.9.11' }
+}
+allprojects { project ->
+  project.plugins.withId('java') {
+    project.apply plugin: kotlinx.kover.gradle.plugin.KoverGradlePlugin
+  }
+}
