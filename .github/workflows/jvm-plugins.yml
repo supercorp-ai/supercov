@@ -69,6 +69,16 @@ jobs:
         name: The Gradle plugin's tests
         working-directory: packaging/jvm/gradle-plugin
         run: ./gradlew build
+      # On 2026-12-28 a build's daemon ended as it started, and only its own
+      # log, or the crash report beside it, says why.
+      - if: failure() && matrix.what == 'tests'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-daemons-${{ matrix.os }}
+          path: packaging/jvm/gradle-plugin/build/tmp/test/work/.gradle-test-kit/daemon/**/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
       - if: matrix.what == 'tests'
         name: The Maven plugin's tests
         working-directory: packaging/jvm/maven-plugin
