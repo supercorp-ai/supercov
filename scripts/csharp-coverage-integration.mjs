@@ -18,6 +18,7 @@ import { cpSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, stat
 import { tmpdir } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { assertAssessed } from './assess-with-stand-in.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -258,6 +259,12 @@ try {
   assert.match(kinds, /^integration\s+1 test\(s\)/mu);
   const runners = run(binary, ['runs', 'latest', 'runners'], project).stdout;
   for (const [runner, count] of Object.entries(TESTS)) assert.match(runners, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'mu'));
+
+  // Each statement is asked about by a test that ran it, shown by itself.
+  await assertAssessed(binary, project, environment, [
+    { test: 'Web.Tests.WebTests.Small', has: /class WebTests[^]*Task Small\(\)/u, not: /Task Closed\(\)/u },
+    { test: 'Web.Tests.WebTests.Closed', has: /\[Fact\]\n.*Task Closed\(\)[^]*ServiceUnavailable/u },
+  ]);
 
   // Every mutant tried under every framework at once: what came of each that
   // no test finds, and of how many a test does.

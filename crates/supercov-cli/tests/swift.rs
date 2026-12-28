@@ -108,13 +108,10 @@ fn a_swift_program_s_run_counts_as_a_whole() {
         &summary(&project),
         &["Lines      80.00% (4/5)", "Branches   50.00% (1/2)"],
     );
-    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
-    let said = assessed.stderr();
-    assert!(
-        said.contains("assertions are not assessed for Swift yet"),
-        "{said}"
-    );
-    assessed.exits(2);
+    // No test of a file of its own ran, so there is no assertion to ask about.
+    let asked = ["runs", "latest", "assertions", "assess", "--dry-run"];
+    let asked = project.supercov(&asked).exits(0);
+    assert!(asked.contains(": 0 executed statements"), "{asked}");
     // The report is a file of the package too, the next time.
     project.supercov(&CHECKS).succeeds();
     let again = project.supercov(&CHECKS);

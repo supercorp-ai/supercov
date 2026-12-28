@@ -87,15 +87,10 @@ fn a_program_s_run_counts_as_a_whole() {
         .json();
     let gaps = gaps["data"].to_string();
     assert!(gaps.contains("lib/w.dart"), "{gaps}");
-    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
-    assert!(
-        assessed
-            .stderr()
-            .contains("assertions are not assessed for Dart yet"),
-        "{}",
-        assessed.stderr()
-    );
-    assessed.exits(2);
+    // No test of a file of its own ran, so there is no assertion to ask about.
+    let asked = ["runs", "latest", "assertions", "assess", "--dry-run"];
+    let asked = project.supercov(&asked).exits(0);
+    assert!(asked.contains(": 0 executed statements"), "{asked}");
 }
 
 /// Two runs become one of what either reached, which is up to date for as

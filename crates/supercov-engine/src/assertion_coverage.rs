@@ -34,6 +34,7 @@ mod jvm;
 mod php;
 mod ruby;
 mod rust_source;
+mod typed;
 
 /// Statements starting on each line: their text and change (`None`: not
 /// assessed).
@@ -124,6 +125,48 @@ fn runtime(runner: &str) -> &'static str {
         "pest" => {
             "Pest, which runs tests with PHPUnit; a failed expectation or an uncaught exception or error fails the test (one it expects with toThrow or throws aside); beforeEach runs before each test; there is no timeout; a function declared to return a type that is not nullable throws a TypeError when it returns null. toBe compares with ===; toEqual compares with ==, so null equals 0, \"\" and false there."
         }
+        "xunit" => {
+            "xUnit.net; a failed assertion or an uncaught exception fails the test (one that Assert.Throws expects aside); the class's constructor runs before each test and Dispose after it; there is no timeout unless one is set; a Moq or NSubstitute mock returns null, 0, false or an empty collection unless set up."
+        }
+        "nunit" => {
+            "NUnit; a failed assertion or an uncaught exception fails the test (one that Assert.Throws expects aside); [SetUp] runs before each test and [OneTimeSetUp] once for a class; there is no timeout unless one is set; a Moq or NSubstitute mock returns null, 0, false or an empty collection unless set up."
+        }
+        "mstest" => {
+            "MSTest; a failed assertion or an uncaught exception fails the test (one it expects with Assert.ThrowsException or [ExpectedException] aside); [TestInitialize] runs before each test; there is no timeout unless one is set; a Moq or NSubstitute mock returns null, 0, false or an empty collection unless set up."
+        }
+        "dart-test" => {
+            "package:test of Dart; a failed expect or an uncaught error fails the test, one in an unawaited Future included; setUp runs before each test; a test past its timeout (default 30 s) fails; null where a type does not allow it throws a TypeError."
+        }
+        "flutter-test" => {
+            "flutter test; a failed expect or an uncaught error fails the test, and so does an error while a widget is built, laid out or painted; setUp runs before each test; testWidgets runs on a clock that only tester.pump moves; pumpAndSettle fails when frames never end."
+        }
+        "googletest" => {
+            "GoogleTest; a failed EXPECT_ or ASSERT_ or an uncaught exception fails the test, and so does a crash of its process; SetUp of the fixture runs before each test; there is no timeout; an EXPECT_CALL that is not met fails it, and a gMock mock returns 0, false or an empty value unless given an action."
+        }
+        "catch2" => {
+            "Catch2; a failed CHECK or REQUIRE or an uncaught exception fails the test case, and so does a crash of its process; the test case runs from its start for each SECTION; there is no timeout."
+        }
+        "doctest" => {
+            "doctest; a failed CHECK or REQUIRE or an uncaught exception fails the test case, and so does a crash of its process; the test case runs from its start for each SUBCASE; there is no timeout."
+        }
+        "boost-test" => {
+            "Boost.Test; a failed BOOST_CHECK, BOOST_REQUIRE or BOOST_TEST or an uncaught exception fails the test case (a BOOST_WARN does not), and so does a crash; its fixture is made anew for each; there is no timeout unless one is set."
+        }
+        "cpputest" => {
+            "CppUTest; a failed check fails the test, and so does memory it allocated and did not free, or a crash; setup of the TEST_GROUP runs before each test; there is no timeout."
+        }
+        "unity" => {
+            "Unity for C; a failed TEST_ASSERT ends and fails the test, and so does a crash of its process; setUp runs before each test; there is no timeout."
+        }
+        "ctest" | "automake" | "program" => {
+            "A test that is a program; it fails when the program exits with another code than 0 (or prints what its build file says a failure prints), is ended by a signal, or a failed assert() aborts it; an assert() compiled with NDEBUG checks nothing."
+        }
+        "xctest" => {
+            "XCTest; a failed XCTAssert or an error the test throws fails it, and so does a crash: a forced unwrap of nil, an index out of range, a failed precondition or an arithmetic overflow; setUp runs before each test; there is no timeout unless an expectation waits."
+        }
+        "swift-testing" => {
+            "Swift Testing; a failed #expect or #require or an error the test throws fails it, and so does a crash: a forced unwrap of nil, an index out of range, a failed precondition or an arithmetic overflow; the suite's init runs before each test; there is no timeout unless one is set."
+        }
         "unittest" => {
             "unittest; a failing assert* method or an uncaught exception fails the test; there is no timeout; setUp runs before each test; a Mock or MagicMock returns another mock unless given a return value."
         }
@@ -169,6 +212,11 @@ pub enum Language {
     /// Java and Kotlin, told apart by file extension.
     Jvm,
     Php,
+    CSharp,
+    Dart,
+    /// C and C++.
+    Cpp,
+    Swift,
 }
 
 impl Language {
@@ -192,6 +240,10 @@ impl Language {
             "rust" => Some(Self::Rust),
             "jvm" => Some(Self::Jvm),
             "php" => Some(Self::Php),
+            "csharp" => Some(Self::CSharp),
+            "dart" => Some(Self::Dart),
+            "cpp" => Some(Self::Cpp),
+            "swift" => Some(Self::Swift),
             _ => None,
         }
     }
@@ -201,7 +253,7 @@ impl Language {
             Self::Python | Self::Ruby => t.starts_with('#'),
             // `#[…]` is an attribute.
             Self::Php if t.starts_with('#') => !t.starts_with("#["),
-            Self::JavaScript | Self::Go | Self::Rust | Self::Jvm | Self::Php => {
+            _ => {
                 t.starts_with("//")
                     // A block comment closed before code on its own line
                     // (`/** @type {number} */ const max = read();`) leaves
@@ -225,17 +277,41 @@ impl Language {
             Self::Ruby => "nil",
             Self::Go => "the zero value",
             Self::Rust => "`Default::default()`",
-            Self::Jvm => "the default value of its type",
+            Self::Jvm | Self::CSharp => "the default value of its type",
             Self::Php => "null",
+            Self::Dart | Self::Cpp | Self::Swift => "the empty value of its type",
         }
     }
-}
 
-/// What the JVM's default value is, said after the change rather than in
-/// parentheses: asked as "the default value (null, or 0 or false for a
-/// primitive)", Jev judged a test reading a field of an object that became
-/// null would still pass (0.3-0.4, against 0.85-0.9 with the rule stated).
-const JVM_DEFAULTS: &str = "null for an object, 0 or false for a primitive";
+    /// Which value that is for which type, in the languages whose statements
+    /// are read by `typed` and for the JVM. Said after the change rather than
+    /// in parentheses: asked as "the default value (null, or 0 or false for a
+    /// primitive)", Jev judged a test reading a field of an object that became
+    /// null would still pass (0.3-0.4, against 0.85-0.9 with the rule stated).
+    fn defaults(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Jvm => "null for an object, 0 or false for a primitive",
+            Self::CSharp => {
+                "null for a class, a string, an array or a nullable type, 0 or false for a number or a bool, a struct of such values for a struct"
+            }
+            Self::Dart => {
+                "null where the type allows it, otherwise 0, false, an empty string or an empty collection"
+            }
+            Self::Cpp => {
+                "0, false, a null pointer, an empty string or container, or an object made without arguments"
+            }
+            Self::Swift => {
+                "nil where the type is optional, otherwise 0, false, an empty string or an empty collection"
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether `typed` reads it.
+    fn is_typed(self) -> bool {
+        matches!(self, Self::CSharp | Self::Dart | Self::Cpp | Self::Swift)
+    }
+}
 
 /// What separates a test's name from the groups it sits in.
 fn separator(language: Language, runner: &str) -> &'static str {
@@ -244,7 +320,9 @@ fn separator(language: Language, runner: &str) -> &'static str {
         (Language::Python, _) => "::",
         (_, "rspec") => ":",
         (_, "minitest" | "test-unit" | "junit-platform" | "ant-junit" | "testng") => "#",
-        (_, "go-test") => "/",
+        (_, "go-test" | "xctest" | "swift-testing" | "boost-test") => "/",
+        (Language::CSharp | Language::Cpp, _) => ".",
+        (Language::Dart, _) => " ",
         (_, "rustdoc") => " - ",
         _ => "::",
     }
@@ -283,6 +361,9 @@ pub struct Population {
     source_files: BTreeSet<String>,
     /// The project's Java and Kotlin files, for JVM tests and their imports.
     jvm_files: Vec<String>,
+    /// Where the tests of C#, Dart, C, C++ and Swift can have helpers from,
+    /// found when the first is asked about.
+    typed_files: std::sync::OnceLock<typed::Files>,
     /// Files read once: every request and every cache key reads the same text.
     files: std::sync::Mutex<BTreeMap<String, Option<std::sync::Arc<str>>>>,
     /// Whether a test file contains a text fragment, by (file, fragment).
@@ -530,11 +611,12 @@ pub fn population_from(
     } else {
         rust_source::Signatures::default()
     };
+    let mut codes = BTreeMap::<&str, typed::Code>::new();
     let mut statements = Vec::new();
     let mut seen = BTreeSet::new();
-    // Python and Ruby record an `elif`/`elsif`, and Go, Rust and the JVM
-    // languages may record an `else if` and PHP an `elseif`, as a decision only: its condition is
-    // taken after every statement, where no statement starts on its line.
+    // Python and Ruby record an `elif`/`elsif`, and Go, Rust, the JVM
+    // languages and those `typed` reads may record an `else if`, and PHP an
+    // `elseif`, as a decision only: its condition is taken after every statement, where no statement starts on its line.
     let executed = input
         .points
         .iter()
@@ -562,6 +644,20 @@ pub fn population_from(
         let Some(source) = sources.get(file) else {
             continue;
         };
+        if language.is_typed() {
+            let code = codes
+                .entry(file)
+                .or_insert_with(|| typed::Code::read(language, source));
+            statements.extend(code.asked(line, text, decision).map(|asked| Statement {
+                file: file.clone(),
+                line,
+                text: asked.text,
+                change: asked.change,
+                replacement: asked.replacement,
+                tests: ids,
+            }));
+            continue;
+        }
         let lines = changes
             .entry(file.clone())
             .or_insert_with(|| match language {
@@ -571,7 +667,7 @@ pub fn population_from(
                 Language::Go => go::statement_starts(source),
                 Language::Rust => rust_source::statement_starts(source),
                 Language::Jvm => jvm::statement_starts(file, source),
-                Language::Php => php::statement_starts(source),
+                _ => php::statement_starts(source),
             });
         let Some(change) = change_at(lines, line, text, language) else {
             continue;
@@ -649,6 +745,7 @@ pub fn population_from(
         ran,
         source_files,
         jvm_files,
+        typed_files: Default::default(),
         files: Default::default(),
         quotes: Default::default(),
         test_codes,
@@ -1573,7 +1670,7 @@ impl Population {
         out.join("\n")
     }
 
-    /// A Ruby, Go, Rust, JVM or PHP test's code: the file's first lines, the lines
+    /// The code of a test of any other language: the file's first lines, the lines
     /// that frame it (its class or groups, its annotations), and its body.
     fn located_test_code(&self, test: usize) -> String {
         let t = &self.tests[test];
@@ -1584,7 +1681,8 @@ impl Population {
             Language::Go => go::locate(&lines, &t.name),
             Language::Rust => rust_source::locate(&lines, &t.name),
             Language::Php => php::locate(&text, &t.name),
-            _ => jvm::locate(&lines, &t.name),
+            Language::Jvm => jvm::locate(&lines, &t.name),
+            language => typed::locate(language, &text, &t.name, &t.runner),
         };
         let fmt = |i: usize| format!("{:5} {}", i + 1, lines[i]);
         // Lines inside `/* ... */` (a license header, say) are comments too.
@@ -1751,6 +1849,12 @@ impl Population {
                         .cloned()
                 })
                 .collect(),
+            language => {
+                let tests = || self.tests.iter().map(|test| test.file.as_str());
+                self.typed_files
+                    .get_or_init(|| typed::Files::of(language, &self.root, tests()))
+                    .helpers(language, &t.file, &text())
+            }
         };
         let mut out = BTreeMap::new();
         let mut size = 0;
@@ -2015,6 +2119,9 @@ impl Population {
                     "`{line}` becomes `{r}` (the original value is still computed first)"
                 )]
             }
+            (_, Some(r)) if self.language.is_typed() => {
+                vec![format!("`{line}` becomes `{r}`")]
+            }
             _ => self.default_questions(s, line),
         };
         changes
@@ -2041,12 +2148,20 @@ impl Population {
                     }) =>
             {
                 vec![format!(
-                    "every value `{line}` returns becomes the default value of the return type instead: {JVM_DEFAULTS} (the returned expressions still run)"
+                    "every value `{line}` returns becomes the default value of the return type instead: {} (the returned expressions still run)",
+                    self.language.defaults().unwrap_or_default()
                 )]
             }
-            Change::ReturnUndefined if self.language == Language::Jvm => vec![format!(
-                "`{line}` returns the default value of its return type instead: {JVM_DEFAULTS} (its expression still runs)"
-            )],
+            Change::ReturnUndefined if let Some(defaults) = self.language.defaults() => {
+                let kind = if self.language.nothing().contains("default") {
+                    "default"
+                } else {
+                    "empty"
+                };
+                vec![format!(
+                    "`{line}` returns the {kind} value of its return type instead: {defaults} (its expression still runs)"
+                )]
+            }
             Change::ReturnUndefined if matches!(self.language, Language::Ruby | Language::Rust) => {
                 let nothing = match self.language {
                     Language::Rust
@@ -2071,10 +2186,12 @@ impl Population {
             Change::ValueUndefined if self.language == Language::Go => vec![format!(
                 "`{line}`: after it runs, the variables it assigns hold the zero value of their type instead"
             )],
-            Change::ValueUndefined if self.language == Language::Jvm => vec![format!(
-                "`{line}`: after it runs, the variable it assigns holds {} instead: {JVM_DEFAULTS}",
-                self.language.nothing()
-            )],
+            Change::ValueUndefined if let Some(defaults) = self.language.defaults() => {
+                vec![format!(
+                    "`{line}`: after it runs, the variable it assigns holds {} instead: {defaults}",
+                    self.language.nothing()
+                )]
+            }
             Change::ValueUndefined if matches!(self.language, Language::Ruby | Language::Rust) => {
                 let nothing = self.language.nothing();
                 vec![match split_initializer(line) {
@@ -2158,6 +2275,13 @@ impl Population {
                     _ => format!("`{line}` is deleted (it never runs)"),
                 }]
             }
+            // The value of an arrow, or the only thing in a body of Swift.
+            Change::ExpressionUndefined if let Some(defaults) = self.language.defaults() => {
+                vec![format!(
+                    "`{line}` is not evaluated, so nothing it does happens (no call it makes, no value it stores), and if the body it is in gives a value, that is {} instead: {defaults}",
+                    self.language.nothing()
+                )]
+            }
             Change::ExpressionUndefined => vec![format!(
                 "the expression `{line}` evaluates to undefined instead (it is not evaluated)"
             )],
@@ -2165,6 +2289,7 @@ impl Population {
             Change::BareError => vec![format!(
                 "`{line}` throws `new Error()` instead: execution still stops here, but the error has no message and is not its own type"
             )],
+            Change::Invert if self.language == Language::Swift => typed::swift_inversions(line),
             Change::Invert => {
                 let c = match self.language {
                     Language::Python => python_condition(line),
@@ -2173,7 +2298,8 @@ impl Population {
                     Language::Go => go::condition(line),
                     Language::Rust => rust_source::condition(line),
                     Language::Jvm => jvm::condition(line),
-                    Language::Php => php::condition(line),
+                    // In parentheses, as the others have it.
+                    _ => php::condition(line),
                 };
                 // A pattern match (`if let`) can be made to fail, not to
                 // succeed: its bindings would have no value.
@@ -2534,7 +2660,8 @@ fn definitions(lines: &[&str], language: Language) -> Vec<(String, usize, usize)
                     None
                 }
             }
-            _ => None,
+            Language::JavaScript | Language::Python => None,
+            language => typed::definition(language, line),
         };
         let Some(name) = name.filter(|n| !n.is_empty()) else {
             continue;
@@ -2887,6 +3014,20 @@ mod tests {
             ("unittest", "unittest"),
             ("phpunit", "PHPUnit"),
             ("pest", "Pest"),
+            ("xunit", "xUnit.net"),
+            ("nunit", "NUnit"),
+            ("mstest", "MSTest"),
+            ("dart-test", "package:test"),
+            ("flutter-test", "flutter test"),
+            ("googletest", "GoogleTest"),
+            ("catch2", "Catch2"),
+            ("doctest", "doctest"),
+            ("boost-test", "Boost.Test"),
+            ("cpputest", "CppUTest"),
+            ("unity", "Unity"),
+            ("program", "A test that is a program"),
+            ("xctest", "XCTest"),
+            ("swift-testing", "Swift Testing"),
         ] {
             assert!(
                 runtime(runner).starts_with(first),
@@ -2895,8 +3036,20 @@ mod tests {
             );
         }
         assert!(!runtime("no-such-runner").is_empty());
-        let languages = ["javascript", "python", "ruby", "go", "rust", "jvm", "php"]
-            .map(|name| Language::from_manifest(name).unwrap());
+        let languages = [
+            "javascript",
+            "python",
+            "ruby",
+            "go",
+            "rust",
+            "jvm",
+            "php",
+            "csharp",
+            "dart",
+            "cpp",
+            "swift",
+        ]
+        .map(|name| Language::from_manifest(name).unwrap());
         assert_eq!(Language::from_manifest("cobol"), None);
         assert_eq!(
             languages.map(Language::nothing),
@@ -2908,9 +3061,25 @@ mod tests {
                 "`Default::default()`",
                 "the default value of its type",
                 "null",
+                "the default value of its type",
+                "the empty value of its type",
+                "the empty value of its type",
+                "the empty value of its type",
             ]
         );
-        let [javascript, python, ruby, go, rust, jvm, php] = languages;
+        let [
+            javascript,
+            python,
+            ruby,
+            go,
+            rust,
+            jvm,
+            php,
+            csharp,
+            dart,
+            cpp,
+            swift,
+        ] = languages;
         assert_eq!(
             [
                 separator(javascript, "jest"),
@@ -2922,8 +3091,15 @@ mod tests {
                 separator(rust, "rustdoc"),
                 separator(rust, "rust-libtest"),
                 separator(php, "phpunit"),
+                separator(csharp, "xunit"),
+                separator(dart, "dart-test"),
+                separator(cpp, "googletest"),
+                separator(cpp, "boost-test"),
+                separator(swift, "xctest"),
             ],
-            [" > ", "::", ":", "#", "#", "/", " - ", "::", "::"]
+            [
+                " > ", "::", ":", "#", "#", "/", " - ", "::", "::", ".", " ", ".", "/", "/",
+            ]
         );
     }
 
@@ -2992,6 +3168,43 @@ mod tests {
         );
         assert!(
             asked[1][0].contains("(it is the value the enclosing block produces)"),
+            "{asked:#?}"
+        );
+
+        let csharp = "class A {\n  int F(int x) {\n    var y = G(x);\n    if (y > 1) { return y; }\n    foreach (var z in y) {\n      Go(z);\n    }\n    return 0;\n  }\n  int H() => G(1);\n}\n";
+        let asked = questions_of(
+            "src/A.cs",
+            csharp,
+            &[
+                (3, "var y = G(x);"),
+                (4, "if (y > 1) { return y; }"),
+                (5, "foreach (var z in y) {"),
+                (8, "return 0;"),
+                (10, "G(1)"),
+            ],
+            Language::CSharp,
+        );
+        assert!(
+            asked[0][0].contains("the variable it assigns holds the default value of its type instead: null for a class"),
+            "{asked:#?}"
+        );
+        assert!(asked[1][0].contains("the condition `y > 1` is true"));
+        assert_eq!(asked[1].len(), 2);
+        assert!(asked[2][0].contains("is deleted, all 3 lines of it (lines 5 to 7)"));
+        assert!(asked[3][0].contains("`return 0;` becomes `return 1;`"));
+        assert!(asked[4][0].contains("`G(1)` is not evaluated"));
+
+        let swift =
+            "func f(x: Int?) -> Int {\n    guard let x else { return g() }\n    return x\n}\n";
+        let asked = questions_of(
+            "Sources/a.swift",
+            swift,
+            &[(2, "guard let x else { return g() }"), (3, "return x")],
+            Language::Swift,
+        );
+        assert_eq!(asked[0].len(), 1, "{asked:#?}");
+        assert!(
+            asked[1][0].contains("returns the empty value of its return type instead: nil where"),
             "{asked:#?}"
         );
 

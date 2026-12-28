@@ -62,7 +62,7 @@ enum Branch {
     End,
 }
 
-enum Text {
+pub(crate) enum Text {
     Comment,
     String,
 }
@@ -77,7 +77,7 @@ fn run(bytes: &[u8], at: usize, of: u8) -> usize {
 }
 
 /// Where the comment, the string or the character that begins at `at` ends.
-fn text(bytes: &[u8], at: usize) -> Option<(Text, usize)> {
+pub(crate) fn text(bytes: &[u8], at: usize) -> Option<(Text, usize)> {
     match (bytes[at], bytes.get(at + 1)) {
         (b'/', Some(b'/')) => Some((Text::Comment, line_end(bytes, at))),
         (b'/', Some(b'*')) => {

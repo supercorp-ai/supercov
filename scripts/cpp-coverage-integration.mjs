@@ -16,6 +16,7 @@ import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, w
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { assertAssessed } from './assess-with-stand-in.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -165,6 +166,12 @@ try {
     assert.deepEqual(outcomes(project), { passed: count, failed: 0, skipped: 0 });
     assertScenarios(project, framework);
     assert.match(supercov(project, ['runs', 'latest', 'runners']).stdout, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'u'));
+
+    // Each statement is asked about by a test that ran it, shown by itself.
+    await assertAssessed(binary, project, environment, [
+      { test: named('positive'), has: /SCENARIO_TEST\(positive\)/u, not: /SCENARIO_TEST\((?:total|larger)\)/u },
+      { test: named('total'), has: /SCENARIO_TEST\(total\)/u, not: /SCENARIO_TEST\((?:larger|word)\)/u },
+    ]);
 
     assertMutants(project, ctest, live);
 
