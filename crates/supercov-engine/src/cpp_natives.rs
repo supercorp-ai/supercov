@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 use tree_sitter::Node;
 
+use crate::cpp_tree::{Parts as _, number_of};
+
 /// What the language itself does the arithmetic of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Native {
@@ -60,7 +62,7 @@ const DECLARATORS: &[&str] = &[
 /// A declarator and those in it, each in the one before.
 fn parts_of(declarator: Node<'_>) -> Vec<Node<'_>> {
     fn inner<'t>(declarator: &Node<'t>) -> Option<Node<'t>> {
-        let inner = declarator.child_by_field_name("declarator");
+        let inner = declarator.part("declarator");
         inner.or_else(|| {
             let mut children = named(Some(*declarator)).into_iter();
             children.find(|child| child.kind() != "type_qualifier")
@@ -71,7 +73,7 @@ fn parts_of(declarator: Node<'_>) -> Vec<Node<'_>> {
 
 /// The part of a node that the grammar calls `name`.
 fn part<'t>(node: Option<Node<'t>>, name: &str) -> Option<Node<'t>> {
-    node.and_then(|node| node.child_by_field_name(name))
+    node.and_then(|node| node.part(name))
 }
 
 /// What the author wrote there.
@@ -88,13 +90,13 @@ fn is_a_number(node: Node, source: &[u8]) -> bool {
     match node.kind() {
         // `unsigned my_type` is a mistake, or a macro's.
         "sized_type_specifier" => {
-            let named = node.child_by_field_name("type");
+            let named = node.part("type");
             named.is_none_or(|named| named.kind() == "primitive_type")
         }
         "primitive_type" => source_of(node, source) != "void",
         "qualified_identifier" => {
-            let name = said(node.child_by_field_name("name"), source);
-            said(node.child_by_field_name("scope"), source) == "std"
+            let name = said(node.part("name"), source);
+            said(node.part("scope"), source) == "std"
                 && (name.ends_with("_t") && (name.contains("int") || name.contains("size"))
                     || name == "ptrdiff_t"
                     || NUMBERS.contains(&name))
@@ -106,18 +108,40 @@ fn is_a_number(node: Node, source: &[u8]) -> bool {
 impl<'s> Natives<'s> {
     pub(crate) fn of(function: Node, source: &'s [u8]) -> Self {
         let mut natives = Self::default();
-        let mut left = children(function);
-        while let Some(node) = left.pop() {
-            let mut cursor = node.walk();
-            if node.kind() != "function_definition"
-                && let Some(of) = node.child_by_field_name("type")
+        let typed = number_of(function, "type");
+        let mut cursor = function.walk();
+        // Each node around the one at the cursor, and whether its type was met.
+        // What the function itself returns is of no name in it.
+        let mut around = vec![(function, true)];
+        let mut below = cursor.goto_first_child();
+        while below {
+            let node = cursor.node();
+            if let Some((of, met @ false)) = around.last_mut()
+                && cursor.field_id().map(u16::from) == typed
             {
-                let number = is_a_number(of, source);
-                for declarator in node.children_by_field_name("declarator", &mut cursor) {
-                    natives.declare(declarator, number, source);
+                *met = true;
+                // In whichever order they are read: a name that is not always
+                // of the same kind is of none.
+                if of.kind() != "function_definition" {
+                    let number = is_a_number(node, source);
+                    let mut within = of.walk();
+                    for declarator in of.children_by_field_name("declarator", &mut within) {
+                        natives.declare(declarator, number, source);
+                    }
                 }
             }
-            left.extend(children(node));
+            if cursor.goto_first_child() {
+                around.push((node, false));
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                around.pop();
+                cursor.goto_parent();
+                below = !around.is_empty();
+                if !below {
+                    break;
+                }
+            }
         }
         natives
     }
@@ -159,7 +183,7 @@ impl<'s> Natives<'s> {
     pub(crate) fn read(&self, node: Node, source: &[u8]) -> Option<Native> {
         use Native::{Number, Numbers, Pointer};
         let field = |name: &str| {
-            let node = node.child_by_field_name(name);
+            let node = node.part(name);
             node.and_then(|node| self.read(node, source))
         };
         let all = || {
@@ -181,10 +205,7 @@ impl<'s> Natives<'s> {
             "binary_expression" => match (field("left")?, field("right")?) {
                 (Number, Number) => Some(Number),
                 (Number, pointer) | (pointer, Number)
-                    if matches!(
-                        said(node.child_by_field_name("operator"), source),
-                        "+" | "-"
-                    ) =>
+                    if matches!(said(node.part("operator"), source), "+" | "-") =>
                 {
                     Some(pointer)
                 }
@@ -196,7 +217,7 @@ impl<'s> Natives<'s> {
                 field("alternative")
             }
             "pointer_expression" => {
-                let operator = said(node.child_by_field_name("operator"), source);
+                let operator = said(node.part("operator"), source);
                 match (operator, field("argument")) {
                     ("*", Some(Numbers)) => Some(Number),
                     ("&", Some(Number)) => Some(Numbers),
@@ -206,7 +227,7 @@ impl<'s> Natives<'s> {
             }
             "subscript_expression" => {
                 // The grammar of C knows of one alone.
-                let known = match node.child_by_field_name("indices") {
+                let known = match node.part("indices") {
                     Some(list) => {
                         let mut within = named(Some(list)).into_iter();
                         within.all(|node| self.read(node, source).is_some())
@@ -217,7 +238,7 @@ impl<'s> Natives<'s> {
             }
             "cast_expression" => {
                 field("value")?;
-                Self::cast(node.child_by_field_name("type"), source)
+                Self::cast(node.part("type"), source)
             }
             "call_expression" => {
                 let mut given = named(part(Some(node), "arguments")).into_iter();
@@ -244,7 +265,7 @@ impl<'s> Natives<'s> {
         match part(of, "declarator") {
             None => number.then_some(Native::Number),
             Some(declarator) if declarator.kind() == "abstract_pointer_declarator" => {
-                let deeper = declarator.child_by_field_name("declarator").is_some();
+                let deeper = declarator.part("declarator").is_some();
                 Some(if number && !deeper {
                     Native::Numbers
                 } else {
@@ -265,7 +286,7 @@ impl<'s> Natives<'s> {
             let made = !number && has("array_declarator") && !has("pointer_declarator");
             let name = parts.last().map_or("", |name| source_of(*name, source));
             let known = self.0.get(name).is_some_and(Option::is_some);
-            let value = declarator.child_by_field_name("value");
+            let value = declarator.part("value");
             known
                 && !made
                 && !has("reference_declarator")
@@ -349,7 +370,7 @@ mod tests {
         let bytes = source.as_bytes();
         let natives = Natives::of(function, bytes);
         let mut asked = 0;
-        for node in children(function.child_by_field_name("body").unwrap()) {
+        for node in children(function.part("body").unwrap()) {
             let before = node.prev_named_sibling();
             let expected = match before.map_or("", |before| source_of(before, bytes)) {
                 "yes;" => true,
@@ -376,7 +397,7 @@ mod tests {
         let tree = parser.parse(source, None).unwrap();
         let function = tree.root_node().child(0).unwrap();
         let natives = Natives::of(function, source);
-        let body = named(function.child_by_field_name("body"));
+        let body = named(function.part("body"));
         let read = body
             .into_iter()
             .map(|node| natives.read(node, source).is_some());
