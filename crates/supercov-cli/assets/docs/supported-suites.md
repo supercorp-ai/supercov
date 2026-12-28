@@ -985,9 +985,6 @@ npx supercov -- ./mvnw verify
 
 ### Gradle and Maven plugins
 
-> The Gradle plugin waits for the Gradle Plugin Portal's approval. Until it is
-> there, `npx supercov -- ./gradlew test` does the same.
-
 One line adds Supercov to a build, and nothing else has to be installed. The
 first task that needs the binary downloads it, checks it against the SHA-256
 the plugin carries, and keeps it for every later build on the machine. The

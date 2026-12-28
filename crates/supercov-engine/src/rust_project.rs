@@ -2497,10 +2497,13 @@ fn integration_choice() {
         );
         // A module a test includes by its path is the source it names; one
         // outside the workspace is none.
+        let root = if cfg!(windows) { "C:/w" } else { "/w" };
         let mut compiled = BTreeSet::new();
         collect_depinfo_sources(
-            "t: tests/../src/a.rs tests\\..\\src\\b.rs /w/tests/x/../../src/c.rs ../out/d.rs\n",
-            Path::new("/w"),
+            &format!(
+                "t: tests/../src/a.rs tests\\..\\src\\b.rs {root}/tests/x/../../src/c.rs ../out/d.rs\n"
+            ),
+            Path::new(root),
             &mut compiled,
         );
         assert_eq!(
