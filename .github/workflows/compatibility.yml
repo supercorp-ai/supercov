@@ -1,45 +1,13 @@
 name: Compatibility
 on:
   push:
-    branches: [scratch/asserts]
+    branches: [scratch/rewriter]
 jobs:
-  binary:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v5
-        with: { ref: feat/assertions-four-languages }
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with: { name: binary, path: target/release/supercov }
-  field:
-    needs: binary
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [csharp, dart, cpp, swift]
+  time:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    container: ${{ matrix.language == 'swift' && 'swift:6.4.3' || '' }}
+    container: swift:6.4.3
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/checkout@v5
-        with: { ref: feat/assertions-four-languages, path: own }
       - uses: actions/setup-node@v5
         with: { node-version: 24 }
-      - if: matrix.language == 'php'
-        uses: shivammathur/setup-php@v2
-        with: { php-version: "8.4", coverage: none }
-      - if: matrix.language == 'csharp'
-        uses: actions/setup-dotnet@v5
-        with: { dotnet-version: "8.0.x\n9.0.x\n10.0.x" }
-      - if: matrix.language == 'dart'
-        uses: subosito/flutter-action@v2
-        with: { channel: stable }
-      - if: matrix.language == 'swift'
-        run: apt-get update -q && apt-get install -yq libsqlite3-dev zlib1g-dev
-      - uses: actions/download-artifact@v5
-        with: { name: binary, path: bin }
-      - run: bash scratch/asserts.sh scratch/${{ matrix.language }}.txt
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: "asserts-${{ matrix.language }}", path: field-out }
+      - run: bash scratch/rewriter.sh
