@@ -13,10 +13,10 @@ handed a slot: a small file mapped into memory, one byte per obligation and
 a region per decision. A probe is a byte store into the current context's
 slot. The kernel owns those pages, so what a process observed outlives the
 process however it ends -- `os._exit`, SIGTERM, SIGKILL -- and the reader
-collects whatever no harvest reached. A harvest turns set bytes into records
-on the evidence transport and clears them; it runs when a phase ends, at a
-test's first assertion and at exit. A slot no thread or task holds any more
-is harvested once more and handed to the next context: a mapping is never
+collects whatever no harvest reached. A harvest records a slot's set bytes on
+the evidence transport; it runs at a test's first assertion, once no thread
+or task holds the slot any more -- when its phase ends, usually -- and at
+exit. The slot is then cleared for the next context: a mapping is never
 unmapped while the process measures, because unmapping dirty shared pages
 flushes them synchronously (3 ms on macOS, per phase).
 
@@ -96,9 +96,10 @@ SHARED_SLOT_SUFFIX = ".shm"
 # Imported with the first slot: an interpreter that never runs measured code
 # never maps one.
 _posixshmem = None if sys.platform == "darwin" else False
-# Records of one harvest are chunked under the transport's record bound: a
-# run is two numbers.
-HARVEST_CHUNK = 40000
+# A harvest records a slot by blocks of this many bytes, up to a chunk of
+# places and blocks to a record: under the transport's bound uncompressed.
+HARVEST_BLOCK = 1024
+HARVEST_CHUNK = 4096
 
 _monitoring = getattr(sys, "monitoring", None)  # 3.12+: only the unprobed-module detector uses it
 
@@ -522,8 +523,8 @@ class Runtime:
         self.regions = index.regions
         self.slot_header = supercov_probes.SLOT_HEADER
         self.slot_bytes = index.slot_bytes
-        # What a harvest stores over a run of set bytes.
-        self.slot_zeros = memoryview(bytes(index.slot_bytes))
+        # What a harvest stores over a block of a free slot.
+        self.slot_zeros = memoryview(bytes(HARVEST_BLOCK))
         self.slot_tag = bytes.fromhex(index.digest[:16])
         self.pow3 = [3**i for i in range(index.max_width + 1)]
         self.live_slots: list = []
@@ -774,8 +775,8 @@ class Runtime:
         """Enter a test phase (or background when `identity` is None).
 
         Allocates a process-local context id, records the identity it stands
-        for, harvests the slot of the phase it leaves, and hands the new phase
-        a slot of its own.
+        for, hands the new phase a slot of its own, and harvests that of the
+        phase it leaves, unless something started there still holds it.
         """
         began = time.perf_counter() if TIMING else 0.0
         try:
@@ -804,14 +805,9 @@ class Runtime:
                     b'{"at":%d,"ctx":%d,"phase":%s,"retry":%d,"t":"phase","test":%s,"worker":%s}'
                     % (_now_ms(), context, text(stored["phase"]), stored["retry"], text(stored["test"]), text(stored["worker"]))
                 )
-            leaving = self.hits_var.get()
-            if isinstance(leaving, _LazyHits):
-                leaving = leaving.resolved
-            if isinstance(leaving, _Hits):
-                self._harvest(leaving)
+            # Usually the last reference to the slot of the phase it leaves,
+            # which is harvested and free again below.
             self.hits_var.set(self._new_hits(context))
-            # Usually the last reference: the slot is free again below.
-            del leaving
             self._reclaim()
             self.context.set(context)
             self._flush_values()
@@ -1337,14 +1333,13 @@ class Runtime:
 
     def _reclaim(self) -> None:
         """Free every slot nothing but this list holds any more -- no
-        context, thread or suspended task -- after reading what was written
-        into it since its last harvest."""
+        context, thread or suspended task -- after recording what it holds."""
         live = self.live_slots
         index = 0
         while index < len(live):
             if self._holders(live, index) <= self.free_refs:
                 slot = live.pop(index)
-                self._harvest(slot)
+                self._harvest(slot, free=True)
                 self.free_slots.append(slot)
             else:
                 index += 1
@@ -1375,46 +1370,41 @@ class Runtime:
         except Exception:  # noqa: BLE001 - never break the child
             pass
 
-    def _harvest(self, slot: _Hits) -> None:
-        """Hand what a slot holds to the transport, clearing it as it goes.
+    def _harvest(self, slot: _Hits, free: bool = False) -> None:
+        """Hand what a slot holds to the transport, and clear one that is
+        `free`: that nothing else holds, so that nothing stores into it here.
 
-        A record names the slot's set bytes as runs -- first byte, length --
-        and the reader turns each byte into its obligation or vector through
-        the layout, exactly as it reads a slot a killed process left behind.
-        `find` walks the slot in C, a run at a time: the statements of a
-        block set neighbouring bytes, so a phase's hundreds of hits are a few
-        dozen runs, and nothing here is paid per hit.
+        A record is the slot's blocks with a set byte in them, each after its
+        place, compressed; the reader turns each byte into its obligation or
+        vector through the layout, exactly as it reads a slot a killed
+        process left behind. Every step is C's, and none is paid per hit.
 
-        A run is cleared by one slice store. Every byte in it was set when
-        its end was found, and only a harvest ever writes a zero, so a probe
-        storing into the run meanwhile stores what the run already recorded.
+        A slot something holds keeps its bytes. They are recorded again when
+        it is free, for the same context, which says nothing new: clearing
+        them here could clear what another thread stored since the copy.
         """
         if STUB == "harvest":
             return
         began = time.perf_counter() if TIMING else 0.0
         find = slot.find
-        if find(b"\x01", self.slot_header) == -1:
+        index = find(b"\x01", self.slot_header)
+        if index == -1:
             return
-        zeros = self.slot_zeros
-        end = self.slot_bytes
-        runs: list = []
+        parts: list = []
+        while index != -1:
+            stop = index + HARVEST_BLOCK
+            block = slot[index:stop]
+            if free:
+                slot[index:stop] = self.slot_zeros[: len(block)]
+            parts.append(index.to_bytes(4, "little"))
+            parts.append(block)
+            index = find(b"\x01", stop)
         with self.lock:
-            index = find(b"\x01", self.slot_header)
-            while index != -1:
-                stop = find(b"\x00", index)
-                if stop == -1:
-                    stop = end
-                slot[index:stop] = zeros[: stop - index]
-                runs.append(index)
-                runs.append(stop - index)
-                index = find(b"\x01", stop)
-            if runs and not self.closed:
+            if not self.closed:
                 self._ensure_process_output()
-                prefix = b'{"ctx":%d,"r":[' % slot.context
-                for start in range(0, len(runs), HARVEST_CHUNK):
-                    self._write_payload(
-                        prefix + ",".join(map(str, runs[start : start + HARVEST_CHUNK])).encode("ascii") + b'],"t":"runs"}'
-                    )
+                context = slot.context.to_bytes(8, "little")
+                for start in range(0, len(parts), HARVEST_CHUNK):
+                    self._write_payload(b"\0" + context + zlib.compress(b"".join(parts[start : start + HARVEST_CHUNK]), 1))
         if TIMING:
             _timing["harvest"][0] += 1
             _timing["harvest"][1] += time.perf_counter() - began

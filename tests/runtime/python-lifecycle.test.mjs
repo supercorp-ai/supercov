@@ -228,7 +228,8 @@ copied.run(lambda: runtime.hits_var.get().__setitem__(HIT, 1))
 runtime.assertion()
 with open(runtime.output_path, "rb") as stream:
     written = stream.read()
-print(json.dumps({"hit": written.find(b'"t":"runs"'), "assertion": written.find(b'"t":"assert"')}))
+context = runtime.context.get()
+print(json.dumps({"hit": written.find(b"\\0" + context.to_bytes(8, "little") + b"\\x78\\x01"), "assertion": written.find(b'"t":"assert"')}))
 `);
   assert.ok(result.hit >= 0 && result.hit < result.assertion, JSON.stringify(result));
 });
