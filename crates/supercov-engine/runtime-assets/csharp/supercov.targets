@@ -23,14 +23,19 @@
   <!--
     Its place among the references is the last, whether the build found it itself or not: a build that finds them in another
     order compiles again. It does not find one that another program holds open, as a scanner on Windows holds a file that was
-    just written. The project then had no library beside it, and was compiled again by the next run.
+    just written. The project then had no library beside it, and was compiled again by the next run. The compiler could not
+    open it either, so the build waits, for half a minute at the most, until it can be copied. One held for longer is left out.
   -->
   <Target Name="_SupercovReference" AfterTargets="ResolveAssemblyReferences" Condition="'$(_Supercov)' == 'true'">
     <ItemGroup>
       <_SupercovReference Include="@(ReferencePath)" Condition="'%(Filename)' == 'Supercov.Runtime'" />
       <_SupercovCopied Include="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)' == 'Supercov.Runtime'" />
     </ItemGroup>
-    <ItemGroup Condition="'@(_SupercovReference)' == ''">
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)Supercov.Runtime.dll" DestinationFolder="$(IntermediateOutputPath)supercov" Retries="120" RetryDelayMilliseconds="250" ContinueOnError="true" Condition="'@(_SupercovReference)' == ''">
+      <Output TaskParameter="CopiedFiles" ItemName="_SupercovReadable" />
+    </Copy>
+    <ItemGroup Condition="'@(_SupercovReadable)' != ''">
+      <FileWrites Include="@(_SupercovReadable)" />
       <_SupercovReference Include="$(MSBuildThisFileDirectory)Supercov.Runtime.dll" CopyLocal="true" ReferenceSourceTarget="ResolveAssemblyReference" OriginalItemSpec="Supercov.Runtime" FusionName="Supercov.Runtime, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null" />
       <ReferenceCopyLocalPaths Include="@(_SupercovReference)" Condition="'@(_SupercovCopied)' == ''" />
     </ItemGroup>
