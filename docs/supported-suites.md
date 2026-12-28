@@ -1376,7 +1376,8 @@ own command there. Your `Package.swift` stays as it is, nothing has to be
 installed, and no line moves: a failure and a crash name the lines you wrote.
 The copy keeps what it built, so the next run compiles only what you changed.
 The first run also builds the tool that writes the probes, once for each Swift
-you use.
+you use. For that it keeps about 1 MB in your cache directory (`~/.cache/supercov`,
+or `~/Library/Caches/supercov` on a Mac), which you can delete at any time.
 
 A test is credited with what it ran and what the tasks it started ran, its
 `setUp`, `init` and `tearDown` included. Each argument of a parameterized test

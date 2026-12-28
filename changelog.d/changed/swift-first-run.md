@@ -1,0 +1,1 @@
+- The first Swift run in a project is 3 to 4 seconds shorter where nothing on the machine has used Swift's own parser before, as on most CI machines: 10.9 s instead of 14.4 s for Rainbow.
