@@ -504,7 +504,8 @@ test('what a test records in a row is what each record alone would be', async t 
       seed = (seed * 1103515245 + 12345) % 2147483648;
       return Math.floor(seed / 65536) % below;
     };
-    const files = ['one', 'two'].map((key) => runtime.registerProbeV2({
+    // Many, as each is listed once in a test, by the first of its records.
+    const files = Array.from({ length: 9 }, (_, key) => runtime.registerProbeV2({
       key: `lanes-${key}`, points: 400, pointAliases: [3, 1, 7, 1], decisionWidths: [1, 2, 6, 7], decisionAliases: [1, 0], selectionPoints: [5, 1],
     }));
     let time = 1000;
@@ -513,7 +514,7 @@ test('what a test records in a row is what each record alone would be', async t 
     const step = (scope, depth) => {
       for (let steps = 1 + random(20); steps > 0; steps--) {
         if (random(4) === 0) time += 1;
-        const file = files[random(2)];
+        const file = files[random(files.length)];
         if (open.lane === open.lane) ways += 1;
         switch (random(depth > 2 ? 7 : 10)) {
           // A place the module does not have, a vector its decision cannot

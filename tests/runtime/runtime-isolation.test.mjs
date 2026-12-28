@@ -71,6 +71,22 @@ test("work an earlier test left running does not carry its phase into the next t
   assert.deepEqual(recorded.late, [null], "an earlier test's phase is not");
 });
 
+test("the first probe of a module is of the phase its process is in", () => {
+  const recorded = run(`
+    const [one, two, three] = ["one", "two", "three"].map((key) => runtime.registerProbeV2({ key, points: 2, pointAliases: [], decisionWidths: [1] }));
+    runtime.activateCoverageScope(scope("a"));
+    runtime.resetCoverage("a");
+    one.hit(0);
+    one.hit(1);
+    two.hit(0);
+    // Set as a runner's own process sets it, with no word to the runtime.
+    globalThis.__SUPERCOV_PHASE_ID__ = "later";
+    three.end(0, 2, 1);
+    console.log(JSON.stringify(testSnapshot(runtime).events.map((event) => [event.id, event.phaseId ?? null])));
+  `);
+  assert.deepEqual(recorded, [["~pone.0", null], ["~pone.1", null], ["~ptwo.0", null], ["~dthree.0", "later"]]);
+});
+
 test("recording survives a test that removes Buffer", () => {
   // axios's toFormData test sets `globalThis.Buffer = undefined` to check it
   // copes; the runtime and the evidence journal read Buffer inside that test.
