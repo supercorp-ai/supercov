@@ -5,8 +5,10 @@ name: Coverage against each language's own tool
 # SPEED_NATIVE=1): cargo-llvm-cov, coverage.py (pytest-cov, branch), go test
 # -coverprofile, SimpleCov (branch), JaCoCo, PCOV and Xdebug (lines), coverlet,
 # gcov with gcovr, Clang's own coverage, Dart's and Swift's own, and for JavaScript each runner's
-# own (V8's in Vitest and Node, Istanbul's in Jest and nyc). Supercov is built
-# from the ref the run is dispatched on.
+# own (V8's in Vitest and Node, Istanbul's in Jest and nyc). A project named for
+# a tool is measured by that one instead: SlipCover, coverage.py on
+# sys.monitoring, tarpaulin, Microsoft's collector, Kover. Supercov is built from
+# the ref the run is dispatched on.
 
 on:
   pull_request:
@@ -122,11 +124,11 @@ jobs:
       - if: startsWith(matrix.project, 'rust-')
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov${{ endsWith(matrix.project, '-tarpaulin') && ',cargo-tarpaulin' || '' }}
       - if: startsWith(matrix.project, 'python-')
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ endsWith(matrix.project, '-sysmon') && '3.14' || '3.12' }}
       - if: startsWith(matrix.project, 'go-')
         uses: actions/setup-go@v6
         with:

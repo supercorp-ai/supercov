@@ -587,6 +587,55 @@ const projects = {
   },
 };
 
+// The other tools that a language's users choose, each on a project that is
+// here with the usual one already. `covered` shows that it measured, where it
+// says so in its own way.
+const another = (of, name, tool) => { projects[`${of}-${name}`] = { ...projects[of], ...tool }; };
+const pytest = '-m pytest -q -p no:cacheprovider';
+const slipcover = (source) => ({
+  covered: /"percent_covered": [1-9]/,
+  native: `.venv/bin/python -m slipcover --branch --json --out slipcover.json --source ${source} ${pytest} && grep -o '"percent_covered": [1-9][0-9.]*' slipcover.json | tail -1`,
+  nativeSetup: '.venv/bin/pip install -q slipcover==1.1.0',
+});
+another('python-click', 'slipcover', slipcover('src/click'));
+another('python-jinja', 'slipcover', slipcover('src/jinja2'));
+another('python-rich', 'slipcover', slipcover('rich'));
+// What coverage.py does with branches from Python 3.14 on, which the workflow
+// gives these.
+const sysmon = (source) => ({
+  native: `COVERAGE_CORE=sysmon .venv/bin/python ${pytest} --cov=${source} --cov-branch`,
+  nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
+});
+another('python-click', 'sysmon', sysmon('click'));
+another('python-jinja', 'sysmon', sysmon('jinja2'));
+const tarpaulin = (more) => ({
+  covered: /^[1-9][\d.]*% coverage/m,
+  native: `cargo tarpaulin --engine llvm --skip-clean --tests ${more}`,
+});
+another('rust-semver', 'tarpaulin', tarpaulin(''));
+another('rust-url', 'tarpaulin', tarpaulin('--package url'));
+const microsoft = ({ test }) => ({
+  native: `rm -rf own-results && ${test} --collect "Code Coverage;Format=cobertura" --results-directory own-results && grep -rh --include='*.xml' "<coverage " own-results`,
+  nativeSetup: undefined,
+});
+another('csharp-guardclauses', 'microsoft', microsoft(projects['csharp-guardclauses']));
+another('csharp-mediatr', 'microsoft', microsoft(projects['csharp-mediatr']));
+another('csharp-fluentvalidation', 'microsoft', microsoft(projects['csharp-fluentvalidation']));
+another('jvm-kotlinpoet', 'kover', {
+  covered: /<counter [^>]*covered="[1-9]/,
+  native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'kover-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:koverXmlReport`,
+  nativeReport: 'kotlinpoet/build/reports/kover/report.xml',
+});
+another('js-ufo', 'istanbul', {
+  native: 'npx vitest run --coverage --coverage.provider=istanbul --coverage.reporter=text',
+  nativeSetup: 'pnpm add -D @vitest/coverage-istanbul@$(node -p "require(\'vitest/package.json\').version")',
+});
+another('js-commander-jest', 'v8', { native: 'npx jest --coverage --coverageProvider=v8 --coverageReporters=text' });
+// SimpleCov as it is without being asked for branches.
+const lines = { nativeSetup: simplecov.replace(' { enable_coverage :branch }', '') };
+another('ruby-rack', 'lines', lines);
+another('ruby-liquid', 'lines', lines);
+
 // The workflow asks which projects there are.
 if (process.argv[2] === '--projects') {
   console.log(Object.keys(projects).join('\n'));
@@ -704,7 +753,7 @@ function measure(variant, round, kind) {
     if (file) rmSync(file, { force: true });
     const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
     const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
-    assert.match(written, report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
+    assert.match(written, project.covered ?? report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
     record({ project: name, variant, round, kind, seconds, status });
     return;
   }
