@@ -13,19 +13,15 @@ for i in 0 1 2 3 4 5 6 7 8; do
   run plain $t
   run slipcover $slip
   run default $sc -- $t
+  run no-detector env SUPERCOV_PYTHON_STUB=detector $sc -- $t
+  run no-harvest env SUPERCOV_PYTHON_STUB=harvest $sc -- $t
   run lines $sc --metric lines -- $t
-  run lines-branches $sc --metric lines --metric branches -- $t
-  run no-mutants env SUPERCOV_MUTANTS=0 $sc -- $t
 done
 for n in "${!all[@]}"; do echo "$n: $(printf '%s\n' ${all[$n]} | sort -n | sed -n 5p) ms of ${all[$n]}"; done
-p='.venv/bin/python -m cProfile -o /tmp/prof -m pytest -q -p no:cacheprovider'
-$sc -- $p > /tmp/out 2>&1 || tail /tmp/out
-.venv/bin/python - <<'PY'
-import pstats
-s=pstats.Stats('/tmp/prof')
-rows=[(v[2],v[3],v[1],k) for k,v in s.stats.items()]
-print('total', sum(r[0] for r in rows))
-for t,c,n,k in sorted(rows,key=lambda r:-r[0])[:30]: print(f'{t:.3f} {c:.3f} {n:>8} {k[0][-45:]}:{k[1]} {k[2]}')
-print('--- ours')
-for t,c,n,k in sorted((r for r in rows if 'supercov' in r[3][0]),key=lambda r:-r[0])[:40]: print(f'{t:.3f} {c:.3f} {n:>8} {k[0][-30:]}:{k[1]} {k[2]}')
-PY
+SUPERCOV_PYTHON_TIMING=1 $sc -- $t 2>&1 | grep -v passed | tail -8
+sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+sudo apt-get install -y -qq linux-tools-common linux-tools-$(uname -r) > /dev/null 2>&1 || true
+perf record -q -F 2000 -g -o /tmp/p.plain -- $t > /dev/null 2>&1 || echo "no perf"
+$sc -- perf record -q -F 2000 -g -o /tmp/p.sc -- $t > /dev/null 2>&1 || true
+perf record -q -F 2000 -g -o /tmp/p.slip -- $slip > /dev/null 2>&1 || true
+for x in plain sc slip; do echo "--- perf $x"; perf report -i /tmp/p.$x --no-children -g none --percent-limit 0.4 -F sample,overhead,symbol 2>/dev/null | grep -v '^#' | grep . | head -45; done
