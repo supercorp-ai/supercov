@@ -1768,8 +1768,6 @@ fn build_from_evidence(
     let names = OrderedNames::new(&names);
     let vectors = Ordered::new(&vectors);
 
-    let mut raw_results = Vec::new();
-    let mut observed_runners = BTreeSet::new();
     let mut identities_by_attempt =
         BTreeMap::<(String, String, usize), Vec<(&Identity, &Observations)>>::new();
     for (identity, observations) in &per_identity {
@@ -1782,36 +1780,29 @@ fn build_from_evidence(
             .or_default()
             .push((identity, observations));
     }
-    // Each phase's snapshot stands alone: built side by side, taken in the
-    // order below, and any error raised where the phase is reached.
-    let phases_observed = per_identity.iter().collect::<Vec<_>>();
-    let mut snapshots = phases_observed
-        .iter()
-        .map(|(identity, _)| *identity)
-        .zip(crate::threads::parallel_map(
-            &phases_observed,
-            |(identity, observations)| {
-                snapshot(&names, &vectors, observations, &phase_id(run_id, identity))
-            },
-        ))
-        .collect::<BTreeMap<_, _>>();
-    let mut take = |identity: &Identity| {
-        snapshots
-            .remove(identity)
-            .expect("each phase's snapshot is taken once")
+    let see = |identity: &Identity, observations: &Observations| {
+        snapshot(&names, &vectors, observations, &phase_id(run_id, identity))
     };
-    outcomes
+    let observed_runners = outcomes
+        .keys()
+        .map(|attempt| runners.get(attempt).expect("an outcome names its runner"))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    // Each attempt's result stands alone: they are built side by side.
+    let attempts = outcomes
         .into_iter()
-        .for_each(|((worker, test, retry), mut outcomes)| {
-            let runner = runners
-                .get(&(worker.clone(), test.clone(), retry))
-                .expect("an outcome names its runner")
-                .clone();
-            let attempt_identities = identities_by_attempt
-                .remove(&(worker.clone(), test.clone(), retry))
-                .unwrap_or_default();
-            observed_runners.insert(runner.clone());
-            outcomes.sort_by_key(|(phase, _, _)| match phase.as_str() {
+        .map(|(attempt, outcomes)| {
+            let identities = identities_by_attempt.remove(&attempt).unwrap_or_default();
+            (attempt, outcomes, identities)
+        })
+        .collect::<Vec<_>>();
+    let mut raw_results =
+        crate::threads::parallel_map(&attempts, |(attempt, outcomes, attempt_identities)| {
+            let (worker, test, retry) = attempt;
+            let retry = *retry;
+            let runner = &runners[attempt];
+            let mut ordered = outcomes.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|(phase, _, _)| match phase.as_str() {
                 "setup" => 0,
                 "call" => 1,
                 _ => 2,
@@ -1819,7 +1810,7 @@ fn build_from_evidence(
             let mut phases = Vec::new();
             let mut runtime = Vec::new();
             let mut observed_phases = BTreeSet::new();
-            outcomes
+            ordered
                 .iter()
                 .enumerate()
                 .for_each(|(position, (phase_name, outcome, xfail))| {
@@ -1833,7 +1824,7 @@ fn build_from_evidence(
                     let observed = attempt_identities
                         .iter()
                         .find(|(candidate, _)| candidate.phase == phase_name.as_str())
-                        .map(|(observed, _)| take(observed));
+                        .map(|(identity, observations)| see(identity, observations));
                     // What was observed of the phase names it.
                     let id = observed
                         .as_ref()
@@ -1864,7 +1855,7 @@ fn build_from_evidence(
                     // What the test recorded before its first assertion is that
                     // assertion's evidence, linked when the phase passed outright:
                     // a failed, skipped or expected-to-fail phase witnessed nothing.
-                    if let Some((identity, _)) = attempt_identities
+                    if let Some((identity, observations)) = attempt_identities
                         .iter()
                         .find(|(candidate, _)| candidate.phase == "assertion")
                     {
@@ -1889,12 +1880,12 @@ fn build_from_evidence(
                             error: None,
                         });
                         // Its hits are part of its call phase's, read above.
-                        runtime.push(take(identity));
+                        runtime.push(see(identity, observations));
                     }
                 });
             // A phase the runtime entered but the runner never reported (the worker
             // died inside it) is a failed phase with its evidence kept.
-            for (identity, _) in attempt_identities {
+            for (identity, observations) in attempt_identities {
                 if !observed_phases.contains(&identity.phase) {
                     let id = phase_id(run_id, identity);
                     phases.push(CoveragePhase {
@@ -1912,30 +1903,30 @@ fn build_from_evidence(
                         status: Some("failed".into()),
                         error: Some("the phase started but the runner reported no outcome".into()),
                     });
-                    runtime.push(take(identity));
+                    runtime.push(see(identity, observations));
                 }
             }
             let status = if phases.iter().any(|phase| phase.error.is_some()) {
                 "failed".into()
             } else {
-                attempt_status(&outcomes)
+                attempt_status(outcomes)
             };
             let test_file = test_files
-                .get(&(worker.clone(), test.clone(), retry))
+                .get(attempt)
                 .and_then(|path| relative(root, path))
                 .or_else(|| test.split("::").next().map(str::to_owned));
-            raw_results.push(RawTestResult {
+            RawTestResult {
                 duration_ms: None,
                 span: None,
                 test_id: Some(test.clone()),
-                scope: Some(scope(run_id, &worker, &test, retry)),
+                scope: Some(scope(run_id, worker, test, retry)),
                 test: test.clone(),
                 // What the runner named, as the project names it. A runner
                 // identity is not a path, so the old derivation stays only as a
                 // fallback for an adapter that cannot name the file.
                 test_file: test_file.clone(),
                 title: test_titles
-                    .get(&(worker.clone(), test.clone(), retry))
+                    .get(attempt)
                     .cloned()
                     .or_else(|| test.rsplit("::").next().map(str::to_owned)),
                 retry: Some(retry),
@@ -1950,10 +1941,7 @@ fn build_from_evidence(
                 ),
                 flaky: false,
                 provenance: {
-                    let tags = test_tags
-                        .get(&(worker.clone(), test.clone(), retry))
-                        .cloned()
-                        .unwrap_or_default();
+                    let tags = test_tags.get(attempt).cloned().unwrap_or_default();
                     TestProvenance {
                         runner: runner.clone(),
                         kind: crate::test_kind::with_tags(test_file.as_deref(), &tags).into(),
@@ -1973,7 +1961,7 @@ fn build_from_evidence(
                 runtime,
                 browser: Vec::new(),
                 server: Vec::new(),
-            });
+            }
         });
     // Phases with observations whose test never produced any outcome at all
     // (for example a worker killed during its first phase).
@@ -1989,7 +1977,7 @@ fn build_from_evidence(
         identities
             .iter()
             .enumerate()
-            .for_each(|(position, (identity, _))| {
+            .for_each(|(position, (identity, observations))| {
                 let id = phase_id(run_id, identity);
                 phases.push(CoveragePhase {
                     id: id.clone(),
@@ -2006,7 +1994,7 @@ fn build_from_evidence(
                     status: Some("failed".into()),
                     error: Some("the phase started but the runner reported no outcome".into()),
                 });
-                runtime.push(take(identity));
+                runtime.push(see(identity, observations));
             });
         // Only an outcome names a test's file, and this test reported none.
         let test_file = test.split("::").next().map(str::to_owned);

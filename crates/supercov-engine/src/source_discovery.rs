@@ -757,6 +757,21 @@ pub fn automatic_scope(
     }
 }
 
+impl SourceScope {
+    /// Lists files that are left out for `reason`.
+    pub(crate) fn leave_out(&mut self, files: Vec<String>, reason: &str) {
+        let entries = files.into_iter().map(|file| SourceScopeEntry {
+            file,
+            status: SourceScopeStatus::Excluded,
+            reason: reason.into(),
+            package_root: None,
+        });
+        self.entries.extend(entries);
+        self.entries
+            .sort_by(|left, right| left.file.cmp(&right.file));
+    }
+}
+
 /// A benchmark: Vitest's `*.bench.ts` beside the code it measures, or a file
 /// under a `bench`/`benchmarks` directory. It runs the product; it is not the
 /// product. jshttp/cookie keeps four `src/*.bench.ts` files, which were
