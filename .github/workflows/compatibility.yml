@@ -3,23 +3,56 @@ on:
   push:
     branches: [scratch/dart-hang]
 jobs:
-  hang:
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3, 4, 5, 6]
-    runs-on: windows-latest
-    timeout-minutes: 70
+  php:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with: { node-version: 24, cache: npm }
-      - uses: ./.github/actions/stable-rust
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: compatibility, save-if: false }
-      - uses: ./.github/actions/npm-ci
-      - run: cargo build -p supercov
-      - uses: ./.github/actions/flutter
-        with: { version: "3.10.6" }
-      - run: node scripts/hang-plain.mjs
-        env: { MINUTES: "30" }
+      - uses: shivammathur/setup-php@v2
+        with: { php-version: "8.4", tools: composer }
+      - run: |
+          mkdir -p app/src app/tests && cd app && git init -q .
+          composer init -n --name acme/app --autoload src/ && composer require --dev phpunit/phpunit:^12 -n
+          printf '<?php\nnamespace Acme\\App;\nfinal class A { public static function big(int $n): bool { return $n > 3; } }\n' > src/A.php
+          printf '<?php\nuse PHPUnit\\Framework\\TestCase;\nfinal class ATest extends TestCase { public function testBig(): void { $this->assertTrue(Acme\\App\\A::big(4)); } }\n' > tests/ATest.php
+          composer require --dev supercorp-ai/supercov -n
+          vendor/bin/supercov -- vendor/bin/phpunit tests
+          vendor/bin/supercov runs latest
+  dotnet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with: { dotnet-version: "10.0.x" }
+      - run: |
+          mkdir app && cd app && git init -q . && dotnet new xunit
+          dotnet tool install --global supercov
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          supercov -- dotnet test
+          dotnet new tool-manifest && dotnet tool install supercov && dotnet supercov --version
+  maven:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - run: |
+          mvn -q -B archetype:generate -DgroupId=acme -DartifactId=app -DarchetypeArtifactId=maven-archetype-quickstart -DarchetypeVersion=1.5 -DinteractiveMode=false
+          cd app && git init -q .
+          mvn -B com.supercov:supercov-maven-plugin:test
+  gradle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - uses: gradle/actions/setup-gradle@v5
+        with: { gradle-version: "8.14" }
+      - run: |
+          mkdir app && cd app && git init -q .
+          gradle init --type java-library --dsl kotlin --test-framework junit-jupiter --package acme --project-name app --no-split-project --java-version 21 --no-incubating
+          { echo 'plugins { id("com.supercov") version "5.3.0" }'; grep -v '^plugins\|^}\|id(' settings.gradle.kts; } > s && mv s settings.gradle.kts; cat settings.gradle.kts
+          gradle supercovTest
+  dart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dart-lang/setup-dart@v1
+      - run: |
+          dart create -t package app && cd app && git init -q .
+          dart pub add --dev supercov
+          dart run supercov -- dart test
