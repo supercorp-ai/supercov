@@ -1,6 +1,6 @@
 //! Validation and normalization of the Python runtime's evidence records.
 //!
-//! Each Supercov-hooked interpreter publishes commit-framed JSON records into
+//! Each Supercov-hooked interpreter publishes commit-framed records into
 //! its own mmap: the process identity, every phase it entered (with the exact
 //! test identity that phase stands for), runner outcomes, hits, decision
 //! vectors and any measurement limitation the runtime detected. The one-byte
@@ -20,6 +20,7 @@ use crate::hits::{Hits, Marks};
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -56,6 +57,8 @@ const TRANSPORT_VERSION: u32 = 2;
 const TRANSPORT_HEADER_SIZE: usize = 64;
 const TRANSPORT_RECORD_HEADER_SIZE: usize = 16;
 const TRANSPORT_MAX_RECORD_SIZE: usize = 4 * 1024 * 1024;
+/// The runtime's blocks of a slot; only a slot's last can be shorter.
+const HARVEST_BLOCK: usize = 1024;
 
 fn default_runner() -> String {
     PYTEST_RUNNER.into()
@@ -150,15 +153,6 @@ enum Record {
     Decs {
         ctx: u64,
         v: Vec<(String, String, u8)>,
-    },
-    /// A harvest of one context's slot: its set bytes as runs, each a first
-    /// byte and a length, read through the run's slot layout exactly as a
-    /// slot a killed process left behind is read. The runtime names bytes,
-    /// not ids, so a harvest costs it a few dozen runs rather than a string
-    /// per hit.
-    Runs {
-        ctx: u64,
-        r: Vec<usize>,
     },
     /// The first assertion of a call phase: what the context recorded before
     /// this record is the assertion's evidence too.
@@ -798,37 +792,52 @@ impl SlotLayout {
         // Before the tag read above, so there.
         let context = checked_u64(contents, 0);
         let mut decoded = Vec::new();
-        contents
-            .iter()
-            .enumerate()
-            .skip(self.header)
-            .try_for_each(|(index, byte)| match byte {
-                0 => Ok(()),
-                1 => {
-                    self.decode(index, &mut decoded);
-                    Ok(())
-                }
-                _ => Err(invalid("slot byte is neither 0 nor 1")),
-            })?;
+        self.marks(&contents[self.header..], self.header, &mut decoded)
+            .map_err(invalid)?;
         Ok(slot_record(context, decoded))
     }
 
-    /// A harvest's runs as the record a slot holding those bytes reads as.
-    fn runs(&self, context: u64, runs: &[usize]) -> Result<Option<Record>, &'static str> {
-        if !runs.len().is_multiple_of(2) {
-            return Err("slot runs must pair a first byte with a length");
-        }
+    /// A harvest of one context's slot, read as a slot holding those bytes
+    /// is: the context, then the slot's blocks with a set byte in them, each
+    /// after its place, compressed.
+    fn harvest(&self, payload: &[u8]) -> Result<Option<Record>, &'static str> {
+        let (context, compressed) = payload
+            .split_first_chunk::<8>()
+            .ok_or("a harvest names no context")?;
+        // No more than every block of the slot with its place, and a byte
+        // to tell when there is.
+        let most = self.bytes + (self.bytes / HARVEST_BLOCK + 1) * 4;
+        let mut blocks = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed)
+            .take(most as u64 + 1)
+            .read_to_end(&mut blocks)
+            .map_err(|_| "a harvest does not decompress")?;
         let mut decoded = Vec::new();
-        runs.chunks_exact(2).try_for_each(|run| {
-            let (start, length) = (run[0], run[1]);
-            let end = start
-                .checked_add(length)
-                .filter(|end| length > 0 && start >= self.header && *end <= self.bytes)
-                .ok_or("a slot run lies outside the layout")?;
-            (start..end).for_each(|index| self.decode(index, &mut decoded));
-            Ok::<(), &'static str>(())
+        blocks.chunks(4 + HARVEST_BLOCK).try_for_each(|block| {
+            let (start, bytes) = block
+                .split_first_chunk::<4>()
+                .ok_or("a harvest's block has no place")?;
+            let start = u32::from_le_bytes(*start) as usize;
+            if start < self.header || start + bytes.len() > self.bytes {
+                return Err("a harvest's block lies outside the layout");
+            }
+            self.marks(bytes, start, &mut decoded)
         })?;
-        Ok(slot_record(context, decoded))
+        Ok(slot_record(u64::from_le_bytes(*context), decoded))
+    }
+
+    /// What the set bytes of a slot stand for, from `start` on.
+    fn marks(&self, bytes: &[u8], start: usize, into: &mut Vec<u32>) -> Result<(), &'static str> {
+        bytes
+            .iter()
+            .zip(start..)
+            .filter(|(byte, _)| **byte != 0)
+            .try_for_each(|(byte, index)| {
+                self.decode(index, into);
+                (*byte == 1)
+                    .then_some(())
+                    .ok_or("slot byte is neither 0 nor 1")
+            })
     }
 
     /// What one set byte stands for, with what the layout says it implies.
@@ -992,14 +1001,15 @@ fn parse_transport(
         if crc32fast::hash(payload) != *checksum {
             return Err(invalid("payload checksum does not match"));
         }
-        let record = crate::recorded_json::from_slice(payload)
-            .map_err(|error| invalid(&error.to_string()))?;
-        let Record::Runs { ctx, r } = record else {
-            return Ok(Some(record));
+        // A record is JSON but for a harvest, which begins with a zero.
+        let Some(harvest) = payload.strip_prefix(b"\0") else {
+            return crate::recorded_json::from_slice(payload)
+                .map(Some)
+                .map_err(|error| invalid(&error.to_string()));
         };
         layout
-            .ok_or("slot runs arrived without the run's slot layout")
-            .and_then(|layout| layout.runs(ctx, &r))
+            .ok_or("a harvest arrived without the run's slot layout")
+            .and_then(|layout| layout.harvest(harvest))
             .map_err(invalid)
     };
     let mut records = Vec::with_capacity(frames.len());
@@ -1357,9 +1367,7 @@ fn apply_transport(
                         obligation,
                     });
             }
-            // Runs are expanded through the layout as the transport is read,
-            // into the records they stand for; none is left to apply.
-            Record::Runs { .. } | Record::Exit { .. } => {}
+            Record::Exit { .. } => {}
         }
         Ok(())
     };
@@ -2848,35 +2856,39 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("slot header is missing")
         );
-        assert!(
-            layout
-                .runs(1, &[16])
-                .unwrap_err()
-                .contains("pair a first byte")
-        );
-        for runs in [[16, 0], [8, 2], [30, 10]] {
-            assert!(
-                layout
-                    .runs(1, &runs)
-                    .unwrap_err()
-                    .contains("outside the layout"),
-                "{runs:?}"
-            );
-        }
-        assert!(layout.runs(1, &[16, 2]).is_ok());
-        // A harvest's runs in a transport are read against the layout too.
-        let harvest = |runs: &[u8]| {
-            parse_transport("t", &transport_bytes(&[runs]), &[], Some(&layout))
+        // A harvest in a transport is read against the layout too.
+        let harvest = |payload: &[u8]| {
+            parse_transport("t", &transport_bytes(&[payload]), &[], Some(&layout))
                 .map(|parsed| parsed.records.len())
                 .map_err(|error| error.to_string())
         };
-        assert!(
-            harvest(br#"{"t":"runs","ctx":1,"r":[16]}"#)
-                .unwrap_err()
-                .contains("pair a first byte")
-        );
-        assert_eq!(harvest(br#"{"t":"runs","ctx":1,"r":[]}"#), Ok(0));
+        for (payload, reason) in [
+            (b"\0\x01".to_vec(), "names no context"),
+            (b"\0\x01\0\0\0\0\0\0\0{}".to_vec(), "does not decompress"),
+            (harvested(1, &[16, 0]), "has no place"),
+            (harvested(1, &[8, 0, 0, 0, 1]), "outside the layout"),
+            (harvested(1, &[35, 0, 0, 0, 1, 0]), "outside the layout"),
+            (harvested(1, &[16, 0, 0, 0, 2]), "neither 0 nor 1"),
+        ] {
+            let said = harvest(&payload).unwrap_err();
+            assert!(said.contains(reason), "{reason}: {said}");
+        }
+        assert_eq!(harvest(&harvested(1, &[])), Ok(0));
+        assert_eq!(harvest(&harvested(1, &[16, 0, 0, 0, 0, 1])), Ok(1));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A harvest as the runtime writes one: `blocks`, each after its place.
+    fn harvested(context: u64, blocks: &[u8]) -> Vec<u8> {
+        let mut compressed =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut compressed, blocks).unwrap();
+        [
+            &[0][..],
+            &context.to_le_bytes(),
+            &compressed.finish().unwrap(),
+        ]
+        .concat()
     }
 
     fn transport_bytes(payloads: &[&[u8]]) -> Vec<u8> {
@@ -2970,8 +2982,8 @@ pub(crate) mod tests {
             ),
             (transport_bytes(&[b"{not json"]), "key must be a string"),
             (
-                transport_bytes(&[br#"{"t":"runs","ctx":1,"r":[]}"#]),
-                "slot runs arrived without the run's slot layout",
+                transport_bytes(&[&harvested(1, &[])]),
+                "a harvest arrived without the run's slot layout",
             ),
         ] {
             let said = read(&bytes);
@@ -2999,7 +3011,13 @@ pub(crate) mod tests {
     ) {
         let payloads = records
             .iter()
-            .map(|record| serde_json::to_vec(record).unwrap())
+            .map(|record| match record.get("harvest") {
+                Some(blocks) => harvested(
+                    1,
+                    &serde_json::from_value::<Vec<u8>>(blocks.clone()).unwrap(),
+                ),
+                None => serde_json::to_vec(record).unwrap(),
+            })
             .collect::<Vec<_>>();
         let capacity = payloads
             .iter()
@@ -3215,7 +3233,7 @@ pub(crate) mod tests {
     #[test]
     fn a_slot_hit_on_an_id_the_run_does_not_know_is_refused() {
         // The layout names a branch alternative the manifest has, and an id
-        // it has not; a run of slot byte 17 hits the second, and the phase
+        // it has not; a harvest of slot byte 17 hits the second, and the phase
         // is refused for it, as a reported hit of it is.
         let source = "def f(a):\n    if a:\n        return 1\n    return 2\n";
         let obligations = build_python_obligations("m.py", source).unwrap();
@@ -3226,7 +3244,7 @@ pub(crate) mod tests {
             &[
                 json!({"t":"process","v":1,"run":"run-1","pid":1,"worker":"main","python":"3.9.21","executable":"python","argv":["pytest"]}),
                 json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call"}),
-                json!({"t":"runs","ctx":1,"r":[17, 1]}),
+                json!({"harvest":[17, 0, 0, 0, 1]}),
                 json!({"t":"outcome","worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call","outcome":"passed","xfail":false}),
             ],
             0,
@@ -3268,7 +3286,7 @@ pub(crate) mod tests {
             &[
                 json!({"t":"process","v":1,"run":"run-1","pid":1,"worker":"main","python":"3.9.21","executable":"python","argv":["pytest"]}),
                 json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call"}),
-                json!({"t":"runs","ctx":1,"r":[17, 1]}),
+                json!({"harvest":[17, 0, 0, 0, 1]}),
             ],
             0,
         );
