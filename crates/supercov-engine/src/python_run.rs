@@ -143,10 +143,11 @@ impl Kept {
         // fault-site: python-run.kept.place-runtime.create-dir-all
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
-        let mut same = true;
-        for (name, contents) in embedded_runtime_files() {
-            same &= self.place(&format!("runtime/{name}"), &directory.join(name), contents)?;
-        }
+        let mut files = embedded_runtime_files().into_iter();
+        let same = files.try_fold(true, |same, (name, contents)| {
+            let kept = self.place(&format!("runtime/{name}"), &directory.join(name), contents);
+            kept.map(|kept| same & kept)
+        })?;
         if same {
             link_made(&self.0.join(BYTECODE), &directory.join("__pycache__"));
         }

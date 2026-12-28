@@ -3335,6 +3335,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_phase_s_slot_and_a_hit_it_reported_by_name_are_read_together() {
+        // `if a` went one way by the slot's byte 17, and the other by name.
+        let source = "def f(a):\n    if a:\n        return 1\n    return 2\n";
+        let obligations = build_python_obligations("m.py", source).unwrap();
+        let alternatives = &obligations.manifest.branches[0].alternatives;
+        let mut both = [alternatives[0].id.clone(), alternatives[1].id.clone()];
+        let directory = temporary("py-slot-and-hit");
+        write_transport(
+            &directory.join("main.1.token.mmap"),
+            &[
+                json!({"t":"process","v":1,"run":"run-1","pid":1,"worker":"main","python":"3.9.21","executable":"python","argv":["pytest"]}),
+                json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call"}),
+                json!({"harvest":[17, 0, 0, 0, 1]}),
+                json!({"t":"hit","ctx":1,"id":both[1]}),
+                json!({"t":"outcome","worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call","outcome":"passed","xfail":false}),
+            ],
+            0,
+        );
+        let mut layout = slot_layout();
+        layout["ids"] = json!(["s1", both[0]]);
+        let layout = serde_json::to_vec(&layout).unwrap();
+        fs::write(directory.join("layout.json"), layout).unwrap();
+        let run = build_python_frontend_run(
+            &obligations.manifest,
+            &directory,
+            "run-1",
+            "now",
+            0,
+            Path::new(""),
+        )
+        .unwrap();
+        let hits = run.request.raw_results.iter();
+        let hits =
+            hits.flat_map(|raw| raw.runtime.iter().flat_map(|snapshot| snapshot.hits.iter()));
+        both.sort();
+        assert_eq!(hits.collect::<Vec<_>>(), both);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn a_head_byte_is_read_with_the_bytes_it_stands_for() {
         // Byte 17 (s2) heads what bytes 16 (s1) and 18 + 2*7 + 1 (a vector
         // of d) stand for: the transform left those stores out because s2's
