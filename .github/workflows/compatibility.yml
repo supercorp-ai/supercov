@@ -450,11 +450,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/npm-ci
       - run: cargo build -p supercov
-      - uses: shivammathur/setup-php@v2
+      - uses: ./.github/actions/php
         with:
-          php-version: ${{ matrix.php }}
-          coverage: none
-          tools: composer:v2
+          version: ${{ matrix.php }}
       - run: npm run test:php
         timeout-minutes: 15
         env:

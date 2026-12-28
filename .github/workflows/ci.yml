@@ -263,11 +263,7 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      # A version, not the latest: asking GitHub's API for the latest
-      # release timed out on 2026-11-24 and failed the job before its tests.
-      - uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.13.9"
+      - uses: ./.github/actions/uv
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -345,11 +341,9 @@ jobs:
         with:
           ruby-version: "3.4"
       # The PHP gates run PHPUnit, and the newest syntax there is.
-      - uses: shivammathur/setup-php@v2
+      - uses: ./.github/actions/php
         with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer:v2
+          version: "8.5"
       # The Dart gates run `dart test` and `flutter test`, and the newest syntax.
       - uses: ./.github/actions/flutter
         with:

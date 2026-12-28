@@ -1,0 +1,24 @@
+name: Install PHP
+description: Put one PHP and Composer on PATH, retried once if setup-php fails.
+inputs:
+  version:
+    description: The PHP version, as setup-php takes it.
+    required: true
+runs:
+  using: composite
+  steps:
+    # On Windows on ARM, PowerShell itself crashed as setup-php started it
+    # ("Internal CLR error", 2026-12-27), before a line of its script ran.
+    - uses: shivammathur/setup-php@v2
+      id: install
+      continue-on-error: true
+      with:
+        php-version: ${{ inputs.version }}
+        coverage: none
+        tools: composer:v2
+    - if: steps.install.outcome == 'failure'
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: ${{ inputs.version }}
+        coverage: none
+        tools: composer:v2
