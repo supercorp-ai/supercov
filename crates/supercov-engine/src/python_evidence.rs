@@ -634,8 +634,10 @@ struct SlotLayout {
     /// the only store its entry, `entered` or outcome gets.
     #[serde(default)]
     implied: Vec<(usize, Vec<usize>)>,
+    /// By byte, one more than the place in `implied` of what it stands for:
+    /// a suite has a lookup for each byte that each of its tests set.
     #[serde(skip)]
-    implied_by: crate::interned::FastMap<usize, Vec<usize>>,
+    implied_at: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -749,13 +751,12 @@ impl SlotLayout {
                 )));
             }
         }
-        layout.implied_by = layout.implied.iter().cloned().collect();
-        if layout
-            .implied_by
-            .values()
-            .flatten()
-            .any(|byte| layout.implied_by.contains_key(byte))
-        {
+        layout.implied_at = vec![0; layout.bytes];
+        for ((head, _), at) in layout.implied.iter().zip(1..) {
+            layout.implied_at[*head] = at;
+        }
+        let mut implied = layout.implied.iter().flat_map(|(_, implied)| implied);
+        if implied.any(|byte| layout.implied_at[*byte] != 0) {
             return Err(invalid("an implied byte implies others".into()));
         }
         Ok(layout)
@@ -849,7 +850,8 @@ impl SlotLayout {
     /// What one set byte stands for, with what the layout says it implies.
     fn decode(&self, index: usize, into: &mut Vec<u32>) {
         into.push((index - self.header) as u32);
-        if let Some(implied) = self.implied_by.get(&index) {
+        if let Some(at) = self.implied_at[index].checked_sub(1) {
+            let (_, implied) = &self.implied[at as usize];
             into.extend(implied.iter().map(|byte| (byte - self.header) as u32));
         }
     }
