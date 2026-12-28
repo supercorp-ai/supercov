@@ -409,7 +409,7 @@ pub(crate) fn list_mutants(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let planned = crate::cpp_project::read_and_plan(root, &names, true).unwrap_or_default();
+    let planned = crate::cpp_project::read_and_plan(root, &names, true, None).unwrap_or_default();
     let mut planned = names.into_iter().zip(planned).collect::<BTreeMap<_, _>>();
     let mut mutants = BTreeMap::new();
     let mut changed = Vec::new();

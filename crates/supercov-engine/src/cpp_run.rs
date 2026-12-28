@@ -154,17 +154,14 @@ fn links_within(root: &Path, link: &Path) -> bool {
 /// The files of the project that it was built into: in the copy they would
 /// look up to date, and have no probes in them. One that somebody committed
 /// is a part of the project.
-fn built_files(root: &Path) -> BTreeSet<String> {
+fn built_files(root: &Path, committed: &BTreeSet<String>) -> BTreeSet<String> {
     let mut files = Vec::new();
     files_below(root, root, &mut files);
-    let built = files.into_iter().filter(|file| is_built(&root.join(file)));
-    let built = built.map(|file| file.to_string_lossy().replace('\\', "/"));
-    let built = built.collect::<BTreeSet<_>>();
-    if built.is_empty() {
-        return built;
-    }
-    let committed = committed(root);
-    built.difference(&committed).cloned().collect()
+    let built = crate::threads::parallel_map(&files, |file| {
+        let name = file.to_string_lossy().replace('\\', "/");
+        (!committed.contains(&name) && is_built(&root.join(file))).then_some(name)
+    });
+    built.into_iter().flatten().collect()
 }
 
 fn committed(root: &Path) -> BTreeSet<String> {
@@ -181,7 +178,7 @@ fn committed(root: &Path) -> BTreeSet<String> {
 /// Has what a build wrote into the project, and nobody committed, name the copy
 /// where it names the project: Autoconf writes the directory it was run in
 /// into its makefiles, and `make check` would test the programs there.
-fn name_the_copy(root: &Path, workspace: &Path) {
+fn name_the_copy(root: &Path, workspace: &Path, committed: &BTreeSet<String>) {
     let from = root.to_string_lossy();
     let shell = std::env::var("PWD").unwrap_or_default();
     // As the shell calls it, where that is by a link.
@@ -192,7 +189,6 @@ fn name_the_copy(root: &Path, workspace: &Path) {
     let names = from.iter().filter(|name| !name.is_empty());
     let names = names.flat_map(|name| spellings(name, &to));
     let names = names.collect::<Vec<_>>();
-    let committed = committed(root);
     let mut files = Vec::new();
     files_below(workspace, workspace, &mut files);
     files.retain(|file| !committed.contains(&*file.to_string_lossy().replace('\\', "/")));
@@ -351,7 +347,8 @@ impl InCopy<'_> {
             .iter()
             .all(|build| build.is_current(&state, root, &previous));
         // The project's own builds are of sources without probes.
-        let mut left = built_files(root);
+        let committed = committed(root);
+        let mut left = built_files(root, &committed);
         let mut reused = carried(root, &previous, &configured_in(&previous), current, &left);
         // The copy a link is in is replaced: it is made again, not moved.
         let links = reused
@@ -411,7 +408,7 @@ impl InCopy<'_> {
         fs::create_dir_all(&evidence).map_err(said)?;
         let mut project =
             prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates)?;
-        name_the_copy(root, &workspace);
+        name_the_copy(root, &workspace, &committed);
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
                 wait_out(&state);
@@ -954,7 +951,7 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        name_the_copy(&root, &copy);
+        name_the_copy(&root, &copy, &committed(&root));
         let read = |file: &str| std::fs::read(copy.join(file)).unwrap();
         let named = format!("at = {}\n", copy.display());
         assert_eq!(read("a"), named.as_bytes());

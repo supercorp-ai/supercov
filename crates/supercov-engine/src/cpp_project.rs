@@ -739,12 +739,30 @@ pub(crate) struct PreparedCppProject {
     pub(crate) rewritten: Vec<String>,
 }
 
+/// What there was to cover in a file, and in which: its text, its language,
+/// the project's macros, and the Supercov that read it.
+#[derive(Serialize, Deserialize)]
+struct Known {
+    of: String,
+    file: CppFile,
+}
+
+/// Tells this build of Supercov from others, which may plan otherwise.
+fn this_build() -> String {
+    // fault-site: cpp-project.this-build
+    let program = std::env::current_exe().and_then(fs::metadata);
+    let program = program.map(|program| (program.len(), program.modified().ok()));
+    format!("{} {:?}", env!("CARGO_PKG_VERSION"), program.ok())
+}
+
 /// The files called `names` below `root`, each with its text and what there is
-/// to cover and to mutate in it.
+/// to cover and to mutate in it. What is `known` of one that is as it was is
+/// not worked out again; the mutants never are kept.
 pub(crate) fn read_and_plan(
     root: &Path,
     names: &[String],
     mutates: bool,
+    known: Option<&State>,
 ) -> Result<Vec<(Vec<u8>, CppFile)>, String> {
     let read = |file: &String| {
         // fault-site: cpp-project.prepare.read
@@ -754,14 +772,24 @@ pub(crate) fn read_and_plan(
     let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut macros = Macros::default();
     sources.iter().for_each(|source| macros.collect(source));
-    macros.classify();
+    let known = known.filter(|_| !mutates);
+    let known = known.map(|state| (state, this_build(), macros.digest()));
+    let macros = std::sync::LazyLock::new(move || {
+        macros.classify();
+        macros
+    });
     let texts = names.iter().zip(sources.iter().map(Vec::as_slice));
     let texts = texts.collect::<Vec<_>>();
     let cpp = are_cpp(&texts);
     let items = texts.iter().zip(&cpp).collect::<Vec<_>>();
     // A few files may be most of the project's.
     let planned = crate::threads::parallel_deep(&items, |((file, source), cpp)| {
-        instrument(file, source, **cpp, &macros, mutates)
+        let plan = || instrument(file, source, **cpp, &macros, mutates);
+        let Some((state, build, macros)) = &known else {
+            return plan();
+        };
+        let of = format!("{build} {macros:x?} {cpp} {}", digest(source));
+        state.known(file, of, plan)
     });
     Ok(sources.into_iter().zip(planned).collect())
 }
@@ -785,7 +813,7 @@ pub(crate) fn prepare_cpp_project(
                 .into(),
         );
     }
-    let planned = read_and_plan(workspace, &files.sources, mutates)?;
+    let planned = read_and_plan(workspace, &files.sources, mutates, Some(state))?;
     let (sources, planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let texts = files.sources.iter().zip(sources.iter().map(Vec::as_slice));
     let texts = texts.collect::<Vec<_>>();
@@ -870,6 +898,23 @@ pub(crate) fn prepare_cpp_project(
 }
 
 impl State {
+    /// What there is to cover in `file`: as it was kept, if that was `of` the
+    /// same, or by `plan`.
+    fn known(&self, file: &str, of: String, plan: impl FnOnce() -> CppFile) -> CppFile {
+        let path = self.0.join("known").join(format!("{file}.json"));
+        // fault-site: cpp-project.known
+        let before = fs::read(&path).ok();
+        let before = before.and_then(|bytes| serde_json::from_slice::<Known>(&bytes).ok());
+        if let Some(before) = before.filter(|before| before.of == of) {
+            return before.file;
+        }
+        let known = Known { of, file: plan() };
+        let bytes = serde_json::to_vec(&known).expect("plain data serializes");
+        // What cannot be kept is worked out again.
+        let _ = keep(&path, &bytes);
+        known.file
+    }
+
     fn keep_plan(&self, file: &str, plan: &Plan) -> Result<(), String> {
         let bytes = serde_json::to_vec(plan).expect("plain data serializes");
         keep(&self.plan_path(file), &bytes)
@@ -1169,6 +1214,65 @@ mod tests {
         }
         let at = root.join("none");
         assert!(replace(&at, b"").unwrap_err().contains("none"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What is kept of a file is used for as long as nothing it was worked out
+    /// of is another.
+    #[test]
+    fn a_file_is_planned_again_where_anything_of_it_is_another() {
+        let root = project(
+            "known",
+            &[
+                (
+                    "a.c",
+                    "int f(int a) { if (a && OK(a)) return 1; return 0; }\n",
+                ),
+                ("b.h", "#define OK(x) (x)\n#define NO 1\n"),
+            ],
+        );
+        let state = State(root.join("state"));
+        let names = ["a.c", "b.h"].map(str::to_owned);
+        let place = root.join("state/known/a.c.json");
+        let planned = |mutates| {
+            let planned = read_and_plan(&root, &names, mutates, Some(&state)).unwrap();
+            assert_eq!(
+                planned,
+                read_and_plan(&root, &names, mutates, None).unwrap()
+            );
+            planned
+        };
+        let kept = || serde_json::from_slice::<Known>(&std::fs::read(&place).unwrap()).unwrap();
+        // The mutants are never kept, so nothing is where they are asked for.
+        assert!(!planned(true)[0].1.mutants.is_empty());
+        assert!(!place.exists());
+        planned(false);
+        let first = kept().of;
+        // It is what is read the next time.
+        let mut other = kept();
+        other.file.taken += 7;
+        std::fs::write(&place, serde_json::to_vec(&other).unwrap()).unwrap();
+        let known = read_and_plan(&root, &names, false, Some(&state)).unwrap();
+        assert_eq!(known[0].1, other.file);
+        let mut seen = BTreeSet::from([first]);
+        for (name, text) in [
+            ("a.c", "int f(int a) { return OK(a); }\n"),
+            ("b.h", "#define OK(x) if (x)\n#define NO 1\n"),
+            ("b.h", "#define OK if (x)\n#define NO 1\n"),
+            ("b.h", "#define OK() if (x)\n#define NO 1\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+            planned(false);
+            assert!(seen.insert(kept().of), "{name}: {text}");
+        }
+        // One that cannot be read is nothing that is known.
+        std::fs::write(&place, "{").unwrap();
+        planned(false);
+        assert!(seen.contains(&kept().of));
+        // Nor has it to be kept.
+        std::fs::remove_file(&place).unwrap();
+        std::fs::create_dir(&place).unwrap();
+        planned(false);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
