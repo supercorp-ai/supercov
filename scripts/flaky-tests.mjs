@@ -15,11 +15,11 @@
 //     one comment on the tracking issue. Needs GH_TOKEN, GITHUB_REPOSITORY
 //     and GITHUB_RUN_ID.
 //   node scripts/flaky-tests.mjs census [hours]
-//     The runs of the last <hours> (24) of CI, Compatibility, Self Coverage,
-//     React and Next compatibility whose failure a later attempt of the same
-//     run, or another run of the same commit, did not repeat: the jobs that
-//     failed and the tests their logs say failed, as one comment on the
-//     tracking issue. What a rerun made green, Self Coverage's slices among
+//     The runs of the last <hours> (24) of CI, the Slow tier, Compatibility,
+//     Self Coverage, React and Next compatibility whose failure a later
+//     attempt of the same run, or another run of the same commit, did not
+//     repeat: the jobs that failed and the tests their logs say failed, as
+//     one comment on the tracking issue. What a rerun made green, Self Coverage's slices among
 //     them, which retry nothing.
 import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -27,7 +27,9 @@ import { join, resolve } from 'node:path';
 
 export const LABEL = 'flaky-tests';
 const TITLE = 'Flaky tests';
-const WORKFLOWS = ['ci.yml', 'compatibility.yml', 'self-coverage.yml', 'react-compatibility.yml', 'next-compatibility.yml'];
+// The Slow tier's runs hold the jobs of the four after it, which it calls: a
+// run of theirs alone is one started by hand.
+export const WORKFLOWS = ['ci.yml', 'slow-tier.yml', 'compatibility.yml', 'self-coverage.yml', 'react-compatibility.yml', 'next-compatibility.yml'];
 
 const unescape = (text) => text
   .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
@@ -51,7 +53,8 @@ export function flakyInJunit(xml) {
 /**
  * The tests a job's log says failed: libtest's `test NAME ... FAILED`,
  * nextest's `FAIL [ time ] binary NAME` (a try that was run again too), and
- * a gate's or node:test's `not ok N - NAME`.
+ * a gate's or node:test's `not ok N - NAME`, or `✖ NAME (time)` as node:test
+ * writes it by default.
  */
 export function failedInLog(log) {
   const names = new Set();
@@ -61,7 +64,8 @@ export function failedInLog(log) {
     const libtest = line.match(/^test (\S+) \.\.\. FAILED$/);
     const nextest = line.match(/^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|SIGSEGV|SIGABRT|SIGKILL|ABORT) \[[^\]]*\](?: \([^)]*\))? \S+ (\S+)\s*$/);
     const tap = line.match(/^not ok \d+ - (.+)$/);
-    const name = libtest?.[1] ?? nextest?.[1] ?? tap?.[1];
+    const spec = line.match(/^\s*✖ (.+) \([\d.]+ms\)$/);
+    const name = libtest?.[1] ?? nextest?.[1] ?? tap?.[1] ?? spec?.[1];
     if (name) names.add(name.trim());
   }
   return [...names].sort();
@@ -103,12 +107,14 @@ function gh(args, input) {
   return execFileSync('gh', args, { encoding: 'utf8', input, maxBuffer: 1 << 28 });
 }
 
-function api(path) {
-  return JSON.parse(gh(['api', path]));
+/** Every record under `key` of a list GitHub answers in pages: a busy day has
+ * more than a hundred runs, and a Slow tier run more than a hundred jobs. */
+function pages(path, key) {
+  return gh(['api', '--paginate', path, '--jq', `.${key}[] | @json`]).split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
 /** The open tracking issue's number, made (and its label) if there is none. */
-function trackingIssue(repository) {
+export function trackingIssue(repository) {
   const open = JSON.parse(gh(['issue', 'list', '--repo', repository, '--label', LABEL, '--state', 'open', '--json', 'number', '--limit', '1']));
   if (open.length) return open[0].number;
   try {
@@ -175,11 +181,19 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     const hours = Number(rest[0] ?? 24);
     const since = new Date(Date.now() - hours * 3_600_000).toISOString();
     const runs = WORKFLOWS.flatMap((workflow) =>
-      api(`repos/${repository}/actions/workflows/${workflow}/runs?per_page=100&created=>=${since}`).workflow_runs.map((run) => ({ ...run, workflow })));
+      pages(`repos/${repository}/actions/workflows/${workflow}/runs?per_page=100&created=>=${since}`, 'workflow_runs').map((run) => ({ ...run, workflow })));
     const lines = [];
-    const jobsOf = (run, attempt) => api(`repos/${repository}/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`).jobs;
+    const jobsOf = (run, attempt) => pages(`repos/${repository}/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`, 'jobs');
     for (const { run, attempt, passed } of passedOnRetry(runs)) {
-      const jobs = failedThenPassed(jobsOf(run, attempt), jobsOf(passed.run, passed.attempt));
+      let jobs;
+      try {
+        jobs = failedThenPassed(jobsOf(run, attempt), jobsOf(passed.run, passed.attempt));
+      } catch (error) {
+        // GitHub answers a server error for some runs' jobs, each time it is
+        // asked: the others are still told.
+        console.log(`[flaky-tests] the jobs of run ${run.id} could not be read: ${error.message.split('\n')[0]}`);
+        continue;
+      }
       for (const job of jobs) {
         let tests = [];
         try {
