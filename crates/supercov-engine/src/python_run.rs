@@ -28,7 +28,7 @@ use crate::{
         Archived, ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
-    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan},
+    orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan_started},
     process_supervision::{CommandSpec, SupervisionOptions},
     python_evidence::{PythonFrontendRun, build_python_frontend_run},
     python_project::{PreparedPythonProject, prepare_python_project, python_integrity_inputs},
@@ -308,13 +308,12 @@ struct Archive {
 
 /// Archive a run: the first query analyses the archive.
 fn archive_python_run(
-    run: &PythonFrontendRun,
+    entries: Vec<crate::evidence_archive::EvidenceArchiveEntry>,
     source_inputs: &crate::source_manifest::InputManifest,
     archive_path: &Path,
     publication_started: Instant,
     joined_ms: f64,
 ) -> Result<Archive, String> {
-    let entries = run.archive_entries();
     let serialized_ms = elapsed_ms(publication_started) - joined_ms;
     let entries = crate::source_capture::append_manifest(entries, source_inputs);
     let raw = write_archive(entries, archive_path).map_err(|error| error.to_string())?;
@@ -399,6 +398,27 @@ fn run_direct_python_in(
         }
 
         let adapter_started = Instant::now();
+        let python_directory = work_directory.join("python");
+        let runtime_directory = python_directory.join("runtime");
+        let evidence_directory = python_directory.join("evidence");
+        let plan_path = python_directory.join("plan.json");
+        write_runtime(&runtime_directory)?;
+        let command = CommandSpec {
+            program: request.command[0].clone().into(),
+            arguments: request.command[1..].iter().map(OsString::from).collect(),
+            cwd: root.clone(),
+            environment: Some(environment(
+                &root,
+                &request.run_id,
+                &runtime_directory,
+                &plan_path,
+                &evidence_directory,
+            )),
+            captured_output: None,
+            keep_failed_output: false,
+            console: None,
+        };
+        let early = crate::early_start::Beside::of(&command);
         let roots = crate::source_discovery::ExplicitSourceRoots::from_environment(&root, ambient)
             .map_err(|error| error.to_string())?;
         let project: PreparedPythonProject = prepare_python_project(&root, roots.as_ref())?;
@@ -419,11 +439,6 @@ fn run_direct_python_in(
             "python",
             python_integrity_inputs(&project.files, &request.command).assertion_paths(),
         )?;
-        let python_directory = work_directory.join("python");
-        let runtime_directory = python_directory.join("runtime");
-        let evidence_directory = python_directory.join("evidence");
-        let plan_path = python_directory.join("plan.json");
-        write_runtime(&runtime_directory)?;
         fs::create_dir_all(&evidence_directory).map_err(|error| error.to_string())?;
         let mut plan = crate::python_instrumenter::PythonProbePlan {
             assertion_sites: assertion_sites(&source_inputs.files),
@@ -463,24 +478,10 @@ fn run_direct_python_in(
             test: ExecutionPhase {
                 name: "test".into(),
                 kind: PhaseKind::Test,
-                command: CommandSpec {
-                    program: request.command[0].clone().into(),
-                    arguments: request.command[1..].iter().map(OsString::from).collect(),
-                    cwd: root.clone(),
-                    environment: Some(environment(
-                        &root,
-                        &request.run_id,
-                        &runtime_directory,
-                        &plan_path,
-                        &evidence_directory,
-                    )),
-                    captured_output: None,
-                    keep_failed_output: false,
-                    console: None,
-                },
+                command,
             },
         };
-        let execution = run_supervised(&plan, diagnostics, "no run was published")?;
+        let execution = run_supervised(&plan, early, diagnostics, "no run was published")?;
         let test_command_ms = elapsed_ms(test_started);
 
         let publication_started = Instant::now();
@@ -524,10 +525,13 @@ fn run_direct_python_in(
             }
             result => result.map_err(|error| error.to_string())?,
         };
-        validate_frontend_report_request(&run.declaration, &run.request)
-            .map_err(|error| error.to_string())?;
         run.mutants = mutants;
         let joined_ms = elapsed_ms(publication_started);
+        let (valid, entries) = crate::threads::both(
+            || validate_frontend_report_request(&run.declaration, &run.request),
+            || run.archive_entries(),
+        );
+        valid.map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
         run.request.integrity = serde_json::to_value(&integrity).ok();
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
@@ -535,7 +539,13 @@ fn run_direct_python_in(
             raw,
             serialized_ms,
             archive_ms,
-        } = archive_python_run(&run, &inputs, &archive_path, publication_started, joined_ms)?;
+        } = archive_python_run(
+            entries,
+            &inputs,
+            &archive_path,
+            publication_started,
+            joined_ms,
+        )?;
         // The joined evidence is in the archive now, and publication reads it
         // from there. Held to the end for three counts, it was the largest
         // thing alive while the run was published: 1.4 GB on a
@@ -847,8 +857,13 @@ impl PythonServer {
                     fs::create_dir_all(&work).map_err(|error| error.to_string())?;
                     let archive_path = work.join("python-evidence.raw.gz");
                     let inputs = self.source_inputs.manifest();
-                    let Archive { raw, .. } =
-                        archive_python_run(&run, &inputs, &archive_path, started, 0.0)?;
+                    let Archive { raw, .. } = archive_python_run(
+                        run.archive_entries(),
+                        &inputs,
+                        &archive_path,
+                        started,
+                        0.0,
+                    )?;
                     let tests = run.tests;
                     drop(run);
                     let metadata = RunMetadata {
@@ -905,11 +920,12 @@ fn metadata_id_hint(run_id: &str) -> String {
 /// `then`, what that left undone.
 pub(crate) fn run_supervised(
     plan: &ExecutionPlan,
+    early: crate::early_start::Beside,
     diagnostics: &mut dyn std::io::Write,
     then: &str,
 ) -> Result<crate::orchestration::ExecutionResult, String> {
     let options = SupervisionOptions::from_environment().map_err(|error| error.to_string())?;
-    let execution = execute_plan(plan, options, diagnostics, |_, _| Ok(()))
+    let execution = execute_plan_started(plan, Some(early), options, diagnostics)
         .map_err(|error| error.to_string())?;
     uninterrupted(execution, then)
 }

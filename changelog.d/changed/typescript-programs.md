@@ -1,1 +1,0 @@
-- **TypeScript: suites compiled by ts-node or ts-jest take less time.** Each file is checked and compiled once, and what each `package.json` says is read once, not once for every test file. NestJS's own tests take 15 s; they took 29, and take 26 without Supercov.

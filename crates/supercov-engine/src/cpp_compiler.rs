@@ -64,11 +64,10 @@ const FILLED: &str = "-ftrivial-auto-var-init=pattern";
 /// A mutant that writes past an array of a function's own may leave no other
 /// trace. Only a program with the C library can end itself for it.
 /// MinGW's older ones ask for another library then.
-const GUARDED: Option<&str> = if cfg!(windows) {
-    None
-} else {
-    Some("-fstack-protector-strong")
-};
+#[cfg(windows)]
+const GUARDED: Option<&str> = None;
+#[cfg(not(windows))]
+const GUARDED: Option<&str> = Some("-fstack-protector-strong");
 
 /// Where a copy is and what it is of.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -502,7 +501,10 @@ struct Compile {
 
 /// The longest command Windows takes, in letters, with room for the rest.
 /// Others take what a build gives them.
-const LONGEST: usize = if cfg!(windows) { 30_000 } else { usize::MAX };
+#[cfg(windows)]
+const LONGEST: usize = 30_000;
+#[cfg(not(windows))]
+const LONGEST: usize = usize::MAX;
 
 /// Whether an argument is one that makes an error of a warning, or leaves the
 /// object for the linker to compile: no mark can be read from such a one.

@@ -2423,6 +2423,11 @@ impl ProcessSupervisor {
         })
     }
 
+    /// No command starts early here.
+    pub(crate) fn with_early(self, _: Option<crate::early_start::EarlyStart>) -> Self {
+        self
+    }
+
     pub fn new_crash_safe(_watchdog_program: &Path) -> Result<Self, SupervisionError> {
         Self::new()
     }

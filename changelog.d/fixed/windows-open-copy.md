@@ -1,1 +1,0 @@
-- Windows: a run no longer ends with "Access is denied" where another program has a file of the last run's copy open. Gradle 9.3 to 9.7 leaves one open where it was running before Supercov started, for an IDE or an earlier build, and every run after the first failed.

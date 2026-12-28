@@ -1,1 +1,0 @@
-- **C#: `supercov mutants`.** Runs xUnit, NUnit and MSTest tests against the changes Stryker.NET 5.2.0 would make. The project is compiled once with all of them in it, and one process tries one after another. A mutant counts as killed only where the test that failed passes without it.

@@ -206,7 +206,30 @@ export function standingRun(statuses, context) {
 // ------------------------------------------------------------------ GitHub
 
 const repository = () => process.env.GITHUB_REPOSITORY;
-const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 28 });
+
+/**
+ * Whether `gh` failed on the way to GitHub or at GitHub's end, and the same
+ * call may pass: a request that timed out failed a whole tier's plan
+ * (2026-12-23). What GitHub answered (a 404, a 403) stays its answer.
+ */
+export function transient(message) {
+  return /HTTP 5\d\d|timeout|timed out|connection (?:reset|refused)|unexpected EOF|TLS handshake|no such host/iu.test(message);
+}
+
+/** `call`, again after each of `waits` (ms) while it fails that way. */
+export function again(call, waits = [2000, 10_000]) {
+  for (const wait of waits) {
+    try {
+      return call();
+    } catch (error) {
+      if (!transient(`${error.stderr ?? ''}${error.message}`)) throw error;
+      pause(wait);
+    }
+  }
+  return call();
+}
+
+const gh = (...args) => again(() => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 1 << 28 }));
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 const runUrl = () => `${process.env.GITHUB_SERVER_URL}/${repository()}/actions/runs/${process.env.GITHUB_RUN_ID}`;
 

@@ -1,1 +1,0 @@
-- **Xcode projects: mutation testing.** `supercov mutants -- xcodebuild test ...` judges Muter's mutants on the Mac and in simulators. The app is built once with all of them in it and opened for many at a time, instead of once for each.
