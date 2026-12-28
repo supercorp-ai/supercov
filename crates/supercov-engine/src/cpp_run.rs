@@ -267,12 +267,20 @@ fn forget_compiled_headers(workspace: &Path) {
     }
 }
 
-/// What of the last copy a build goes on from: the directories CMake built in
+/// The files of the last copy.
+fn made_in(previous: &Path) -> Vec<PathBuf> {
+    let mut made = Vec::new();
+    files_below(previous, previous, &mut made);
+    made
+}
+
+/// What of the last copy, which has the files `made`, a build goes on from: the directories CMake built in
 /// and, where the build is beside the sources, each file it made. `built` are
 /// those of the project's own such build.
 fn carried(
     root: &Path,
     previous: &Path,
+    made: Vec<PathBuf>,
     builds: &[String],
     current: bool,
     built: &BTreeSet<String>,
@@ -285,8 +293,6 @@ fn carried(
     if !current {
         carried.clear();
     }
-    let mut made = Vec::new();
-    files_below(previous, previous, &mut made);
     let made = made.into_iter().filter(|file| {
         !builds
             .iter()
@@ -347,9 +353,16 @@ impl InCopy<'_> {
             .iter()
             .all(|build| build.is_current(&state, root, &previous));
         // The project's own builds are of sources without probes.
-        let committed = committed(root);
-        let mut left = built_files(root, &committed);
-        let mut reused = carried(root, &previous, &configured_in(&previous), current, &left);
+        let ((committed, mut left), made) = crate::threads::both(
+            || {
+                let committed = committed(root);
+                let built = built_files(root, &committed);
+                (committed, built)
+            },
+            || made_in(&previous),
+        );
+        let configured = configured_in(&previous);
+        let mut reused = carried(root, &previous, made, &configured, current, &left);
         // The copy a link is in is replaced: it is made again, not moved.
         let links = reused
             .extract_if(.., |path| previous.join(path).is_symlink())
@@ -503,16 +516,16 @@ impl InCopy<'_> {
             .find(|phase| phase.kind == PhaseKind::Test);
         let test_command_ms = tested.map_or(0.0, |phase| phase.duration_ms as f64);
         let rewritten = project.rewritten.iter().map(PathBuf::from);
-        if self.keeps_outputs {
-            let outputs = sync_outputs_of(
-                CommandOutputs::Cpp,
-                root,
-                &workspace,
-                &before,
-                &rewritten.collect(),
-            )
-            .map_err(said)?;
-            for line in describe_command_outputs(&outputs) {
+        let rewritten = rewritten.collect();
+        let sync = || {
+            let kind = CommandOutputs::Cpp;
+            self.keeps_outputs
+                .then(|| sync_outputs_of(kind, root, &workspace, &before, &rewritten))
+        };
+        // What the processes wrote is beside the copy, not in it.
+        let (outputs, processes) = crate::threads::both(sync, || read_processes(&evidence));
+        if let Some(outputs) = outputs {
+            for line in describe_command_outputs(&outputs.map_err(said)?) {
                 let _ = writeln!(diagnostics, "{line}");
             }
         }
@@ -530,7 +543,7 @@ impl InCopy<'_> {
         }
 
         let publication_started = Instant::now();
-        let processes = read_processes(&evidence)?;
+        let processes = processes?;
         if processes.is_empty() {
             return Err(nothing_recorded(&self.command.join(" "), exit_code));
         }
@@ -651,8 +664,11 @@ pub fn run_direct_cpp(
         let source_roots = configured_source_roots(&ambient);
         let files = discover_cpp_files(&root, source_roots.is_some())?;
         let paths = cpp_integrity_inputs(&files, &request.command).assertion_paths();
-        let source_inputs = crate::source_capture::capture(&root, "cpp", paths)?;
-        let integrity = integrity_of(&root, &files, &request.command, source_roots.as_deref())?;
+        let (source_inputs, integrity) = crate::threads::both(
+            || crate::source_capture::capture(&root, "cpp", paths),
+            || integrity_of(&root, &files, &request.command, source_roots.as_deref()),
+        );
+        let (source_inputs, integrity) = (source_inputs?, integrity?);
         let copy = InCopy {
             root: &root,
             command: &request.command,
@@ -981,13 +997,27 @@ mod tests {
         let builds = [String::new(), "out".to_owned()];
         let of = |current, built: &[&str]| {
             let built = built.iter().map(|file| (*file).to_owned()).collect();
-            let mut carried = carried(&root, &root.join("old"), &builds, current, &built);
+            let mut carried = carried(
+                &root,
+                &root.join("old"),
+                made_in(&root.join("old")),
+                &builds,
+                current,
+                &built,
+            );
             carried.sort();
             carried
         };
         assert_eq!(of(true, &[]), ["a.o", "out"].map(PathBuf::from));
         assert_eq!(of(false, &["b.o"]), ["a.o", "b.o"].map(PathBuf::from));
-        let none = carried(&root, &root.join("none"), &builds, true, &BTreeSet::new());
+        let none = carried(
+            &root,
+            &root.join("none"),
+            made_in(&root.join("none")),
+            &builds,
+            true,
+            &BTreeSet::new(),
+        );
         assert!(none.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
