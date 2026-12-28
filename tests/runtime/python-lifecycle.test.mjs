@@ -422,3 +422,130 @@ print(json.dumps({"calls": calls, "first": data[start], "second": data[second]})
   assert.equal(outcome.first, 1);
   assert.equal(outcome.second, 1);
 });
+
+test("a condition kept in a local marks the bytes its calls would, however it is left", { skip }, () => {
+  const outcome = run(`
+import ast, itertools, json, os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import supercov_runtime as rt
+
+directory = tempfile.mkdtemp()
+body = '''
+def NAME(a, b, c, on):
+    said = []
+    if a and (b or not c):
+        said.append(1)
+    elif not (a or b) and c:
+        said.append(2)
+    while (a or b) and not c:
+        if b and on.stop(b):
+            break
+        a, b, c = b, c, a
+        if len(said) > 3 or on.fail(a):
+            raise KeyError(len(said))
+        said.append(3)
+    else:
+        said.append(4)
+    def inner(d):
+        if d and a or b:
+            yield 5
+        said.append(6)
+        if c or d and b:
+            yield 7
+    said += zip(inner(a), inner(not a))
+    class Held:
+        if a and b:
+            kept = 8
+        else:
+            kept = 9
+    return said + [Held.kept] LOOKS
+'''
+# The one that names locals calls a probe for each condition.
+source = body.replace("NAME", "kept").replace("LOOKS", "") + body.replace("NAME", "called").replace("LOOKS", "or locals")
+decisions = []
+def span(node):
+    return [[node.lineno, node.col_offset], [node.end_lineno, node.end_col_offset]]
+def leaves(node, nots=0):
+    if isinstance(node, ast.BoolOp):
+        return [leaf for value in node.values for leaf in leaves(value, nots)]
+    if isinstance(node, ast.UnaryOp):
+        return leaves(node.operand, nots + 1)
+    return [{"span": span(node), "not": nots}]
+tests = [node.test for node in ast.walk(ast.parse(source)) if isinstance(node, (ast.If, ast.While))]
+for number, tested in enumerate(sorted(tests, key=lambda node: node.lineno)):
+    decisions.append({"id": "d%d" % number, "span": span(tested), "conditions": leaves(tested), "outcomeTrue": "t%d" % number, "outcomeFalse": "f%d" % number})
+file_plan = {key: [] for key in ("statements", "functions", "loops", "logical", "matches", "tries")}
+file_plan["decisions"] = decisions
+plan = os.path.join(directory, "plan.json")
+with open(plan, "w") as stream:
+    json.dump({"version": rt.PLAN_VERSION, "root": directory, "files": {"m.py": file_plan}}, stream)
+with open(os.path.join(directory, "m.py"), "w") as stream:
+    stream.write(source)
+runtime = rt.Runtime(plan, os.path.join(directory, "evidence"), "run", "main")
+runtime.install()
+sys.path.insert(0, directory)
+import m
+class On:
+    def __init__(self, stop, fail): self.stops, self.fails = stop, fail
+    def stop(self, value): return self.stops
+    def fail(self, value):
+        if self.fails == 2: raise ValueError(value)
+        return self.fails
+regions = [start for start, width, d in runtime.index.region_table] + [runtime.slot_bytes]
+half = len(decisions) // 2
+different, marked = [], 0
+for number, (a, b, c, stop, fail) in enumerate(itertools.product((0, 1), (0, 1), (0, 1), (0, 1), (0, 1, 2))):
+    said, marks = [], []
+    for name in ("kept", "called"):
+        runtime.switch({"test": "%s-%d" % (name, number), "phase": "call"})
+        try: said.append(repr(getattr(m, name)(a, b, c, On(stop, fail))))
+        except Exception as error: said.append(repr(error))
+        slot = runtime.hits_var.get()
+        marks.append(bytes(slot[regions[0]:] if hasattr(slot, "find") else b""))
+    # The second function's regions follow the first's, in the same order.
+    size = regions[half] - regions[0]
+    if said[0] != said[1] or marks[0][:size] != marks[1][size:] or any(marks[0][size:]) or any(marks[1][:size]):
+        different.append((number, said))
+    marked += sum(marks[0])
+kept = [name for name in m.kept.__code__.co_varnames if name.startswith("_scv")]
+print(json.dumps({"different": different, "marked": marked, "kept": len(kept), "called": [name for name in m.called.__code__.co_varnames if name.startswith("_scv")]}))
+`);
+  assert.deepEqual(outcome.different, []);
+  assert.ok(outcome.marked > 100, JSON.stringify(outcome));
+  assert.ok(outcome.kept > 0, JSON.stringify(outcome));
+  assert.deepEqual(outcome.called, []);
+});
+
+test("a slot something still holds keeps its marks, and is recorded again once free", { skip }, () => {
+  const outcome = run(`${SETUP}
+import contextvars, zlib
+def harvests():
+    with open(runtime.output_path, "rb") as stream: data = stream.read()
+    cursor, found = rt.TRANSPORT_HEADER_SIZE, []
+    while data[cursor] == 1:
+        length = int.from_bytes(data[cursor + 4 : cursor + 8], "little")
+        payload = data[cursor + rt.TRANSPORT_RECORD_HEADER_SIZE :][:length]
+        if payload[:1] == b"\\0":
+            blocks = zlib.decompress(payload[9:])
+            found.append([int.from_bytes(payload[1:9], "little"), int.from_bytes(blocks[:4], "little"), sum(blocks[4:])])
+        cursor = (cursor + rt.TRANSPORT_RECORD_HEADER_SIZE + length + 7) & ~7
+    return found
+context = runtime.switch({"test": "held", "phase": "call"})
+runtime.hits_var.get()[HIT] = 1
+slot = runtime.hits_var.get()
+if hasattr(slot, "resolved"): slot = slot.resolved
+runtime.assertion()
+held = [slot[HIT]]
+runtime.switch({"test": "next", "phase": "call"})
+held.append(slot[HIT])
+before = harvests()
+del slot
+runtime.switch(None)
+print(json.dumps({"context": context, "hit": HIT, "held": held, "before": before, "after": harvests(), "free": [free[HIT] for free in runtime.free_slots]}))
+`);
+  const harvest = [outcome.context, outcome.hit, 1];
+  assert.deepEqual(outcome.held, [1, 1]);
+  assert.deepEqual(outcome.before, [harvest]);
+  assert.deepEqual(outcome.after, [harvest, harvest]);
+  assert.deepEqual(outcome.free, [0]);
+});

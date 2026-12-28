@@ -380,8 +380,8 @@ for choose in (compound.choose, single.choose):
 test('a probe is pickled as the one of the process that loads it, or as its sink', { skip }, () => run(fixture + `
 with tempfile.TemporaryDirectory() as temporary:
     root = pathlib.Path(temporary)
-    # One that looks at its locals calls a probe for each condition.
-    (root / 'm.py').write_text(source.replace('return "no"', 'return vars() and "no"'))
+    # One that names vars calls a probe for each condition.
+    (root / 'm.py').write_text(source.replace('return "no"', 'return "no" or vars'))
     plan = root / 'plan.json'
     plan.write_text(json.dumps({'version': 1, 'root': str(root), 'files': {'m.py': file_plan('m')}}))
     plain = {k:v for k,v in os.environ.items() if not k.startswith('SUPERCOV_') and k != 'PYTHONPATH'}
