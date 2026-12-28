@@ -1,0 +1,1 @@
+- Python: conditions of several parts in an `if` or `while` are recorded without a call, so code that evaluates many runs faster under Supercov.
