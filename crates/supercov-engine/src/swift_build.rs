@@ -1122,14 +1122,14 @@ package.targets += [
     fn all(&mut self) -> Result<(bool, Said), String> {
         self.claim()?;
         // The first run with a Swift has the rewriter to build, which takes
-        // longer than all that is asked of the package before it is needed. One
-        // that cannot be built is told of where it is needed.
+        // longer than all that is asked of the package before it is needed.
         let (toolchain, home) = (self.toolchain, self.home);
-        let (_, asked) = crate::threads::both(
+        let (rewriter, asked) = crate::threads::both(
             || toolchain.rewriter(home),
             || self.describe().and_then(|()| self.ask()),
         );
         asked?;
+        rewriter?;
         self.rewrite()?;
         self.furnish()?;
         // Where nothing is new, the command's own build has nothing to refuse.

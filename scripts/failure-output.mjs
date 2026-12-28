@@ -378,7 +378,7 @@ languages.swift = () => {
     // How far the build is and how long things took. Swift Testing starts its
     // lines with a sign that says how it can draw.
     tidy: (line) =>
-      /^\[(?:\d+\s?\/\s?\d+\]|[A-Z][\w-]*(?: [^\]]*)?\]$)|^(?:Building for|Build complete|Compiling|Fetching|warning: 'shop')/u.test(line)
+      /^\[(?:\d+\s?\/\s?\d+\]|[A-Z][\w-]*:?(?: [^\]]*)?\]$)|^(?:Building for|Build complete|Compiling|Fetching|warning: 'shop')/u.test(line)
         ? ''
         : line.replaceAll(/\d{4}-\d\d-\d\d (?:at )?\d\d:\d\d:\d\d\.\d+|\(?\d+[.,]\d+\)? (?:\(\d+[.,]\d+\) )?sec(?:onds|s)?|0x[0-9a-f]+/gu, ''),
     expects: [/Tests[\\/]ShopTests[\\/]CryptoTests\.swift:7: error: /u, /: error: .*testFailsLater.*ShortKey/u, / at SealTests\.swift:7:9: /u],
