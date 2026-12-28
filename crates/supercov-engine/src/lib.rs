@@ -255,3 +255,11 @@ pub use supercov_contracts::CONTRACT_VERSION;
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+pub fn lap(name: &str) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let now = std::time::Instant::now();
+    if let Some(before) = *last { eprintln!("LAP {name} {:.2}", (now - before).as_secs_f64() * 1000.0); }
+    *last = Some(now);
+}

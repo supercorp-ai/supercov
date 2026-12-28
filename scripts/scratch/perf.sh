@@ -7,11 +7,6 @@ git clone -q --depth 1 -b 0.8.0 https://github.com/jbeder/yaml-cpp yaml; (cd yam
 for p in cjson yaml; do
   cd $RUNNER_TEMP/$p; echo "#### $p"
   T='sh -c "cmake --build build -j4 && ctest --test-dir build -j4"'
-  for i in 1 2 3 4; do eval "$B -- $T" 2>&1 | grep timings; done
-  sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-  for i in $(seq 25); do eval "$PERF record -q -F 5000 -g --call-graph dwarf,16384 -o p$i.data -- $B -- $T" > /dev/null 2>&1; [ $i -ge 3 ] && break; done
-  $PERF report -i p2.data --no-inline --stdio --no-children --comm supercov --sort symbol --percent-limit 1 -g none 2>/dev/null | grep -v '^#' | head -45
-  echo "-- inclusive"; $PERF report -i p2.data --no-inline --stdio --children --comm supercov --sort symbol --percent-limit 3 -g none 2>/dev/null | grep supercov | grep -v "closure\|core::\|std::" | head -60
-  echo "-- calls, main thread"; strace -r -e trace='!futex' -o st.txt $B -- sh -c "cmake --build build -j4 && ctest --test-dir build -j4" >/dev/null 2>&1; awk '$1>0.0015' st.txt | cut -c1-170 | head -40
-  echo "-- counts"; strace -f -c -o c.txt $B -- true >/dev/null 2>&1; head -14 c.txt
+  for i in 1 2 3; do eval "$B -- $T" >/dev/null 2>&1; done
+  for i in $(seq 15); do eval "$B -- $T" 2>&1 | grep "^LAP" ; done | awk '{v=$NF; $NF=""; $1=""; if(!($0 in a)) o[++n]=$0; a[$0]=a[$0]" "v} END{for(i=1;i<=n;i++){k=split(a[o[i]],x," "); for(p=1;p<k;p++) for(q=p+1;q<=k;q++) if(x[q]+0<x[p]+0){t=x[p];x[p]=x[q];x[q]=t}; m=x[int((k+1)/2)]; if(m>0.3) printf "%7.2f %s\n", m, o[i]}}'
 done

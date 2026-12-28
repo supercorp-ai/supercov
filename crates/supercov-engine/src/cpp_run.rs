@@ -336,20 +336,27 @@ impl InCopy<'_> {
         let adapter_started = Instant::now();
         let ambient = std::env::vars().collect::<BTreeMap<_, _>>();
         let says = Says::of(root, &expanded_command(root, self.command));
+crate::lap("run: says");
         let needed = builds(root, &files, &says);
 
+crate::lap("builds");
         let workspace_started = Instant::now();
         recover_cached_workspace(root, lock).map_err(said)?;
         let previous = cached_workspace_path(root, lock);
+crate::lap("recover workspace");
         let state = state_of(root, &previous);
         Again::forget(&state);
+crate::lap("again forget");
         let current = needed
             .iter()
             .all(|build| build.is_current(&state, root, &previous));
         // The project's own builds are of sources without probes.
+crate::lap("is current");
         let committed = committed(root);
         let mut left = built_files(root, &committed);
+crate::lap("built files");
         let mut reused = carried(root, &previous, &configured_in(&previous), current, &left);
+crate::lap("carried");
         // The copy a link is in is replaced: it is made again, not moved.
         let links = reused
             .extract_if(.., |path| previous.join(path).is_symlink())
@@ -391,12 +398,14 @@ impl InCopy<'_> {
             linked: &[],
             kept: &kept,
         };
+crate::lap("links");
         let (workspace, replaced) =
             replace_workspace_with_times(root, lock, &reused, &left, asked).map_err(said)?;
         for (link, to) in links {
             // fault-site: cpp-run.links
             let _ = create_link(&to, &workspace.join(link), false);
         }
+crate::lap("replace workspace");
         let workspace_preparation_ms = elapsed_ms(workspace_started);
 
         let roots =
@@ -406,18 +415,25 @@ impl InCopy<'_> {
         remove_scratch_tree_deferred(root, &evidence).map_err(said)?;
         // fault-site: cpp-run.evidence
         fs::create_dir_all(&evidence).map_err(said)?;
+crate::lap("evidence dir");
         let mut project =
             prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates)?;
+crate::lap("prepare project");
         name_the_copy(root, &workspace, &committed);
+crate::lap("name the copy");
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
                 wait_out(&state);
             }
+crate::lap("digests");
             keep_times(&replaced, &workspace);
+crate::lap("keep times");
             // fault-site: cpp-run.forget-replaced
             remove_scratch_tree_deferred(root, &replaced).map_err(said)?;
         }
+crate::lap("forget replaced");
         hide_rewritten_files(&workspace, &project.rewritten);
+crate::lap("hide");
         let place = Place {
             root: root.to_owned(),
             workspace: workspace.clone(),
@@ -427,11 +443,13 @@ impl InCopy<'_> {
         if state.json::<Place>("place.json").mutates != self.mutates {
             forget_compiled_headers(&workspace);
         }
+crate::lap("place");
         let paths = std::env::var_os("PATH").unwrap_or_default();
         state
             .keep_json("digests.json", &project.digests)
             .and_then(|()| state.keep_json("place.json", &place))
             .and_then(|()| make_tools(&state, self.program, &paths))?;
+crate::lap("keep json, make tools");
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,
@@ -488,9 +506,12 @@ impl InCopy<'_> {
         let options = SupervisionOptions::from_environment().map_err(said)?;
         // What is in the copy now is Supercov's; what the command adds to
         // it or changes is the command's, and belongs in the project.
+crate::lap("plan");
         let before = workspace_output_baseline(&workspace).map_err(said)?;
+crate::lap("output baseline");
         let started = SystemTime::now();
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
+crate::lap("TESTS");
         let phases = execution.phases.iter();
         let prepared = phases.filter(|phase| phase.kind != PhaseKind::Test);
         let instrumented_build_ms = prepared.map(|phase| phase.duration_ms as f64).sum::<f64>();
@@ -513,6 +534,7 @@ impl InCopy<'_> {
                 let _ = writeln!(diagnostics, "{line}");
             }
         }
+crate::lap("sync outputs");
         if let Some(signal) = execution.interrupted_signal {
             return Err(format!(
                 "the test command was interrupted by {}; no run was published",
@@ -532,6 +554,7 @@ impl InCopy<'_> {
             return Err(nothing_recorded(&self.command.join(" "), exit_code));
         }
         recorded_in.replace(Some(evidence));
+crate::lap("read processes");
         let configured = configured_in(&workspace);
         let mut tests = Vec::new();
         for build in &configured {
@@ -551,15 +574,18 @@ impl InCopy<'_> {
                 tests.extend(ran);
             }
         }
+crate::lap("test logs");
         tests.extend(of_automake(&processes, &workspace));
         let ran = everything(&processes);
         let dropped = state.json::<Dropped>(DROPPED);
+crate::lap("everything");
         let compiled = compiled(&state);
         let listed = if self.mutates {
             of_the_build(&state, &project, &compiled, &dropped)?
         } else {
             BuiltMutants::default()
         };
+crate::lap("compiled");
         let measured = measure(&mut project, &compiled, &dropped, &ran, roots.as_ref())?;
         if measured.files == 0 {
             return Err(
@@ -567,6 +593,7 @@ impl InCopy<'_> {
                     .into(),
             );
         }
+crate::lap("measure");
         let files = [&project.files.tests[..], &project.files.sources].concat();
         let naming = Naming {
             workspace: &workspace,
@@ -575,6 +602,7 @@ impl InCopy<'_> {
             tests: project.files.tests.len(),
         };
         let mut recorded = credit(processes, tests, &naming, &measured, exit_code);
+crate::lap("credit");
         if self.mutates {
             // Nothing asks a run's record how to run its programs again.
             let mut programs = std::mem::take(&mut recorded.programs);
@@ -622,6 +650,7 @@ pub fn run_direct_cpp(
     if request.command.is_empty() {
         return Err("test command must not be empty".into());
     }
+crate::lap("start");
     let total_started = Instant::now();
     // fault-site: cpp-run.canonicalize
     let root = canonicalize_simplified(&request.root)
@@ -643,13 +672,17 @@ pub fn run_direct_cpp(
             );
         }
 
+crate::lap("lock, recover");
         let adapter_started = Instant::now();
         let ambient = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
         let source_roots = configured_source_roots(&ambient);
         let files = discover_cpp_files(&root, source_roots.is_some())?;
+crate::lap("discover");
         let paths = cpp_integrity_inputs(&files, &request.command).assertion_paths();
         let source_inputs = crate::source_capture::capture(&root, "cpp", paths)?;
+crate::lap("source capture");
         let integrity = integrity_of(&root, &files, &request.command, source_roots.as_deref())?;
+crate::lap("integrity");
         let copy = InCopy {
             root: &root,
             command: &request.command,
@@ -662,7 +695,9 @@ pub fn run_direct_cpp(
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         crate::lifecycle::sweep_replaced_beside_tests(&root);
         let adapter_ms = elapsed_ms(adapter_started);
+crate::lap("beside tests");
         let ran = copy.run(files, diagnostics, &recorded_in)?;
+crate::lap("ran");
         let publication_started = ran.ended;
         let (measured, recorded, exit_code) = (ran.measured, ran.recorded, ran.exit_code);
         let mut run = build_frontend_run(OwnedRunInputs {
@@ -676,12 +711,15 @@ pub fn run_direct_cpp(
             test_exit_code: exit_code,
             coverage_model: cpp_coverage_model(),
         });
+crate::lap("build run");
         name_kinds(&mut run.request.raw_results);
         // Before anything is written: a run that cannot be read back is not
         // a run.
         validate_frontend_report_request(&run.declaration, &run.request).map_err(said)?;
+crate::lap("validate");
         let archive_path = work_directory.join("evidence.raw.gz");
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
+crate::lap("join inputs");
         let mut entries = run.archive_entries();
         // As `supercov mutants` measures: the run's mutants, which its pass
         // plans from without measuring again.
@@ -693,7 +731,9 @@ pub fn run_direct_cpp(
                 contents: serde_json::to_vec(&listed).expect("plain data serializes"),
             });
         }
+crate::lap("entries");
         let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
+crate::lap("archive");
         let metadata = RunMetadata {
             id: request.run_id.clone(),
             started_at: request.started_at.clone(),
@@ -730,8 +770,10 @@ pub fn run_direct_cpp(
         };
         let run_directory =
             publish_archived_run(&root, &metadata, &archive_path, archived).map_err(said)?;
+crate::lap("publish");
         // fault-site: cpp-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(said)?;
+crate::lap("finalize");
         if copy.mutates {
             ran.state.forget_evidence(&root);
         }
@@ -755,6 +797,7 @@ pub fn run_direct_cpp(
     if result.is_err() {
         let _ = remove_stored_tree_deferred(&root, &work_directory);
     }
+crate::lap("rest");
     let release = lock.release().map_err(said);
     result.and_then(|result| release.map(|()| result))
 }

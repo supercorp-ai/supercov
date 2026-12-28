@@ -814,12 +814,14 @@ pub(crate) fn prepare_cpp_project(
         );
     }
     let planned = read_and_plan(workspace, &files.sources, mutates, Some(state))?;
+crate::lap("  read and plan");
     let (sources, planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let texts = files.sources.iter().zip(sources.iter().map(Vec::as_slice));
     let texts = texts.collect::<Vec<_>>();
     let mut layout = state.json::<Layout>("layout.json");
     let taken = planned.iter().map(|file| file.taken);
     layout.place(&files.sources.iter().zip(taken).collect::<Vec<_>>());
+crate::lap("  layout");
     let (threads, kind) = match files.threads {
         true => ("#define __SCV_THREADS\n", "-threads"),
         false => ("", ""),
@@ -837,6 +839,7 @@ pub(crate) fn prepare_cpp_project(
     let dropped = before.into_iter();
     let dropped = dropped.filter(|(file, (digest, _))| digests.get(file) == Some(digest));
     let dropped = dropped.collect::<Dropped>();
+crate::lap("  digests");
     let none = BTreeSet::new();
     let items = texts.iter().zip(&planned).collect::<Vec<_>>();
     let written = crate::threads::parallel_deep(&items, |((file, source), planned)| {
@@ -858,6 +861,7 @@ pub(crate) fn prepare_cpp_project(
         replace(&workspace.join(file), &written.text).map(|()| Some((*file).clone()))
     });
     let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
+crate::lap("  write");
     let hooks = crate::threads::parallel_map(&files.tests, |file| {
         let name = file.rsplit('/').next().unwrap_or(file);
         if !is_unit(name) {
@@ -873,6 +877,7 @@ pub(crate) fn prepare_cpp_project(
         replace(&workspace.join(file), &hooked).map(|()| Some(file.clone()))
     });
     let hooks = hooks.into_iter().collect::<Result<Vec<_>, String>>()?;
+crate::lap("  hooks");
     let rewritten = written.into_iter().chain(hooks).flatten().collect();
     let size = format!("#define __SCV_N {}\n{threads}{switches}", layout.size);
     let mut headers = [
