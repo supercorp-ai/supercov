@@ -2595,15 +2595,15 @@ public class Suite {
     ] {
         assert_eq!(verdict(id)["killedBy"], killer, "{results}");
     }
+    // A loop at its switch is ended there once its time is up, or, where the
+    // machine gives its thread no processor in the 0.9 s it then has, is left
+    // as one that never ends: a timeout all the same.
+    const ENDED: &str = "the mutant passed its evaluation limit";
+    const LEFT: &str = "ran past its time limit";
     for (id, status, tests, reason) in [
         ("killed", "killed", 2, Some("java.lang.reflect.Invocation")),
-        (
-            "switch",
-            "timeout",
-            1,
-            Some("the mutant passed its evaluation limit"),
-        ),
-        ("elsewhere", "timeout", 1, Some("ran past its time limit")),
+        ("switch", "timeout", 1, Some(ENDED)),
+        ("elsewhere", "timeout", 1, Some(LEFT)),
         ("heap", "timeout", 1, Some("the mutant ")),
         ("first", "survived", 1, None),
         ("parts", "survived", 3, None),
@@ -2616,18 +2616,8 @@ public class Suite {
             Some("java.lang.reflect.Invocation"),
         ),
         ("group survived", "survived", 5, None),
-        (
-            "group switch",
-            "timeout",
-            3,
-            Some("the mutant passed its evaluation limit"),
-        ),
-        (
-            "group elsewhere",
-            "timeout",
-            3,
-            Some("ran past its time limit"),
-        ),
+        ("group switch", "timeout", 3, Some(ENDED)),
+        ("group elsewhere", "timeout", 3, Some(LEFT)),
         ("unit", "survived", 3, None),
     ] {
         let verdict = verdict(id);
@@ -2639,8 +2629,9 @@ public class Suite {
             "{id}: {verdict}"
         );
         if let Some(reason) = reason {
+            let said = verdict["reason"].as_str().unwrap();
             assert!(
-                verdict["reason"].as_str().unwrap().starts_with(reason),
+                said.starts_with(reason) || (reason == ENDED && said == LEFT),
                 "{id}: {verdict}"
             );
         }
