@@ -415,6 +415,7 @@ fn run_direct_rust_timed(
             &integrity_inputs.execution_configuration,
             &request.command,
         );
+        crate::rust_cargo_configuration::recall_answers(&root);
         if mutants {
             build_cache_key.push_str("-mutants");
             selection.push_str("-mutants");
@@ -708,6 +709,7 @@ fn run_direct_rust_timed(
                 &run.artifact_files,
             )?;
         }
+        crate::rust_cargo_configuration::keep_answers(&root);
 
         let publication_started = Instant::now();
         let archive_path = root

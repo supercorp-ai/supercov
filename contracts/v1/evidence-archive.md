@@ -37,6 +37,14 @@ Required namespaces:
   place of the entry's previous reference (0 before the first), zigzag-encoded
   as a LEB128 number of up to nine bytes. A reader puts the ids back before it
   parses the entry. A reference to no place in the array is fatal corruption.
+  A snapshot's list of hits, each of them one of the ids, is the byte `0x02`,
+  how many there are, and each as it would be after `0x01`, without quotes or
+  commas. Its list of decisions is `0x03`, how many there are, and for each its
+  id the same way, how many evaluations it has, and each evaluation as one
+  number: from the highest bit down a one, two bits for each condition (0 not
+  evaluated, 1 false, 2 true), and the outcome. All are LEB128 numbers. A list
+  with an id that is not in the array, or an evaluation of more than 30
+  conditions, is JSON. A reader puts these lists back too, as compact JSON.
   Without this entry the records hold their ids as written.
 
 JSONL preserves one JSON object per line and a final newline. File names are

@@ -318,12 +318,12 @@ Java and Kotlin have no registry of their own here, so a JVM project takes the b
 | [Go](https://supercov.com/docs/go) | Available | nothing, `go run` fetches it | `go run github.com/supercorp-ai/supercov/cmd/supercov@latest -- go test ./...` |
 | [Java](https://supercov.com/docs/java) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- mvn test` |
 | [Kotlin](https://supercov.com/docs/kotlin) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- ./gradlew test` |
-| [PHP](https://supercov.com/docs/php) | Next release | `brew install supercorp-ai/tap/supercov` | `supercov -- vendor/bin/phpunit` |
-| [C#](https://supercov.com/docs/csharp) | Next release | `brew install supercorp-ai/tap/supercov` | `supercov -- dotnet test` |
-| [Dart and Flutter](https://supercov.com/docs/dart) | Next release | `brew install supercorp-ai/tap/supercov` | `supercov -- flutter test` |
-| [C](https://supercov.com/docs/cpp) | Next release | `brew install supercorp-ai/tap/supercov` | `supercov -- make test` |
-| [C++](https://supercov.com/docs/cpp) | Next release | `brew install supercorp-ai/tap/supercov` | `supercov -- ctest --test-dir build` |
-| [Swift](https://supercov.com/docs/swift) | Next release | `brew install supercorp-ai/tap/supercov` | `supercov -- swift test`, `supercov -- xcodebuild test ...` |
+| [PHP](https://supercov.com/docs/php) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- vendor/bin/phpunit` |
+| [C#](https://supercov.com/docs/csharp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- dotnet test` |
+| [Dart and Flutter](https://supercov.com/docs/dart) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- flutter test` |
+| [C](https://supercov.com/docs/cpp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- make test` |
+| [C++](https://supercov.com/docs/cpp) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- ctest --test-dir build` |
+| [Swift](https://supercov.com/docs/swift) | Available | `brew install supercorp-ai/tap/supercov` | `supercov -- swift test`, `supercov -- xcodebuild test ...` |
 | Zig | Coming soon | — | — |
 
 The `npx` path requires Node.js 22 or newer; the other installs need no Node. Rust support currently uses Rust 1.95; cargo-nextest 0.9.138 and newer are supported. Python support requires CPython 3.9 or newer and measures pytest and unittest runs. Ruby support requires Ruby 3.3 or newer and measures RSpec, Minitest, test-unit and Cucumber runs. Go support requires Go 1.22 or newer and measures `go test`. Java and Kotlin support requires a JDK 17 or newer with Maven or Gradle, and measures every JUnit Platform engine -- JUnit 5, JUnit 4 through Vintage, Kotest and Spock -- as well as TestNG. PHP support requires PHP 7.4 or newer and measures PHPUnit, Pest and ParaTest runs, without Xdebug or PCOV. C# support requires the .NET 8 SDK or newer and measures xUnit, NUnit and MSTest runs. Dart and Flutter support requires Dart 3.0 or Flutter 3.10, or newer, and measures `dart test` and `flutter test`, widget tests included. C and C++ support requires GCC 9, Clang 14 or Apple Clang 16, or newer, on Linux or macOS, and measures what CMake or a makefile builds. Swift support requires Swift 6.2 or newer on Linux or macOS, and measures the XCTest and Swift Testing tests of a Swift package.

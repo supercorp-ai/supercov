@@ -701,7 +701,7 @@ fn start_early(
                 // fault-site: javascript-run.start-early.wait
                 crate::lifecycle::atomic_cache_write(&project, &wait, WAIT.as_bytes()).ok()?;
             }
-            crate::early_start::EarlyStart::begin(
+            crate::early_start::EarlyStart::node(
                 &command,
                 &workspace,
                 environment_with(BTreeMap::new()),
@@ -1025,7 +1025,12 @@ fn run_javascript(
                 let _ = writeln!(
                     diagnostics,
                     "{}",
-                    missing_build_output_note(&missing, &project.unrun_build, &request.command)
+                    missing_build_output_note(
+                        &missing,
+                        workspace,
+                        &project.unrun_build,
+                        &request.command
+                    )
                 );
             }
             cleanup.record(workspace);
@@ -2132,19 +2137,39 @@ pub(crate) const BUILD_OUTPUTS: &[&str] = &[
     "out",
 ];
 
-/// The build output folders this checkout holds that the copy does not.
+/// The build output folders of this checkout that hold what the copy's do
+/// not: one git has something of is there with that alone.
 fn missing_build_output(root: &Path, workspace: &Path) -> Vec<&'static str> {
+    let lacks = |folder: &str| {
+        // fault-site: javascript-run.missing-build-output
+        let entries = crate::fault_fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten();
+        let copy = workspace.join(folder);
+        !copy.exists()
+            || entries
+                .flatten()
+                .any(|entry| !copy.join(entry.file_name()).exists())
+    };
     BUILD_OUTPUTS
         .iter()
         .copied()
-        .filter(|folder| root.join(folder).is_dir() && !workspace.join(folder).exists())
+        .filter(|folder| root.join(folder).is_dir() && lacks(folder))
         .collect()
 }
 
-fn missing_build_output_note(missing: &[&str], build: &[String], command: &[String]) -> String {
+fn missing_build_output_note(
+    missing: &[&str],
+    workspace: &Path,
+    build: &[String],
+    command: &[String],
+) -> String {
     let folders = missing
         .iter()
-        .map(|folder| format!("`{folder}/`"))
+        .map(|folder| {
+            let part = workspace.join(folder).exists();
+            format!("{}`{folder}/`", if part { "part of " } else { "" })
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!(

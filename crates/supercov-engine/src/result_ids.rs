@@ -10,8 +10,16 @@
 //! A reference is [`REFERENCE`] -- a byte no JSON holds -- and how far the
 //! id's place is from the one before it in the record, as a zigzag LEB128
 //! number: a record's hits are in order, as the ids are, so most are one
-//! byte. The reader puts the ids back as it reads each record, byte for byte
-//! what an archive without the table holds, so nothing else sees them.
+//! byte.
+//!
+//! What a record is mostly made of is written shorter still: a snapshot's
+//! hits as [`HITS`], how many, and that number of steps from id to id; its
+//! decisions as [`DECISIONS`], how many, and for each the step to its id, how
+//! many evaluations it has, and each of them as one number. Written out, with
+//! quotes and field names, they were two thirds of an archive's text.
+//!
+//! The reader puts all of it back as it reads each record, byte for byte what
+//! an archive without the table holds, so nothing else sees it.
 
 use std::{
     cell::Cell,
@@ -36,6 +44,13 @@ use crate::{
 pub(crate) const RESULT_IDS_ENTRY: &str = "result-ids.json";
 
 const REFERENCE: u8 = 1;
+const HITS: u8 = 2;
+const DECISIONS: u8 = 3;
+
+/// The most conditions an evaluation kept as a number has: two bits each,
+/// beside its outcome and the bit that says where they begin, in what nine
+/// bytes of a LEB128 number hold.
+const NUMBERED_CONDITIONS: usize = 30;
 
 /// The ids are written once where the results name each this many times, on
 /// average: below it the table costs about what it saves.
@@ -78,29 +93,29 @@ pub(crate) struct Packer<'a> {
 /// The list the results' hits are places in.
 struct Listed<'a> {
     names: &'a Arc<[String]>,
-    /// Each name's place in the table: none where it has none, or is written
-    /// with an escape, which a reference to it would leave out.
+    /// Each name's place in the table, if it has one.
     places: Vec<Option<i64>>,
 }
 
 impl<'a> Packer<'a> {
     pub(crate) fn new(ids: &[&'a str], results: &'a [RawTestResult]) -> Self {
-        let places = ids.iter().copied().zip(0..).collect::<FastMap<_, _>>();
+        // One written with an escape would be left out by a reference to it.
+        let escaped = |byte| matches!(byte, b'"' | b'\\' | 0..0x20);
+        let places = ids.iter().copied().zip(0..);
+        let places = places
+            .filter(|(id, _)| !id.bytes().any(escaped))
+            .collect::<FastMap<_, _>>();
         // A frontend's results share one list.
         let listed = results
             .iter()
             .flat_map(|result| &result.runtime)
             .find_map(|snapshot| snapshot.hits.names())
-            .map(|names| {
-                let escaped = |byte| matches!(byte, b'"' | b'\\' | 0..0x20);
-                let of = |name: &String| {
-                    let place = places.get(name.as_str()).copied();
-                    place.filter(|_| !name.bytes().any(escaped))
-                };
-                Listed {
-                    names,
-                    places: names.iter().map(of).collect(),
-                }
+            .map(|names| Listed {
+                names,
+                places: names
+                    .iter()
+                    .map(|name| places.get(name.as_str()).copied())
+                    .collect(),
             });
         Self { places, listed }
     }
@@ -189,25 +204,9 @@ impl PackedSnapshot<'_> {
             comparisons,
             phase_id,
         } = self.snapshot;
-        let mut bytes = Vec::with_capacity(128 + decisions.len() * 128 + hits.len() * 6);
+        let mut bytes = Vec::with_capacity(128 + decisions.len() * 6 + hits.len() * 2);
         bytes.extend_from_slice(b"{\"decisions\":");
-        list(&mut bytes, decisions, |bytes, decision| {
-            let DecisionSnapshot { id, vectors } = decision;
-            bytes.extend_from_slice(b"{\"id\":");
-            self.value(bytes, id);
-            bytes.extend_from_slice(b",\"vectors\":");
-            list(bytes, vectors, |bytes, vector| {
-                let McdcVector { values, outcome } = vector;
-                bytes.extend_from_slice(b"{\"values\":");
-                list(bytes, values, |bytes, value| {
-                    bytes.extend_from_slice(value.map_or(b"null", truth));
-                });
-                bytes.extend_from_slice(b",\"outcome\":");
-                bytes.extend_from_slice(truth(*outcome));
-                bytes.push(b'}');
-            });
-            bytes.push(b'}');
-        });
+        self.decisions(&mut bytes, decisions);
         bytes.extend_from_slice(b",\"hits\":");
         self.hits(&mut bytes, hits);
         bytes.extend_from_slice(b",\"events\":");
@@ -232,24 +231,66 @@ impl PackedSnapshot<'_> {
         self.packer.pack_into(bytes, value, self.previous);
     }
 
-    /// Each hit by its place in the table, or by its name where it has none.
     fn hits(&self, bytes: &mut Vec<u8>, hits: &Hits) {
+        let places = &self.packer.places;
         let listed = self.packer.listed.as_ref();
         let placed = listed.and_then(|listed| Some((listed, hits.places_in(listed.names)?)));
-        let Some((Listed { names, places }, hits)) = placed else {
-            return self.value(bytes, hits);
+        let step = |bytes: &mut _, place| {
+            step(bytes, self.previous, place?);
+            Some(())
         };
-        list(bytes, hits, |bytes, hit| {
-            let hit = *hit as usize;
-            match places[hit] {
-                Some(place) => {
-                    bytes.push(b'"');
-                    refer(bytes, self.previous, place);
-                    bytes.push(b'"');
-                }
-                None => self.value(bytes, &names[hit]),
-            }
-        });
+        let written = match placed {
+            Some((listed, hits)) => self.run(bytes, HITS, hits.len(), hits, |bytes, hit| {
+                step(bytes, listed.places[*hit as usize])
+            }),
+            None => self.run(bytes, HITS, hits.len(), hits.iter(), |bytes, hit| {
+                step(bytes, places.get(hit).copied())
+            }),
+        };
+        if written.is_none() {
+            self.value(bytes, hits);
+        }
+    }
+
+    fn decisions(&self, bytes: &mut Vec<u8>, decisions: &[DecisionSnapshot]) {
+        let written = self.run(
+            bytes,
+            DECISIONS,
+            decisions.len(),
+            decisions,
+            |bytes, DecisionSnapshot { id, vectors }| {
+                step(bytes, self.previous, *self.packer.places.get(id.as_str())?);
+                number(bytes, vectors.len() as u64);
+                vectors.iter().try_for_each(|vector| {
+                    number(bytes, numbered(vector)?);
+                    Some(())
+                })
+            },
+        );
+        if written.is_none() {
+            self.value(bytes, &decisions);
+        }
+    }
+
+    /// Writes `items`, of which there are `count`, after `code`; nothing
+    /// where one of them cannot be written so.
+    fn run<T>(
+        &self,
+        bytes: &mut Vec<u8>,
+        code: u8,
+        count: usize,
+        items: impl IntoIterator<Item = T>,
+        mut write: impl FnMut(&mut Vec<u8>, T) -> Option<()>,
+    ) -> Option<()> {
+        let (start, previous) = (bytes.len(), self.previous.get());
+        bytes.push(code);
+        number(bytes, count as u64);
+        let written = items.into_iter().try_for_each(|item| write(bytes, item));
+        if written.is_none() {
+            bytes.truncate(start);
+            self.previous.set(previous);
+        }
+        written
     }
 }
 
@@ -259,32 +300,36 @@ impl Serialize for PackedSnapshot<'_> {
     }
 }
 
-fn truth(value: bool) -> &'static [u8] {
-    if value { b"true" } else { b"false" }
-}
-
-fn list<T>(bytes: &mut Vec<u8>, items: &[T], mut write: impl FnMut(&mut Vec<u8>, &T)) {
-    bytes.push(b'[');
-    items.iter().enumerate().for_each(|(index, item)| {
-        if index > 0 {
-            bytes.push(b',');
-        }
-        write(bytes, item);
-    });
-    bytes.push(b']');
-}
-
 /// A reference to `place`, from the one before it.
 fn refer(bytes: &mut Vec<u8>, previous: &Cell<i64>, place: i64) {
-    let distance = place - previous.replace(place);
     bytes.push(REFERENCE);
+    step(bytes, previous, place);
+}
+
+/// How far `place` is from the one before it.
+fn step(bytes: &mut Vec<u8>, previous: &Cell<i64>, place: i64) {
+    let distance = place - previous.replace(place);
     // Zigzag: the sign in the lowest bit, so a step back is short too.
-    let mut number = ((distance << 1) ^ (distance >> 63)) as u64;
+    number(bytes, ((distance << 1) ^ (distance >> 63)) as u64);
+}
+
+/// `number` as LEB128.
+fn number(bytes: &mut Vec<u8>, mut number: u64) {
     while number > 0x7f {
         bytes.push(number as u8 | 0x80);
         number >>= 7;
     }
     bytes.push(number as u8);
+}
+
+/// An evaluation as a number: a one, two bits for each condition from the
+/// first on -- 0 not evaluated, 1 false, 2 true -- and the outcome.
+fn numbered(vector: &McdcVector) -> Option<u64> {
+    let McdcVector { values, outcome } = vector;
+    let conditions = values.iter().fold(1, |number, value| {
+        number << 2 | value.map_or(0, |value| 1 + u64::from(value))
+    });
+    (values.len() <= NUMBERED_CONDITIONS).then_some(conditions << 1 | u64::from(*outcome))
 }
 
 /// Compact JSON, except that a string that is an id is a reference to it, and
@@ -363,34 +408,113 @@ impl Ids {
         serde_json::from_slice(contents).map(Self)
     }
 
-    /// `record` with its ids put back, or none where a reference is not to
-    /// one of them.
+    /// `record` as it was before it was packed, or none where it is not one
+    /// that was.
     pub(crate) fn unpack(&self, record: &[u8]) -> Option<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(record.len() * 4);
-        let mut pieces = record;
-        let mut place = 0_i64;
-        while let Some(at) = memchr::memchr(REFERENCE, pieces) {
-            bytes.extend_from_slice(&pieces[..at]);
-            let mut number = 0_u64;
-            let mut length = 0;
-            let encoded = &pieces[at + 1..];
-            loop {
-                let byte = *encoded.get(length).filter(|_| length < 9)?;
-                number |= u64::from(byte & 0x7f) << (7 * length);
-                length += 1;
-                if byte < 0x80 {
-                    break;
-                }
+        let mut bytes = Vec::with_capacity(record.len() * 8);
+        let mut packed = Packed {
+            rest: record,
+            place: 0,
+            ids: &self.0,
+        };
+        while let Some(at) = memchr::memchr3(REFERENCE, HITS, DECISIONS, packed.rest) {
+            let (text, code) = packed.rest.split_at(at);
+            bytes.extend_from_slice(text);
+            packed.rest = &code[1..];
+            match code[0] {
+                REFERENCE => bytes.extend_from_slice(packed.id()?.as_bytes()),
+                HITS => packed.list(&mut bytes, |packed, bytes| {
+                    bytes.push(b'"');
+                    bytes.extend_from_slice(packed.id()?.as_bytes());
+                    bytes.push(b'"');
+                    Some(())
+                })?,
+                _ => packed.list(&mut bytes, |packed, bytes| {
+                    bytes.extend_from_slice(b"{\"id\":\"");
+                    bytes.extend_from_slice(packed.id()?.as_bytes());
+                    bytes.extend_from_slice(b"\",\"vectors\":");
+                    packed.list(bytes, Packed::evaluation)?;
+                    bytes.push(b'}');
+                    Some(())
+                })?,
             }
-            // From a place in the table, by nine bytes' 63 bits at most: no
-            // overflow.
-            place += (number >> 1) as i64 ^ -((number & 1) as i64);
-            let id = self.0.get(usize::try_from(place).ok()?)?;
-            bytes.extend_from_slice(id.as_bytes());
-            pieces = &encoded[length..];
         }
-        bytes.extend_from_slice(pieces);
+        bytes.extend_from_slice(packed.rest);
         Some(bytes)
+    }
+}
+
+/// A packed record being read: none where what comes is not as it is written.
+struct Packed<'a> {
+    rest: &'a [u8],
+    /// Where in the table the last id was.
+    place: i64,
+    ids: &'a [String],
+}
+
+impl<'a> Packed<'a> {
+    /// A number of nine bytes at most, which is less than 2^63.
+    fn number(&mut self) -> Option<u64> {
+        let mut number = 0;
+        for length in 0..9 {
+            let (byte, rest) = self.rest.split_first()?;
+            self.rest = rest;
+            number |= u64::from(byte & 0x7f) << (7 * length);
+            if *byte < 0x80 {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    fn id(&mut self) -> Option<&'a str> {
+        let number = self.number()?;
+        // From a place in the table, by less than 2^62: no overflow.
+        self.place += (number >> 1) as i64 ^ -((number & 1) as i64);
+        let id = self.ids.get(usize::try_from(self.place).ok()?)?;
+        Some(id)
+    }
+
+    /// As many of what `item` writes as the number that comes says.
+    fn list(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        item: impl Fn(&mut Self, &mut Vec<u8>) -> Option<()>,
+    ) -> Option<()> {
+        bytes.push(b'[');
+        for index in 0..self.number()? {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            item(self, bytes)?;
+        }
+        bytes.push(b']');
+        Some(())
+    }
+
+    /// An evaluation, from its number.
+    fn evaluation(&mut self, bytes: &mut Vec<u8>) -> Option<()> {
+        let truth = |value: bool| if value { &b"true"[..] } else { b"false" };
+        let number = self.number()?;
+        let (conditions, outcome) = (number >> 1, number & 1 == 1);
+        // The one they begin with is at an even place.
+        let begins = conditions.checked_ilog2().filter(|place| place % 2 == 0)?;
+        bytes.extend_from_slice(b"{\"values\":[");
+        for place in (0..begins).step_by(2).rev() {
+            bytes.extend_from_slice(match conditions >> place & 3 {
+                0 => b"null",
+                1 => truth(false),
+                2 => truth(true),
+                _ => return None,
+            });
+            if place > 0 {
+                bytes.push(b',');
+            }
+        }
+        bytes.extend_from_slice(b"],\"outcome\":");
+        bytes.extend_from_slice(truth(outcome));
+        bytes.push(b'}');
+        Some(())
     }
 }
 
@@ -507,12 +631,74 @@ mod tests {
         assert!(packer.listed.is_some());
         for result in &results {
             let packed = packer.pack_result(result);
-            assert_eq!(packed, Packer::new(&ids, &[]).pack(result, &Cell::new(0)));
+            assert_eq!(packed, Packer::new(&ids, &[]).pack_result(result));
             assert_eq!(
                 unpacked(&ids, &packed).unwrap(),
                 serde_json::to_string(result).unwrap()
             );
         }
+    }
+
+    /// Decisions are one run of numbers where each has its place and its
+    /// evaluations fit one: at the most conditions that do, and one more; and
+    /// a hit or a decision the table has not leaves the rest as they were.
+    #[test]
+    fn a_snapshot_that_is_not_all_numbers_is_written_out() {
+        let ids = ["a", "b", "c"];
+        let evaluated = |id: &str, conditions: usize| {
+            let values = [Some(true), None, Some(false)];
+            let values = values.into_iter().cycle().take(conditions).collect();
+            DecisionSnapshot {
+                id: id.into(),
+                vectors: vec![
+                    McdcVector {
+                        values,
+                        outcome: true,
+                    },
+                    McdcVector {
+                        values: Vec::new(),
+                        outcome: false,
+                    },
+                ],
+            }
+        };
+        let packed = |decisions, hits: &[&str]| {
+            let hits = hits.iter().map(|hit| (*hit).to_owned()).collect::<Vec<_>>();
+            let snapshot = RuntimeSnapshot {
+                decisions,
+                hits: hits.into(),
+                ..RuntimeSnapshot::default()
+            };
+            let packer = Packer::new(&ids, &[]);
+            let previous = Cell::new(0);
+            let packed = PackedSnapshot {
+                snapshot: &snapshot,
+                packer: &packer,
+                previous: &previous,
+            };
+            let bytes = packed.bytes();
+            assert_eq!(
+                unpacked(&ids, &bytes).unwrap(),
+                serde_json::to_string(&snapshot).unwrap()
+            );
+            [&b"\"decisions\":\x03"[..], b"\"hits\":\x02"]
+                .map(|run| memchr::memmem::find(&bytes, run).is_some())
+        };
+        assert_eq!(
+            packed(vec![evaluated("c", 30), evaluated("b", 2)], &["a", "c"]),
+            [true, true]
+        );
+        assert_eq!(
+            packed(vec![evaluated("b", 1), evaluated("c", 31)], &["b"]),
+            [false, true]
+        );
+        assert_eq!(
+            packed(
+                vec![evaluated("b", 1), evaluated("elsewhere", 1)],
+                &["c", "a \"x\""]
+            ),
+            [false, false]
+        );
     }
 
     /// Takes `room` bytes, then fails.
@@ -563,6 +749,11 @@ mod tests {
     fn a_reference_to_no_id_is_refused() {
         let ids = ["a", "b"];
         assert_eq!(unpacked(&ids, b"\"\x01\x02\"").unwrap(), "\"b\"");
+        assert_eq!(unpacked(&ids, b"\x02\x00").unwrap(), "[]");
+        assert_eq!(
+            unpacked(&ids, b"\x03\x01\x02\x01\x0d").unwrap(),
+            r#"[{"id":"b","vectors":[{"values":[true],"outcome":true}]}]"#
+        );
         for damaged in [
             // Past the table, before it, cut short, and endless.
             &b"\"\x01\x04\""[..],
@@ -572,6 +763,20 @@ mod tests {
             b"\"\x01",
             b"\"\x01\x80",
             b"\"\x01\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01\"",
+            // Hits without a number of them, fewer than it says, and of none.
+            b"\x02",
+            b"\x02\x02\x02",
+            b"\x02\x01\x04",
+            // Decisions alike, and one without its evaluations.
+            b"\x03",
+            b"\x03\x01\x04",
+            b"\x03\x01\x02",
+            b"\x03\x01\x02\x01",
+            // Evaluations that do not say where they begin, and one of a
+            // condition that is nothing.
+            b"\x03\x01\x02\x01\x01",
+            b"\x03\x01\x02\x01\x04",
+            b"\x03\x01\x02\x01\x0e",
         ] {
             assert_eq!(unpacked(&ids, damaged), None, "{damaged:?}");
         }

@@ -224,8 +224,13 @@ function dart() {
   assert.deepEqual(testsOf(project, 'lib/shapes.dart:22'), ['of less']);
 
   // A program compiled ahead of time, and the ways to say `dart test`.
-  measured(project, ['dart', 'test', '--compiler=exe', 'test/more']);
-  assert.equal(query(project, []).tests, 3);
+  // On Windows, Dart 3.0 itself now and then waits for ever for the end of
+  // such a program: 6 of 913 runs without Supercov, 8 of 913 with it.
+  const told = run('dart', ['--version'], project);
+  if (!(windows && /version: 3\.0\./u.test(told.stdout + told.stderr))) {
+    measured(project, ['dart', 'test', '--compiler=exe', 'test/more']);
+    assert.equal(query(project, []).tests, 3);
+  }
   measured(project, ['dart', 'run', 'test', 'test/more']);
   assert.equal(query(project, []).tests, 3);
 
