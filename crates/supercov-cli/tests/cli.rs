@@ -36996,7 +36996,35 @@ fn a_playwright_pass_resumes_where_its_budget_stopped_it() {
     );
     project.write(
         "tests/purchase.spec.js",
-        "import { test, expect } from \"@playwright/test\";\ntest.describe.configure({ mode: \"serial\" });\nfor (const step of [1, 2, 3, 4, 5]) {\n  test(`waits ${step}`, async ({ page }) => {\n    await page.goto(\"/\");\n    await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 20_000 });\n  });\n}\ntest(\"waits 6 and is ready\", async ({ page }) => {\n  await page.goto(\"/\");\n  await expect(page.locator(\"#state\")).toHaveText(\"Active\", { timeout: 20_000 });\n  expect(await page.evaluate(() => window.ready)).toBe(true);\n});\n",
+        // The page once never became active, for 20 s, with a mutant that
+        // changes nothing of it: a failure says what the page asked for.
+        r##"import { test, expect } from "@playwright/test";
+test.describe.configure({ mode: "serial" });
+const active = async (page) => {
+  const from = Date.now();
+  const seen = [];
+  const note = (what) => (request) => seen.push(`${Date.now() - from} ms ${what} ${request.url()} ${request.failure()?.errorText ?? ""}`);
+  page.on("request", note("asked for"));
+  page.on("requestfinished", note("got"));
+  page.on("requestfailed", note("lost"));
+  page.on("pageerror", (error) => seen.push(String(error)));
+  await page.goto("/");
+  try {
+    await expect(page.locator("#state")).toHaveText("Active", { timeout: 20_000 });
+  } catch (error) {
+    throw new Error(`the page: ${seen.join("; ")}\n${error.message}`);
+  }
+};
+for (const step of [1, 2, 3, 4, 5]) {
+  test(`waits ${step}`, async ({ page }) => {
+    await active(page);
+  });
+}
+test("waits 6 and is ready", async ({ page }) => {
+  await active(page);
+  expect(await page.evaluate(() => window.ready)).toBe(true);
+});
+"##,
     );
     project.git(&["init", "-q"]);
     project.commit("strong playwright resume");

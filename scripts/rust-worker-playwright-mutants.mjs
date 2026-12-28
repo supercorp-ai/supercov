@@ -127,13 +127,24 @@ const verdicts = () => {
 };
 const said = (mutants) => mutants.map((mutant) => `${mutant.id} (line ${mutant.span.start[0]}): ${JSON.stringify(mutant.strong)}`).join('\n');
 
+// Who listens on a port of the range the suite's is drawn from. Once, on
+// 2026-12-25, the second run's Worker found the port taken 23 s after
+// Playwright had found it free, and nothing said by whom.
+const listeners = () =>
+  process.platform === 'linux'
+    ? run(root, 'ss', ['-ltnp']).stdout.split('\n').filter((line) => /:2[0-7]\d{3}\s/u.test(line)).join('\n')
+    : '';
+
 function strongPass(label, command) {
   const measured = run(root, binary, ['--', ...command]);
   console.log(`[rust-worker-playwright-mutants] ${label}: measured, ${took()}`);
+  if (measured.status !== 0) console.log(`listening now (the suite's port is ${port}):\n${listeners()}`);
   assert.equal(measured.status, 0, `${measured.stdout}${measured.stderr}`);
   assert.match(measured.stderr, /Rust Worker coverage/u, measured.stderr);
   const pass = run(root, binary, ['runs', 'latest', 'mutants', 'test', '--json'], { SUPERCOV_PROGRESS_INTERVAL_MS: '20000', SUPERCOV_STRONG_KEEP: '1' }, 10 * 60 * 1000);
   console.log(`[rust-worker-playwright-mutants] ${label}: strong pass, ${took()}`);
+  const left = listeners();
+  if (left) console.log(`still listening after the pass (the suite's port is ${port}):\n${left}`);
   console.log(pass.stderr.split('\n').filter((line) => line.startsWith('[supercov]')).join('\n'));
   if (pass.status !== 0) {
     // What the suite and its Worker said, the pass cut short or failed.
