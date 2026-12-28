@@ -1,0 +1,1 @@
+- The first Swift run in a project is about 3 seconds shorter where nothing on the machine has used Swift's own parser before, as on most CI machines: Supercov's part of the build takes 4.4 s there instead of 7.6 s.

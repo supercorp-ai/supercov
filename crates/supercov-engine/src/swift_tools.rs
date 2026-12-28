@@ -202,6 +202,30 @@ impl Toolchain {
         run(&self.environment, program, arguments, directory)
     }
 
+    /// The interfaces of the toolchain's parser, made [`lighter`]. The first
+    /// program on a machine that is built with that parser has the compiler
+    /// read all of them, 1 MB and more, which takes longer than the rewriter
+    /// itself. The compiler keeps what it read for the user, by where the
+    /// interface is: so these are the user's as well, and not the project's.
+    fn interfaces(&self) -> Option<PathBuf> {
+        let mut digest = Sha256::new();
+        digest.update(&self.identity);
+        digest.update(LIGHTER);
+        let place = cache_of(&self.environment)?.join(format!("supercov/swift/{}", short(digest)));
+        let made = made_whole(&place, |making| {
+            interfaces_in(&self.host)
+                .and_then(|interfaces| {
+                    interfaces.iter().try_for_each(|(module, name)| {
+                        let text = fs::read_to_string(self.host.join(module).join(name))?;
+                        fs::create_dir_all(making.join(module))?;
+                        fs::write(making.join(module).join(name), lighter(&text))
+                    })
+                })
+                .map_err(|error| failed(&self.host, error))
+        });
+        made.ok().map(|()| place)
+    }
+
     /// The rewriter, built the first time with this toolchain.
     pub(crate) fn rewriter(&self, home: &Path) -> Result<PathBuf, String> {
         let mut digest = Sha256::new();
@@ -211,35 +235,44 @@ impl Toolchain {
             let sources = SOURCES
                 .iter()
                 .filter(|(path, _)| path.starts_with("rewriter/"))
-                .map(|(path, _)| home.join(path).display().to_string());
+                .map(|(path, _)| home.join(path).display().to_string())
+                .collect::<Vec<_>>();
             let host = self.host.display().to_string();
             let program = making.join("rewriter").display().to_string();
-            // Optimized it takes six times as long to compile, which it never
-            // makes up for: what parses for it is the toolchain's own.
-            let mut arguments = [
-                "-Onone",
-                "-wmo",
-                "-suppress-warnings",
-                "-module-name",
-                "SupercovRewriter",
-                "-I",
-                &host,
-                "-L",
-                &host,
-                "-Xlinker",
-                "-rpath",
-                "-Xlinker",
-                &host,
-                "-o",
-                &program,
-            ]
-            .map(str::to_owned)
-            .to_vec();
-            arguments.extend(sources);
-            let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-            let mut command = command(&self.environment, "swiftc", &arguments, Some(making));
-            // fault-site: swift-tools.rewriter
-            ended("swiftc", &arguments, command.launch_output()).map(drop)
+            let build = |lighter: Option<&str>| {
+                let mut arguments = Vec::new();
+                arguments.extend(lighter.into_iter().flat_map(|lighter| ["-I", lighter]));
+                // Optimized it takes six times as long to compile, which it
+                // never makes up for: what parses for it is the toolchain's.
+                arguments.extend([
+                    "-Onone",
+                    "-wmo",
+                    "-suppress-warnings",
+                    "-module-name",
+                    "SupercovRewriter",
+                    "-I",
+                    &host,
+                    "-L",
+                    &host,
+                    "-Xlinker",
+                    "-rpath",
+                    "-Xlinker",
+                    &host,
+                    "-o",
+                    &program,
+                ]);
+                arguments.extend(sources.iter().map(String::as_str));
+                let mut command = command(&self.environment, "swiftc", &arguments, Some(making));
+                // fault-site: swift-tools.rewriter
+                ended("swiftc", &arguments, command.launch_output()).map(drop)
+            };
+            let lighter = self.interfaces();
+            let lighter = lighter.map(|place| place.display().to_string());
+            // A Swift that refuses them gets its own.
+            match &lighter {
+                Some(lighter) => build(Some(lighter)).or_else(|_| build(None)),
+                None => build(None),
+            }
         })
         .map_err(|why| {
             format!(
@@ -249,6 +282,66 @@ impl Toolchain {
         })?;
         Ok(place.join("rewriter"))
     }
+}
+
+/// Another number for each way [`lighter`] makes them.
+const LIGHTER: &str = "1";
+
+/// Where programs keep what they can make again for the user.
+fn cache_of(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let of = |name: &str| {
+        let mut variables = environment.iter().rev();
+        let found = variables.find(|(variable, value)| variable == name && !value.is_empty());
+        found.map(|(_, value)| PathBuf::from(value))
+    };
+    let own = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    let cache = of("XDG_CACHE_HOME").or_else(|| Some(of("HOME")?.join(own)));
+    cache.filter(|cache| cache.is_absolute())
+}
+
+/// The interfaces of the modules in `host` that are for everyone, by the
+/// directory each is in.
+fn interfaces_in(host: &Path) -> std::io::Result<Vec<(OsString, OsString)>> {
+    let mut found = Vec::new();
+    for module in fs::read_dir(host)? {
+        let module = module?;
+        if module.path().extension() != Some(OsStr::new("swiftmodule")) {
+            continue;
+        }
+        for file in fs::read_dir(module.path())? {
+            let name = file?.file_name();
+            let said = name.to_string_lossy();
+            if said.ends_with(".swiftinterface") && !said.ends_with(".private.swiftinterface") {
+                found.push((module.file_name(), name));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// An interface that the compiler reads in half the time. It is not to
+/// optimize what it makes of it, and a node of the syntax does not say what
+/// unexpected text was at each place in it, which the rewriter never asks. A
+/// library built for it is one that has more in it, as a newer version has.
+fn lighter(interface: &str) -> String {
+    let mut lighter = String::with_capacity(interface.len());
+    let mut left_out = false;
+    for line in interface.split_inclusive('\n') {
+        if left_out {
+            left_out = line.trim_end() != "  }";
+        } else if line.starts_with("// swift-module-flags:") {
+            lighter.push_str(&line.replace(" -O ", " -Onone "));
+        } else if line.starts_with("  public var unexpected") && line.trim_end().ends_with('{') {
+            left_out = true;
+        } else {
+            lighter.push_str(line);
+        }
+    }
+    lighter
 }
 
 /// The first two numbers of `Apple Swift version 6.4.4 (…)`.
@@ -359,6 +452,87 @@ mod tests {
         assert_eq!(found(&[], "swift"), Path::new("swift"));
         let path = [("PATH".into(), "/nowhere".into())];
         assert_eq!(found(&path, "swift"), Path::new("swift"));
+    }
+
+    #[test]
+    fn an_interface_is_made_lighter() {
+        let interface = "// swift-module-flags: -target x -O -module-name A\npublic struct Call {\n  public var unexpectedBeforeCallee: Swift.Int? {\n    get\n    set(value)\n  }\n  public var callee: Swift.Int {\n    get\n  }\n  public var unexpectedNothing: Swift.Int\n}\n";
+        assert_eq!(
+            lighter(interface),
+            "// swift-module-flags: -target x -Onone -module-name A\npublic struct Call {\n  public var callee: Swift.Int {\n    get\n  }\n  public var unexpectedNothing: Swift.Int\n}\n"
+        );
+    }
+
+    #[test]
+    fn what_can_be_made_again_is_in_the_user_s_cache() {
+        let home = std::env::temp_dir();
+        let of = |given: &[(&str, &Path)]| {
+            let given = given.iter();
+            let given = given.map(|(name, value)| (OsString::from(name), OsString::from(value)));
+            cache_of(&given.collect::<Vec<_>>())
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[("HOME", Path::new("here"))]), None);
+        let there = home.join("there");
+        assert_eq!(
+            of(&[("HOME", &home), ("XDG_CACHE_HOME", &there)]),
+            Some(there)
+        );
+        let own = of(&[("XDG_CACHE_HOME", Path::new("")), ("HOME", &home)]).unwrap();
+        assert!(own.starts_with(&home) && own != home);
+    }
+
+    /// The rewriter is built with the lighter interfaces, and with the
+    /// toolchain's own where the compiler refuses those.
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_may_refuse_the_lighter_interfaces() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let name = format!("supercov-swift-lighter-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let module = root.join("host/SwiftSyntax.swiftmodule");
+        fs::create_dir_all(&module).unwrap();
+        fs::create_dir_all(root.join("host/compiler")).unwrap();
+        for name in ["x.swiftinterface", "x.private.swiftinterface", "x.swiftdoc"] {
+            fs::write(module.join(name), "public struct A {\n}\n").unwrap();
+        }
+        let compiler = root.join("swiftc");
+        fs::write(&compiler, "#!/bin/sh\necho \"$1 $2\" >> \"$HERE/asked\"\n[ \"$1\" != -I ] || [ ! -e \"$HERE/refuses\" ] || exit 1\nwhile [ \"$1\" != -o ]; do shift; done\necho > \"$2\"\n").unwrap();
+        fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let variables = [
+            ("PATH", root.clone()),
+            ("HERE", root.clone()),
+            ("XDG_CACHE_HOME", root.join("cache")),
+        ];
+        let toolchain = Toolchain {
+            environment: variables
+                .map(|(name, value)| (name.into(), value.into()))
+                .into(),
+            identity: "6".into(),
+            version: (6, 4),
+            modules: Vec::new(),
+            host: root.join("host"),
+        };
+        let asked = || {
+            let asked = fs::read_to_string(root.join("asked")).unwrap();
+            fs::remove_file(root.join("asked")).unwrap();
+            asked.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        toolchain.rewriter(&root.join("one")).unwrap();
+        let place = toolchain.interfaces().unwrap();
+        assert_eq!(asked(), [format!("-I {}", place.display())]);
+        let made = interfaces_in(&place).unwrap();
+        assert_eq!(
+            made,
+            [("SwiftSyntax.swiftmodule".into(), "x.swiftinterface".into())]
+        );
+        fs::write(root.join("refuses"), "").unwrap();
+        toolchain.rewriter(&root.join("two")).unwrap();
+        assert_eq!(
+            asked(),
+            [format!("-I {}", place.display()), "-Onone -wmo".into()]
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
