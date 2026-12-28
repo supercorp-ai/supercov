@@ -1527,6 +1527,22 @@ impl<'a> ManifestIndex<'a> {
     }
 }
 
+/// The run's own copy of a manifest and an index of it: neither waits for
+/// what the tests recorded.
+struct Indexed<'a> {
+    index: ManifestIndex<'a>,
+    manifest: CoverageManifest,
+}
+
+impl<'a> Indexed<'a> {
+    fn new(manifest: &'a CoverageManifest) -> Self {
+        Self {
+            index: ManifestIndex::new(manifest),
+            manifest: manifest.clone(),
+        }
+    }
+}
+
 /// What a slot's bytes stand for, worked out once for the run: every id they
 /// name in order, each once, and which of them each position after the
 /// header is or, for a decision's vector, implies. Phases name the same few
@@ -1862,17 +1878,22 @@ pub fn build_python_frontend_run(
     test_exit_code: i32,
     root: &Path,
 ) -> Result<PythonFrontendRun, PythonEvidenceError> {
-    let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
-    // A server the suite runs in its own process -- a live server a browser
-    // or the test itself calls -- numbers the requests no test named: each
-    // is the suite's test running then in that process, if only one was.
-    let order = crate::served_tests::InProcess::new(&evidence.phase_starts);
-    let by_time = credit_requests_by_time(&mut evidence, |_, transport, _, seq| {
-        order.owner(transport, seq).cloned()
-    });
+    let read = || {
+        let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
+        // A server the suite runs in its own process -- a live server a browser
+        // or the test itself calls -- numbers the requests no test named: each
+        // is the suite's test running then in that process, if only one was.
+        let order = crate::served_tests::InProcess::new(&evidence.phase_starts);
+        let by_time = credit_requests_by_time(&mut evidence, |_, transport, _, seq| {
+            order.owner(transport, seq).cloned()
+        });
+        Ok::<_, PythonEvidenceError>((evidence, by_time))
+    };
+    let (indexed, read) = crate::threads::both(|| Indexed::new(manifest), read);
+    let (evidence, by_time) = read?;
     let mut run = build_from_evidence(
         evidence,
-        manifest,
+        indexed,
         run_id,
         generated_at,
         test_exit_code,
@@ -1922,7 +1943,7 @@ pub fn build_python_server_run(
     });
     let mut run = build_from_evidence(
         evidence,
-        manifest,
+        Indexed::new(manifest),
         run_id,
         generated_at,
         test_exit_code,
@@ -2024,7 +2045,10 @@ fn credit_requests_by_time(
 
 fn build_from_evidence(
     evidence: Evidence,
-    manifest: &CoverageManifest,
+    Indexed {
+        index,
+        mut manifest,
+    }: Indexed<'_>,
     run_id: &str,
     generated_at: &str,
     test_exit_code: i32,
@@ -2049,8 +2073,6 @@ fn build_from_evidence(
         layout,
         ..
     } = evidence;
-    let mut manifest = manifest.clone();
-    let index = ManifestIndex::new(&manifest);
     let slots = SlotIds::new(layout.as_ref(), |id| {
         index.points.contains(id) || index.alternatives.contains(id)
     });
