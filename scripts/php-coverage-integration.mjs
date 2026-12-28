@@ -288,6 +288,15 @@ try {
   measured(project, [php, 'artisan', 'test']);
   assertFixture(project, {});
 
+  // A change to one method affects the test that ran it.
+  const shapes = resolve(project, 'src/Shapes.php');
+  const before = readFileSync(shapes, 'utf8');
+  writeFileSync(shapes, before.replace("return 'empty';", "return 'none';"));
+  const affected = supercov(project, ['runs', 'latest', 'tests', 'affected', '--names']);
+  assert.equal(affected.status, 0, affected.stderr);
+  assert.deepEqual(affected.stdout.trim().split('\n'), ['ShapesTest::testSize']);
+  writeFileSync(shapes, before);
+
   // A loop whose every turn takes long is not waited for until it has had
   // all its turns, nor is a test that is slow by itself said to hang.
   if (forks) {
@@ -304,15 +313,6 @@ try {
     rmSync(resolve(project, 'src/Slow.php'));
     rmSync(resolve(project, 'tests/unit/SlowTest.php'));
   }
-
-  // A change to one method affects the test that ran it.
-  const shapes = resolve(project, 'src/Shapes.php');
-  const before = readFileSync(shapes, 'utf8');
-  writeFileSync(shapes, before.replace("return 'empty';", "return 'none';"));
-  const affected = supercov(project, ['runs', 'latest', 'tests', 'affected', '--names']);
-  assert.equal(affected.status, 0, affected.stderr);
-  assert.deepEqual(affected.stdout.trim().split('\n'), ['ShapesTest::testSize']);
-  writeFileSync(shapes, before);
 
   // A run that cannot be moved into the store says so, and none is published.
   const unpublished = supercov(project, ['--', ...phpunit('unit')], { SUPERCOV_TEST_FAULT: 'fs.rename#lifecycle.publish-run-with-fault.rename' });
