@@ -3559,11 +3559,16 @@ wait"#.into(),
         }
         let _cleanup = RemoveOnDrop(root.clone());
         let ready = root.join("descendant-ready");
+        let timed_out = root.join("command-timed-out");
         let marker = root.join("descendant-survived");
         let mut environment = std::env::vars_os().collect::<Vec<_>>();
         environment.extend([
             ("SUPERCOV_WINDOWS_PARENT_HELPER".into(), "1".into()),
             ("SUPERCOV_WINDOWS_READY".into(), ready.as_os_str().into()),
+            (
+                "SUPERCOV_WINDOWS_TIMED_OUT".into(),
+                timed_out.as_os_str().into(),
+            ),
             ("SUPERCOV_WINDOWS_MARKER".into(), marker.as_os_str().into()),
         ]);
         let spec = CommandSpec {
@@ -3579,33 +3584,42 @@ wait"#.into(),
             keep_failed_output: false,
             console: None,
         };
-        let mut diagnostics = Vec::new();
-        let result = supervise_command(
-            &spec,
-            SupervisionOptions {
-                diagnostic_interval: Duration::from_secs(60),
-                timeout: Some(Duration::from_millis(750)),
-                termination_grace: Duration::from_millis(50),
-            },
-            &mut diagnostics,
-        )
-        .unwrap();
-
-        assert!(result.timed_out);
-        assert_eq!(result.exit_code(), COMMAND_TIMEOUT_EXIT_CODE);
+        // The command must have started its descendant when its time is up. On
+        // a busy runner two process starts took longer than 750 ms, so a
+        // timeout that came too early to say anything is followed by a longer.
+        for seconds in [1, 5, 25] {
+            let mut diagnostics = Vec::new();
+            let result = supervise_command(
+                &spec,
+                SupervisionOptions {
+                    diagnostic_interval: Duration::from_secs(60),
+                    timeout: Some(Duration::from_secs(seconds)),
+                    termination_grace: Duration::from_millis(50),
+                },
+                &mut diagnostics,
+            )
+            .unwrap();
+            assert!(result.timed_out);
+            assert_eq!(result.exit_code(), COMMAND_TIMEOUT_EXIT_CODE);
+            assert!(
+                String::from_utf8(diagnostics)
+                    .unwrap()
+                    .contains("terminating process group")
+            );
+            if ready.exists() {
+                break;
+            }
+        }
         assert!(
             ready.exists(),
-            "the helper did not prove that its descendant started before timeout"
+            "the descendant did not start in any of the timeouts"
         );
-        thread::sleep(Duration::from_millis(1_700));
+        // A descendant still running answers this within milliseconds.
+        fs::write(&timed_out, b"").unwrap();
+        thread::sleep(Duration::from_millis(1_000));
         assert!(
             !marker.exists(),
             "a descendant escaped the Windows Job Object after timeout"
-        );
-        assert!(
-            String::from_utf8(diagnostics)
-                .unwrap()
-                .contains("terminating process group")
         );
     }
 
@@ -3613,24 +3627,18 @@ wait"#.into(),
     #[test]
     #[ignore = "subprocess helper for timeout_terminates_the_complete_windows_job"]
     fn windows_timeout_parent_helper() {
-        use std::fs;
-
         if std::env::var_os("SUPERCOV_WINDOWS_PARENT_HELPER").is_none() {
             return;
         }
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "windows_timeout_marker_helper", "--nocapture"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .unwrap()
+            .wait()
             .unwrap();
-        fs::write(
-            std::env::var_os("SUPERCOV_WINDOWS_READY").unwrap(),
-            child.id().to_string(),
-        )
-        .unwrap();
-        child.wait().unwrap();
     }
 
     #[cfg(windows)]
@@ -3642,12 +3650,19 @@ wait"#.into(),
         if std::env::var_os("SUPERCOV_WINDOWS_PARENT_HELPER").is_none() {
             return;
         }
-        thread::sleep(Duration::from_millis(1_500));
-        fs::write(
-            std::env::var_os("SUPERCOV_WINDOWS_MARKER").unwrap(),
-            b"escaped",
-        )
-        .unwrap();
+        let path = |name: &str| PathBuf::from(std::env::var_os(name).unwrap());
+        fs::write(path("SUPERCOV_WINDOWS_READY"), b"").unwrap();
+        let timed_out = path("SUPERCOV_WINDOWS_TIMED_OUT");
+        // Longer than the longest timeout, and not for ever if the test ends
+        // without the job ending this.
+        let started = Instant::now();
+        while !timed_out.exists() {
+            if started.elapsed() > Duration::from_secs(60) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(path("SUPERCOV_WINDOWS_MARKER"), b"escaped").unwrap();
     }
 
     #[cfg(unix)]
