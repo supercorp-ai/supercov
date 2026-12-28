@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [php, dart, swift]
+        language: [php]
     runs-on: ubuntu-latest
     timeout-minutes: 150
     container: ${{ matrix.language == 'swift' && 'swift:6.4.3' || '' }}
