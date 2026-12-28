@@ -229,7 +229,7 @@ runtime.assertion()
 with open(runtime.output_path, "rb") as stream:
     written = stream.read()
 context = runtime.context.get()
-print(json.dumps({"hit": written.find(b"\\0" + context.to_bytes(8, "little")), "assertion": written.find(b'"t":"assert"')}))
+print(json.dumps({"hit": written.find(b"\\1" + context.to_bytes(8, "little")), "assertion": written.find(b'"t":"assert"')}))
 `);
   assert.ok(result.hit >= 0 && result.hit < result.assertion, JSON.stringify(result));
 });
@@ -526,8 +526,8 @@ def harvests():
     while data[cursor] == 1:
         length = int.from_bytes(data[cursor + 4 : cursor + 8], "little")
         payload = data[cursor + rt.TRANSPORT_RECORD_HEADER_SIZE :][:length]
-        if payload[:1] == b"\\0":
-            blocks = zlib.decompress(payload[9:])
+        if payload[:1] in (b"\\0", b"\\1"):
+            blocks = payload[9:] if payload[:1] == b"\\1" else zlib.decompress(payload[9:])
             found.append([int.from_bytes(payload[1:9], "little"), int.from_bytes(blocks[:4], "little"), sum(blocks[4:])])
         cursor = (cursor + rt.TRANSPORT_RECORD_HEADER_SIZE + length + 7) & ~7
     return found
@@ -548,6 +548,8 @@ cleared = [free[HIT] for free in runtime.free_slots]
 # One that is given to another phase has nothing recorded of that.
 same = runtime.switch({"test": "same", "phase": "call"})
 runtime.hits_var.get()[HIT] = 1
+# A process that has written much compresses the rest.
+rt.HARVEST_PLAIN_BYTES = 0
 runtime.assertion()
 runtime.switch(None)
 print(json.dumps({"context": context, "same": same, "hit": HIT, "held": held, "before": before, "after": after, "again": harvests()[len(after):], "free": cleared}))

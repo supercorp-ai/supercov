@@ -100,6 +100,10 @@ _posixshmem = None if sys.platform == "darwin" else False
 # places and blocks to a record: under the transport's bound uncompressed.
 HARVEST_BLOCK = 1024
 HARVEST_CHUNK = 4096
+# A process's hits are written as they are until it has written this much:
+# compressing those of one test takes five times as long as all else that is
+# done to record them. The rest are compressed.
+HARVEST_PLAIN_BYTES = 32 * 1024 * 1024
 
 _monitoring = getattr(sys, "monitoring", None)  # 3.12+: only the unprobed-module detector uses it
 
@@ -376,14 +380,6 @@ def _same(a, b) -> bool:
     if kind is tuple:
         return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
     return False
-
-
-def _compress(hits: bytes) -> bytes:
-    """What `zlib.compress(hits, 1)` makes, in half the time: a slot's hits
-    are a few kilobytes, and tables for more take longer to clear than those
-    take to compress."""
-    compressor = zlib.compressobj(1, zlib.DEFLATED, 12, 4)
-    return compressor.compress(hits) + compressor.flush()
 
 
 class _Hits(mmap.mmap):
@@ -1385,7 +1381,7 @@ class Runtime:
         `free`: that nothing else holds, so that nothing stores into it here.
 
         A record is the slot's blocks with a set byte in them, each after its
-        place, compressed; the reader turns each byte into its obligation or
+        place, plain or compressed; the reader turns each byte into its obligation or
         vector through the layout, exactly as it reads a slot a killed
         process left behind. Every step is C's, and none is paid per hit.
 
@@ -1415,8 +1411,11 @@ class Runtime:
             if not self.closed and hits != slot.recorded:
                 self._ensure_process_output()
                 context = slot.context.to_bytes(8, "little")
-                for start in range(0, len(parts), HARVEST_CHUNK):
-                    self._write_payload(b"\0" + context + _compress(b"".join(parts[start : start + HARVEST_CHUNK])))
+                if self.output_cursor < HARVEST_PLAIN_BYTES and len(parts) <= HARVEST_CHUNK:
+                    self._write_payload(b"\1" + context + hits)
+                else:
+                    for start in range(0, len(parts), HARVEST_CHUNK):
+                        self._write_payload(b"\0" + context + zlib.compress(b"".join(parts[start : start + HARVEST_CHUNK]), 1))
                 slot.recorded = hits
         if TIMING:
             _timing["harvest"][0] += 1

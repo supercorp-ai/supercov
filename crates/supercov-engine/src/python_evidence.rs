@@ -799,19 +799,13 @@ impl SlotLayout {
 
     /// A harvest of one context's slot, read as a slot holding those bytes
     /// is: the context, then the slot's blocks with a set byte in them, each
-    /// after its place, compressed.
-    fn harvest(&self, payload: &[u8]) -> Result<Option<Record>, &'static str> {
-        let (context, compressed) = payload
+    /// after its place, `compressed` or as they are.
+    fn harvest(&self, payload: &[u8], compressed: bool) -> Result<Option<Record>, &'static str> {
+        let (context, blocks) = payload
             .split_first_chunk::<8>()
             .ok_or("a harvest names no context")?;
-        // No more than every block of the slot with its place, and a byte
-        // to tell when there is.
-        let most = self.bytes + (self.bytes / HARVEST_BLOCK + 1) * 4;
-        let mut blocks = Vec::new();
-        flate2::read::ZlibDecoder::new(compressed)
-            .take(most as u64 + 1)
-            .read_to_end(&mut blocks)
-            .map_err(|_| "a harvest does not decompress")?;
+        let decompressed = compressed.then(|| self.decompressed(blocks)).transpose()?;
+        let blocks = decompressed.as_deref().unwrap_or(blocks);
         let mut decoded = Vec::new();
         blocks.chunks(4 + HARVEST_BLOCK).try_for_each(|block| {
             let (start, bytes) = block
@@ -824,6 +818,18 @@ impl SlotLayout {
             self.marks(bytes, start, &mut decoded)
         })?;
         Ok(slot_record(u64::from_le_bytes(*context), decoded))
+    }
+
+    fn decompressed(&self, compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        // No more than every block of the slot with its place, and a byte
+        // to tell when there is.
+        let most = self.bytes + (self.bytes / HARVEST_BLOCK + 1) * 4;
+        let mut blocks = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed)
+            .take(most as u64 + 1)
+            .read_to_end(&mut blocks)
+            .map_err(|_| "a harvest does not decompress")?;
+        Ok(blocks)
     }
 
     /// What the set bytes of a slot stand for, from `start` on.
@@ -1001,15 +1007,20 @@ fn parse_transport(
         if crc32fast::hash(payload) != *checksum {
             return Err(invalid("payload checksum does not match"));
         }
-        // A record is JSON but for a harvest, which begins with a zero.
-        let Some(harvest) = payload.strip_prefix(b"\0") else {
-            return crate::recorded_json::from_slice(payload)
-                .map(Some)
-                .map_err(|error| invalid(&error.to_string()));
+        // A record is JSON but for a harvest, which begins with a zero, or a
+        // one where it is not compressed.
+        let (harvest, compressed) = match payload {
+            [0, harvest @ ..] => (harvest, true),
+            [1, harvest @ ..] => (harvest, false),
+            _ => {
+                return crate::recorded_json::from_slice(payload)
+                    .map(Some)
+                    .map_err(|error| invalid(&error.to_string()));
+            }
         };
         layout
             .ok_or("a harvest arrived without the run's slot layout")
-            .and_then(|layout| layout.harvest(harvest))
+            .and_then(|layout| layout.harvest(harvest, compressed))
             .map_err(invalid)
     };
     let mut records = Vec::with_capacity(frames.len());
@@ -2873,6 +2884,13 @@ pub(crate) mod tests {
             let said = harvest(&payload).unwrap_err();
             assert!(said.contains(reason), "{reason}: {said}");
         }
+        // One that is not compressed is read the same.
+        assert_eq!(
+            harvest(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 1]),
+            Ok(1)
+        );
+        let said = harvest(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1]).unwrap_err();
+        assert!(said.contains("outside the layout"), "{said}");
         assert_eq!(harvest(&harvested(1, &[])), Ok(0));
         assert_eq!(harvest(&harvested(1, &[16, 0, 0, 0, 0, 1])), Ok(1));
         fs::remove_dir_all(directory).unwrap();
