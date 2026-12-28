@@ -144,6 +144,13 @@ const dart = (rest) => ({
   test: 'dart test',
 });
 
+const flutter = (rest) => ({
+  ...rest,
+  native: 'flutter test --coverage --branch-coverage',
+  setup: 'flutter pub get',
+  test: 'flutter test',
+});
+
 // Its report is among what was built, in a folder named after the machine.
 const swift = (rest) => ({
   ...rest,
@@ -273,6 +280,19 @@ const projects = {
   'dart-markdown': dart({
     directory: 'pkgs/markdown', edit: 'lib/src/util.dart',
     repo: 'https://github.com/dart-lang/tools', ref: 'markdown-v7.4.0',
+  }),
+  // Flutter's packages, whose tests `flutter test` runs.
+  'dart-flutter-provider': flutter({
+    directory: 'packages/provider', edit: 'lib/src/provider.dart',
+    repo: 'https://github.com/rrousselGit/provider', ref: 'provider-v6.1.6',
+  }),
+  'dart-flutter-bloc': flutter({
+    directory: 'packages/flutter_bloc', edit: 'lib/src/bloc_provider.dart',
+    repo: 'https://github.com/felangel/bloc', ref: 'flutter_bloc-v9.1.4',
+  }),
+  'dart-flutter-fl-chart': flutter({
+    edit: 'lib/src/utils/utils.dart',
+    repo: 'https://github.com/imaNNeo/fl_chart', ref: '1.3.2',
   }),
   'swift-rainbow': swift({
     edit: 'Sources/Rainbow.swift',
@@ -631,6 +651,39 @@ const microsoft = ({ test }) => ({
 another('csharp-guardclauses', 'microsoft', microsoft(projects['csharp-guardclauses']));
 another('csharp-mediatr', 'microsoft', microsoft(projects['csharp-mediatr']));
 another('csharp-fluentvalidation', 'microsoft', microsoft(projects['csharp-fluentvalidation']));
+// The code that has its source here, and not the tests: what coverlet
+// measures. A build that writes no real paths into its symbols (`CI`) has none
+// here, and `only` names its library instead.
+const altcover = ({ test }, { version = '9.1.2', key, only } = {}) => {
+  const [, , tests] = test.split(' ');
+  const report = 'altcover-report.xml';
+  return {
+    covered: /<Summary [^>]*visitedSequencePoints="[1-9]/,
+    native: `find . -name '${report.replace('.xml', '*.xml')}' -delete && ${test} -p:AltCover=true -p:AltCoverForce=true ${only ? `"-p:AltCoverAssemblyFilter=^(?!${only})"` : '-p:AltCoverLocalSource=true'} "-p:AltCoverAssemblyExcludeFilter=Tests?$" -p:AltCoverReport="$PWD/${report}"${key ? ` -p:AltCoverStrongNameKey="$PWD/${key}"` : ''} && cat altcover-report*.xml | grep -om1 '<Summary [^>]*>'`,
+    nativeSetup: `dotnet add ${tests} package AltCover --version ${version}`,
+  };
+};
+another('csharp-guardclauses', 'altcover', altcover(projects['csharp-guardclauses']));
+// Signed, and the tests see its internals by that key.
+another('csharp-mediatr', 'altcover', altcover(projects['csharp-mediatr'], { key: 'MediatR.snk', only: 'MediatR' }));
+another('csharp-fluentvalidation', 'altcover', altcover(projects['csharp-fluentvalidation']));
+// Its global.json asks for .NET 9's SDK, which AltCover 9 does not run on.
+another('csharp-morelinq', 'altcover', altcover(projects['csharp-morelinq'], { version: '8.9.3', only: 'MoreLinq' }));
+// OpenClover rewrites the sources before they are compiled, and reports after
+// the tests, both in the one command.
+const openclover = ({ test }) => {
+  const goal = (name) => `org.openclover:clover-maven-plugin:5.1.1:${name}`;
+  return {
+    covered: /<metrics [^>]*coveredelements="[1-9]/,
+    native: test.replace(/ test\b/, ` ${goal('setup')} test ${goal('clover')}`),
+    nativeReport: 'target/site/clover/clover.xml',
+    nativeSetup: undefined,
+  };
+};
+// It cannot read jsoup's sources ("unexpected token: private"), and gson's
+// compiler checks refuse what it writes into gson's.
+another('jvm-commons-cli', 'openclover', openclover(projects['jvm-commons-cli']));
+another('jvm-commons-csv', 'openclover', openclover(projects['jvm-commons-csv']));
 another('jvm-kotlinpoet', 'kover', {
   covered: /<counter [^>]*covered="[1-9]/,
   native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'kover-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:koverXmlReport`,
