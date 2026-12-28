@@ -1984,6 +1984,10 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
         .collect()
 }
 
+/// How the names of the variables begin that tell whose a process is.
+#[cfg(unix)]
+pub(crate) const MARKER: &str = "SUPERCOV_SUPERVISED_";
+
 /// A variable name for one supervised command: every process it starts
 /// inherits it, so they are found wherever their parents left them. Named
 /// apart for each command and each Supercov, so the commands of a run
@@ -1992,7 +1996,7 @@ fn groups_apart(processes: &[ProcessSnapshot], own: i32) -> std::collections::BT
 pub(crate) fn supervision_marker() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
+    format!("{MARKER}{}_{next}", std::process::id())
 }
 
 /// The marker of a command that Swift's tools are run by. SwiftPM keeps what
@@ -2006,16 +2010,32 @@ fn steady_marker(spec: &CommandSpec) -> Option<String> {
     let mut copies = environment.filter(|(name, _)| name == crate::swift_tools::COPY_VARIABLE);
     copies.find(|(_, of)| of == copy)?;
     let of = crate::swift_build::digest(copy.as_encoded_bytes());
-    Some(format!("SUPERCOV_SUPERVISED_{of}"))
+    Some(format!("{MARKER}{of}"))
 }
 
-/// The live processes started with `marker` in their environment (a
-/// zombie has ended: only its parent's wait is left of it), with the
+/// The live processes started with `marker` in their environment, with the
 /// process group each is in now.
 #[cfg(unix)]
 fn marked_processes(marker: &str) -> Vec<(i32, i32)> {
+    processes_with(|environment| value_in(environment, marker).is_some())
+}
+
+/// What `environment` sets `name` to.
+#[cfg(unix)]
+pub(crate) fn value_in<'a>(environment: &'a [OsString], name: &str) -> Option<&'a [u8]> {
+    let mut values = environment.iter().filter_map(|variable| {
+        let value = variable.as_encoded_bytes().strip_prefix(name.as_bytes());
+        value.and_then(|value| value.strip_prefix(b"="))
+    });
+    values.next()
+}
+
+/// The live processes started with an environment that is `theirs` (a
+/// zombie has ended: only its parent's wait is left of it), with the
+/// process group each is in now.
+#[cfg(unix)]
+pub(crate) fn processes_with(theirs: impl Fn(&[OsString]) -> bool) -> Vec<(i32, i32)> {
     use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind, System, UpdateKind};
-    let set = format!("{marker}=");
     let system = System::new_with_specifics(
         RefreshKind::nothing()
             .with_processes(ProcessRefreshKind::nothing().with_environ(UpdateKind::Always)),
@@ -2024,11 +2044,7 @@ fn marked_processes(marker: &str) -> Vec<(i32, i32)> {
         .processes()
         .iter()
         .filter(|(_, process)| {
-            process.status() != ProcessStatus::Zombie
-                && process
-                    .environ()
-                    .iter()
-                    .any(|variable| variable.as_encoded_bytes().starts_with(set.as_bytes()))
+            process.status() != ProcessStatus::Zombie && theirs(process.environ())
         })
         // SAFETY: `getpgid` takes no pointer; of a process gone since the
         // list was read it fails (-1), and the process is left out.
@@ -2254,6 +2270,7 @@ impl ProcessSupervisor {
         let mut command = spec.command()?;
         let marker = steady_marker(spec).unwrap_or_else(supervision_marker);
         command.env(&marker, "1");
+        crate::last_resort::tell(&marker);
         let targets = Relays::request(&mut command, spec.console.as_ref());
         let (mut child, guard) = spawn_contained(
             &mut command,

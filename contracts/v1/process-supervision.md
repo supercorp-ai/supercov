@@ -16,6 +16,15 @@ also removes descendants that retain output pipes after their group leader
 exits. Windows Job Objects use `KILL_ON_JOB_CLOSE` for the equivalent
 parent-death boundary.
 
+A mutation run also starts test processes itself, many of them in process
+groups of their own. On POSIX every process of the run carries one of the
+run's environment variables, and a small copy of Supercov waits for the run to
+end. When the run is killed or exits early, that copy sends SIGTERM to every
+process with such a variable, whatever group it is in, and SIGKILL after 2 s.
+After a run that finished, it ends only the processes started with a mutant on.
+macOS does not show the environment of its own programs (`/bin/sleep`), so
+those are not found this way.
+
 Long-running commands are never silent. By default, every 60,000 ms stderr
 receives a sanitized process-tree snapshot containing elapsed time, PID, PPID,
 executable basename, state, and CPU time where available. It never prints

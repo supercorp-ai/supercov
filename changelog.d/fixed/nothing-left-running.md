@@ -1,0 +1,1 @@
+- A mutation run no longer leaves test programs running when Supercov itself is killed, or when a test program goes on in a process group of its own after its command ended. A mutant that loops forever could keep a processor core busy until it was found and stopped by hand.

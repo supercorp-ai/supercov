@@ -34236,6 +34236,111 @@ fn shards_run_in_turn_against_one_run_decide_every_mutant() {
     assert_eq!(again["summary"]["ran"], 0, "{again}");
 }
 
+/// Whether there is a process `pid`.
+#[cfg(unix)]
+fn is_there(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { libc::kill(pid.cast_signed(), 0) == 0 }
+}
+
+#[cfg(unix)]
+fn until(what: &str, holds: impl Fn() -> bool) {
+    let since = std::time::Instant::now();
+    while !holds() {
+        assert!(since.elapsed().as_secs() < 90, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// What a mutation run started ends with it, in whatever process group it is,
+/// also where Supercov is killed and can end nothing itself.
+#[cfg(unix)]
+#[test]
+fn nothing_a_mutation_run_started_outlives_it() {
+    let project = Project::cart("nothing-left");
+    project.write(
+        "test/leaves.test.js",
+        r#"import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import test from 'node:test';
+import { shipping } from '../src/cart.js';
+test('leaves a program running', async () => {
+  shipping(60);
+  if (!process.env.LEFT) return;
+  const program = ['-e', 'setInterval(() => {}, 1000)'];
+  const left = spawn(process.execPath, program, { detached: true, stdio: 'ignore' });
+  left.unref();
+  appendFileSync(process.env.LEFT, `${left.pid}\n`);
+  await new Promise((done) => setTimeout(done, 600_000));
+});
+"#,
+    );
+    project.commit("a test that leaves a program");
+    project.measure(&[]);
+    let place = project.root.join("left");
+    let left = || {
+        let left = std::fs::read_to_string(&place).unwrap_or_default();
+        let whole = left.split_inclusive('\n').filter(|pid| pid.ends_with('\n'));
+        whole
+            .map(|pid| pid.trim().parse::<u32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut pass = project.supercov_command(&["runs", "latest", "mutants", "test"]);
+    pass.env("LEFT", &place);
+    pass.stdout(std::process::Stdio::null());
+    pass.stderr(std::process::Stdio::null());
+    let mut pass = pass.spawn().unwrap();
+    until("the test never ran", || !left().is_empty());
+    pass.kill().unwrap();
+    pass.wait().unwrap();
+    until("a program outlived a run that was killed", || {
+        !left().into_iter().any(is_there)
+    });
+}
+
+/// Once a run is done, only what it started with a mutant on is ended: a build
+/// server that a command started is there for the next. What does not end when
+/// it is told to is made to.
+#[cfg(unix)]
+#[test]
+fn a_run_that_is_done_leaves_what_judged_no_mutant() {
+    let project = Project::empty("done");
+    let started = |more: &[(&str, &str)]| {
+        let program =
+            "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000)";
+        let mut started = std::process::Command::new("node")
+            .args(["-e", program])
+            .envs(more.iter().copied())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0; 5];
+        let output = started.stdout.as_mut().unwrap();
+        std::io::Read::read_exact(output, &mut ready).unwrap();
+        started
+    };
+    let run = ("SUPERCOV_SUPERVISED_done", "1");
+    let mut judging = started(&[run, ("SUPERCOV_ACTIVE_MUTANT", "src/a.rs#1")]);
+    let mut server = started(&[run]);
+    let mut other = started(&[("SUPERCOV_ACTIVE_MUTANT", "src/a.rs#1")]);
+    let ended = |told: &str| {
+        let mut watch = project.supercov_command(&["__watch-marked"]);
+        let mut watch = watch.stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let mut input = watch.stdin.take().unwrap();
+        std::io::Write::write_all(&mut input, told.as_bytes()).unwrap();
+        drop(input);
+        assert!(watch.wait().unwrap().success());
+    };
+    ended("SUPERCOV_SUPERVISED_none\nSUPERCOV_SUPERVISED_done\ndone\n");
+    assert!(judging.try_wait().unwrap().is_some());
+    assert!(server.try_wait().unwrap().is_none());
+    ended("SUPERCOV_SUPERVISED_done\n");
+    assert!(server.try_wait().unwrap().is_some());
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 /// Each mutant's strong verdict in a `mutants --json` reply, by id.
 #[cfg(unix)]
 fn strong_statuses(project: &Project) -> std::collections::BTreeMap<String, String> {
