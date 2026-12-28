@@ -13,7 +13,8 @@ for _ in range(9):
 print("RES",n,round(sorted(w)[4],3),[round(x,2) for x in w])
 P
 }
-w=$(ls -d log/.supercov/workspaces/workspace/project-*)
+find log/.supercov/workspaces -maxdepth 3 | head -20
+w=$(dirname $(find log/.supercov/workspaces -maxdepth 4 -name Package.swift | head -1)); echo RES workspace $w
 t plain plain swift test
 t plain plain-skip swift test --skip-build
 t plain plain-skip-events swift test --skip-build --event-stream-output-path /tmp/e.jsonl --event-stream-version 0
