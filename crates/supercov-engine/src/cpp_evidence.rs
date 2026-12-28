@@ -331,7 +331,17 @@ pub(crate) fn everything(processes: &[Process]) -> BTreeSet<u32> {
     let tests = processes.iter().flat_map(|process| &process.tests);
     let tests = tests.flat_map(|test| &test.reached);
     let rest = processes.iter().flat_map(|process| &process.rest);
-    tests.chain(rest).copied().collect()
+    // Most tests reach much of what others do, so each number is marked first.
+    let mut pages = BTreeMap::<u32, Vec<bool>>::new();
+    for number in tests.chain(rest) {
+        let page = pages.entry(number >> 16);
+        page.or_insert_with(|| vec![false; 1 << 16])[(number & 0xffff) as usize] = true;
+    }
+    let numbers = pages.iter().flat_map(|(page, marks)| {
+        let marked = (0..).zip(marks).filter(|(_, marked)| **marked);
+        marked.map(move |(number, _)| page << 16 | number)
+    });
+    numbers.collect()
 }
 
 /// A test ctest ran, by its `LastTest.log`, or Automake.
@@ -806,6 +816,8 @@ pub(crate) fn credit(
         }
     };
     let mut told = vec![false; listed.len()];
+    // Most tests share their file with others.
+    let mut files = BTreeMap::<String, Option<String>>::new();
     let mut programs = Vec::new();
     let mut again = BTreeSet::new();
     let last = roots.iter().map(|process| process.began).max();
@@ -845,8 +857,9 @@ pub(crate) fn credit(
                 });
                 let crashed = test.status.is_empty();
                 let time = test.ended.saturating_sub(test.began) / 1_000_000;
+                let file = files.entry(test.file);
                 let entry = Entry {
-                    file: naming.file(&test.file),
+                    file: file.or_insert_with_key(|file| naming.file(file)).clone(),
                     runner: process.framework,
                     setup: false,
                     status: if crashed {
@@ -1618,5 +1631,25 @@ mod tests {
             judged.collect::<Vec<_>>(),
             ["A a", "b b", "c c", "d itself"]
         );
+    }
+
+    #[test]
+    fn every_number_of_every_test_and_of_none_is_there_once() {
+        let test = |reached: &[u32]| Test {
+            reached: reached.iter().copied().collect(),
+            ..Test::default()
+        };
+        let process = |tests: Vec<Test>, rest: &[u32]| Process {
+            tests,
+            rest: rest.iter().copied().collect(),
+            ..Process::default()
+        };
+        let processes = [
+            process(vec![test(&[7, 65535, 65536]), test(&[7, 0])], &[3, 7]),
+            process(vec![], &[u32::MAX, 131_071]),
+        ];
+        let all = [0, 3, 7, 65535, 65536, 131_071, u32::MAX];
+        assert_eq!(everything(&processes), BTreeSet::from(all));
+        assert_eq!(everything(&[]), BTreeSet::new());
     }
 }
