@@ -229,7 +229,7 @@ runtime.assertion()
 with open(runtime.output_path, "rb") as stream:
     written = stream.read()
 context = runtime.context.get()
-print(json.dumps({"hit": written.find(b"\\1" + context.to_bytes(8, "little")), "assertion": written.find(b'"t":"assert"')}))
+print(json.dumps({"hit": written.find(b"\\2" + context.to_bytes(8, "little")), "assertion": written.find(b'"t":"assert"')}))
 `);
   assert.ok(result.hit >= 0 && result.hit < result.assertion, JSON.stringify(result));
 });
@@ -518,16 +518,22 @@ print(json.dumps({"different": different, "marked": marked, "kept": len(kept), "
 
 test("a slot something still holds keeps its marks, and is recorded again once free where it has more", { skip }, () => {
   const twoStatements = SETUP.replace("= [statement]", '= [statement, {**statement, "id": "s2", "start": [2, 0], "end": [2, 5], "lines": [2, 2]}]');
+  // A small slot is recorded whole, a larger one by its blocks.
+  for (const [whole, plain, compressed] of [["rt.HARVEST_WHOLE_BYTES", 2, 3], ["0", 1, 0]]) {
   const outcome = run(`${twoStatements}
 import contextvars, zlib
+rt.HARVEST_WHOLE_BYTES = ${whole}
+forms = []
 def harvests():
+    forms.clear()
     with open(runtime.output_path, "rb") as stream: data = stream.read()
     cursor, found = rt.TRANSPORT_HEADER_SIZE, []
     while data[cursor] == 1:
         length = int.from_bytes(data[cursor + 4 : cursor + 8], "little")
         payload = data[cursor + rt.TRANSPORT_RECORD_HEADER_SIZE :][:length]
-        if payload[:1] in (b"\\0", b"\\1"):
-            blocks = payload[9:] if payload[:1] == b"\\1" else zlib.decompress(payload[9:])
+        if payload[:1] in (b"\\0", b"\\1", b"\\2", b"\\3"):
+            blocks = payload[9:] if payload[:1] in (b"\\1", b"\\2") else zlib.decompress(payload[9:])
+            forms.append(payload[0])
             found.append([int.from_bytes(payload[1:9], "little"), int.from_bytes(blocks[:4], "little"), sum(blocks[4:])])
         cursor = (cursor + rt.TRANSPORT_RECORD_HEADER_SIZE + length + 7) & ~7
     return found
@@ -552,7 +558,7 @@ runtime.hits_var.get()[HIT] = 1
 rt.HARVEST_PLAIN_BYTES = 0
 runtime.assertion()
 runtime.switch(None)
-print(json.dumps({"context": context, "same": same, "hit": HIT, "held": held, "before": before, "after": after, "again": harvests()[len(after):], "free": cleared}))
+print(json.dumps({"context": context, "same": same, "hit": HIT, "held": held, "before": before, "after": after, "again": harvests()[len(after):], "free": cleared, "forms": forms}))
 `);
   const harvest = [outcome.context, outcome.hit, 1];
   assert.deepEqual(outcome.held, [1, 1]);
@@ -560,4 +566,6 @@ print(json.dumps({"context": context, "same": same, "hit": HIT, "held": held, "b
   assert.deepEqual(outcome.after, [harvest, [outcome.context, outcome.hit, 2]]);
   assert.deepEqual(outcome.again, [[outcome.same, outcome.hit, 1]]);
   assert.deepEqual(outcome.free, [0]);
+  assert.deepEqual(outcome.forms, [plain, plain, compressed]);
+  }
 });
