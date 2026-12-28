@@ -42086,32 +42086,18 @@ fn an_interrupted_javascript_pass_leaves_no_process_running() {
 /// A Vitest project for passes cut short: `src/cart.js`'s mutants are
 /// decided at once, while each of `src/slow.js`'s holds its test for five
 /// minutes, past its limit, the test's process id written to
-/// `SUPERCOV_TEST_MARKER` first.
+/// `SUPERCOV_TEST_MARKER` first. Without a mutant that test takes 10 s: a
+/// mutant's is given three times its measured time and 10 s more, so
+/// slow.js's mutants are judged timeouts 40 s after they start, and a test
+/// has that long to cut the pass short. With no time of its own the test left
+/// 10 s, and on a busy Mac the pass had ended before a signal was sent.
 #[cfg(unix)]
 fn vitest_slow_project(label: &str) -> Project {
-    vitest_slow_project_waiting(label, 0)
-}
-
-/// `vitest_slow_project`, its slow test also taking `unmutated_ms` without
-/// a mutant: a mutant's test is given three times its measured time and
-/// 10 s more, so the longer it takes, the later slow.js's mutants are
-/// judged timeouts.
-#[cfg(unix)]
-fn vitest_slow_project_waiting(label: &str, unmutated_ms: u64) -> Project {
     let project = vitest_mutants_project(label);
     project.write("src/slow.js", "export const twice = (n) => n * 2;\n");
-    let unmutated = if unmutated_ms > 0 {
-        format!(
-            " else {{\n    await new Promise((done) => setTimeout(done, {unmutated_ms}));\n  }}"
-        )
-    } else {
-        String::new()
-    };
     project.write(
         "test/slow.test.js",
-        &format!(
-            "import {{ renameSync, writeFileSync }} from \"node:fs\";\nimport {{ expect, it }} from \"vitest\";\nimport {{ twice }} from \"../src/slow.js\";\nit(\"doubles\", async () => {{\n  if (twice(2) !== 4) {{\n    const marker = process.env.SUPERCOV_TEST_MARKER;\n    if (marker) {{\n      writeFileSync(`${{marker}}.tmp`, String(process.pid));\n      renameSync(`${{marker}}.tmp`, marker);\n    }}\n    await new Promise((done) => setTimeout(done, 300000));\n  }}{unmutated}\n  expect(twice(2)).toBe(4);\n}}, 300000);\n"
-        ),
+        "import { renameSync, writeFileSync } from \"node:fs\";\nimport { expect, it } from \"vitest\";\nimport { twice } from \"../src/slow.js\";\nit(\"doubles\", async () => {\n  if (twice(2) !== 4) {\n    const marker = process.env.SUPERCOV_TEST_MARKER;\n    if (marker) {\n      writeFileSync(`${marker}.tmp`, String(process.pid));\n      renameSync(`${marker}.tmp`, marker);\n    }\n    await new Promise((done) => setTimeout(done, 300000));\n  } else {\n    await new Promise((done) => setTimeout(done, 10000));\n  }\n  expect(twice(2)).toBe(4);\n}, 300000);\n",
     );
     project.commit("slow");
     project.supercov(&["--", "npx", "vitest", "run"]).succeeds();
@@ -42235,7 +42221,7 @@ fn a_vitest_pass_sent_a_signal_ends_in_seconds_with_what_it_decided_saved() {
 #[cfg(unix)]
 #[test]
 fn a_command_held_up_past_its_budget_is_ended_by_the_budget_s_deadline() {
-    let project = vitest_slow_project_waiting("strong-budget-deadline", 10_000);
+    let project = vitest_slow_project("strong-budget-deadline");
     let started = std::time::Instant::now();
     let held = project.supercov_with(
         &["runs", "latest", "mutants", "test", "--budget", "3"],
@@ -42273,7 +42259,7 @@ fn a_budget_ends_the_pass_and_leaves_the_rest_for_the_next() {
     // 40 s into their copies, well past the budget below. Given 13 s, the
     // limit of a test that takes no time, they were judged before a slow
     // runner's budget was spent.
-    let project = vitest_slow_project_waiting("strong-budget", 10_000);
+    let project = vitest_slow_project("strong-budget");
     let slow_ids = || {
         saved_statuses(&project)
             .into_iter()

@@ -8,9 +8,10 @@
 //   "crash" (the process ends, nothing written), "subset-fail" (fails when
 //   run without the tests before it in its file), "slow" (passes in 0.8 s),
 //   "locked" (holds a lock every job shares, as each job that builds Rust
-//   compiled to wasm holds Cargo's on its build directory: for 0.8 s with a
-//   mutant and 0.1 s without one, so jobs side by side always wait longer
-//   than the limit their baseline sets),
+//   compiled to wasm holds Cargo's on its build directory: for 0.1 s
+//   without a mutant, and with one for 0.8 s or 0.8 of the longest a
+//   baseline took, so eight jobs side by side wait longer than the limit
+//   their baseline sets, on a machine of any speed),
 //   "loaded" (once any job with a mutant has started, every job's test
 //   takes 2.5 s: a machine other work made slower after the baselines ran),
 //   "stops" (marks the pass as told to stop, `stopped-at` beside its
@@ -20,6 +21,10 @@
 // A test id may also carry a second rule after a comma: "slow,subset-fail".
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+
+// What ends this runner before it has written its tests is kept beside the
+// suite: the driver only sees a job that reported nothing.
+process.on("uncaughtExceptionMonitor", (error) => appendFileSync(join(dirname(process.env.FAKE_SUITE), "errors"), `${error.stack}\n`));
 
 const suite = JSON.parse(readFileSync(process.env.FAKE_SUITE, "utf8"));
 const job = JSON.parse(readFileSync(process.env.SUPERCOV_STRONG_JOB, "utf8"));
@@ -99,7 +104,17 @@ for (const [file, chosen] of Object.entries(job.files)) {
                 }
             }
             rmSync(mine);
-            await new Promise((done) => setTimeout(done, mutant === "-" ? 100 : 800));
+            // With a fixed 0.8 s, a baseline of 1.7 s on a busy Mac set a
+            // limit that no job of the eight waited past.
+            // Only the runs before the first mutant's count: a control waits
+            // for the jobs beside it.
+            const [baseline, begun] = [`${lock}.baseline`, `${lock}.begun`];
+            const longest = existsSync(baseline) ? Number(readFileSync(baseline, "utf8")) : 0;
+            if (mutant !== "-")
+                writeFileSync(begun, "");
+            await new Promise((done) => setTimeout(done, mutant === "-" ? 100 : Math.max(800, longest * 0.8)));
+            if (!existsSync(begun))
+                writeFileSync(baseline, String(Math.max(longest, process.uptime() * 1000)));
             if (holderOf() === String(process.pid))
                 rmSync(lock, { force: true });
         }
