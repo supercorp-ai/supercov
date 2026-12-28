@@ -10,6 +10,7 @@
 **Changed**
 
 - **Swift: runs start sooner.** `swift test` builds an edit and runs the tests in one go, SwiftPM no longer reads the package again on every run, and the part of Supercov that is compiled with your Swift takes about 2 seconds to build instead of 8 to 15.
+- **Python: suites that run much code or many short tests take less time.** Conditions of several parts in an `if` or `while` are recorded without a call, and what a test ran is collected 3 to 5 times faster. Click's suite takes 1.24 seconds instead of 1.47, and Jinja's 2.28 instead of 2.51.
 - **C and C++: Supercov's own work around a run takes less time.** What there is to measure in a file is worked out again only if the file, or a macro of the project, changed, and recording what each test reached takes less.
 - **C#: runs of small projects take less time.** From the second run on, `dotnet test` of up to four projects, one of them tests, builds in one process, where MSBuild would start one for each core only for that run. After an edit of MoreLINQ a run takes 6.2 seconds instead of 8.0.
 - **Mutation testing of Dart and Flutter is much faster where tests are busy.** On args, whose tests time its parser, the whole pass takes 28 seconds instead of 171.

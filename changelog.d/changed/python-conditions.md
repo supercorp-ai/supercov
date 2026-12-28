@@ -1,1 +1,0 @@
-- Python: conditions of several parts in an `if` or `while` are recorded without a call, and what a test ran is collected 3 to 5 times faster when it ends, so suites that run much code or many short tests take less time under Supercov.
