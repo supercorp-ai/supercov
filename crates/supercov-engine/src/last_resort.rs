@@ -23,16 +23,16 @@ mod unix {
     use std::io::{BufRead, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::{Mutex, MutexGuard, PoisonError};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::fault_process::Launch as _;
     use crate::process_supervision::{MARKER, processes_with, supervision_marker, value_in};
 
-    /// How long what is left has to end by itself once it is told to.
-    const GRACE: Duration = Duration::from_secs(2);
-    /// How long after that it is looked for.
-    const PATIENCE: Duration = Duration::from_secs(10);
     const LOOK: Duration = Duration::from_millis(100);
+    /// How often what is left is looked for, and how many of those looks let
+    /// it end by itself: it has 2 s for that, and 10 more to be gone.
+    const LOOKS: u32 = 120;
+    const PATIENT: u32 = 20;
     const DONE: &str = "done";
     /// What says, to a process that judges one mutant, which that is.
     const MUTANTS: [&str; 3] = [
@@ -66,7 +66,7 @@ mod unix {
         // Ctrl-C, and what ends Supercov's group, do not reach it.
         crate::child_signal_guard::process_group(&mut command);
         let mut child = command.launch().ok()?;
-        let input = child.stdin.take()?;
+        let input = child.stdin.take().expect("piped above");
         let marker = supervision_marker();
         *waiting() = Some(Waiting {
             marker: marker.clone(),
@@ -116,24 +116,22 @@ mod unix {
 
     /// Ends the processes whose environment is `theirs`.
     pub(crate) fn end(theirs: impl Fn(&[OsString]) -> bool) {
-        let since = Instant::now();
         let mut asked = BTreeSet::new();
-        while since.elapsed() < GRACE + PATIENCE {
+        let _ = (0..LOOKS).find(|look| {
+            let late = *look >= PATIENT;
+            let signal = if late { libc::SIGKILL } else { libc::SIGTERM };
             let left = processes_with(&theirs);
-            if left.is_empty() {
-                return;
+            let told = left.iter().filter(|(pid, _)| late || asked.insert(*pid));
+            told.for_each(|(pid, _)| {
+                // SAFETY: `kill` takes no pointer. The process had the run's
+                // variable a moment ago; one gone since is no error.
+                let _ = unsafe { libc::kill(*pid, signal) };
+            });
+            if !left.is_empty() {
+                std::thread::sleep(LOOK);
             }
-            for (pid, _) in left {
-                let late = since.elapsed() >= GRACE;
-                if late || asked.insert(pid) {
-                    let signal = if late { libc::SIGKILL } else { libc::SIGTERM };
-                    // SAFETY: `kill` takes no pointer. The process had the
-                    // run's variable a moment ago; one gone since is no error.
-                    let _ = unsafe { libc::kill(pid, signal) };
-                }
-            }
-            std::thread::sleep(LOOK);
-        }
+            left.is_empty()
+        });
     }
 }
 
