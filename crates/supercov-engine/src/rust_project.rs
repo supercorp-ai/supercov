@@ -328,30 +328,60 @@ fn push_workspace_source(path: &str, workspace: &Path, compiled: &mut BTreeSet<S
 /// which are test code whatever their names. Every other route is followed
 /// first, so a file reached both ways is not test code. `owners` gets the
 /// crate roots that compile each file: one file can be in several crates.
-fn resolve_module_tree(
+/// `uncompiled` gets those only a module reaches that the target's `#[cfg]`
+/// keeps out of its crate: `builds` has each crate root's target, if known.
+#[derive(Default)]
+struct ModuleTree {
+    files: BTreeSet<PathBuf>,
+    tests: BTreeSet<PathBuf>,
+    uncompiled: BTreeSet<PathBuf>,
+    owners: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+}
+
+/// A module's file, and what is known of the way to it.
+struct Declared {
+    file: PathBuf,
+    /// Where its own `mod` children are.
+    directory: PathBuf,
+    test: bool,
+    uncompiled: bool,
+}
+
+fn resolve_module_tree<'a>(
     workspace: &Path,
     roots: &BTreeSet<PathBuf>,
     test_roots: &BTreeSet<PathBuf>,
-    files: &mut BTreeSet<PathBuf>,
-    tests: &mut BTreeSet<PathBuf>,
-    owners: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-) -> Result<(), RustProjectError> {
+    builds: impl Fn(&Path) -> Option<&'a crate::rust_instrumenter::TargetCfg>,
+) -> Result<ModuleTree, RustProjectError> {
+    let ModuleTree {
+        mut files,
+        mut tests,
+        mut uncompiled,
+        mut owners,
+    } = ModuleTree::default();
     // fault-site: rust-project.resolve-module-tree
     let canonical_workspace = canonical_directory(workspace)?;
-    // (file, directory its `mod` children resolve in, crate root)
-    let (mut pending, mut pending_tests): (Vec<_>, Vec<_>) = roots
-        .iter()
-        .map(|root| (root.clone(), owner_directory(root), root.clone()))
-        .partition(|(root, _, _)| !test_roots.contains(root));
-    let mut visited = BTreeSet::new();
-    loop {
-        let (file, directory, root, test) = match pending.pop() {
-            Some((file, directory, root)) => (file, directory, root, false),
-            None => match pending_tests.pop() {
-                Some((file, directory, root)) => (file, directory, root, true),
-                None => break,
-            },
+    // Each way's crate root goes with it. What the build compiles comes first,
+    // then what only tests reach of it, then what it leaves out.
+    let mut pending = [Vec::new(), Vec::new(), Vec::new()];
+    for root in roots {
+        let test = test_roots.contains(root);
+        let declared = Declared {
+            file: root.clone(),
+            directory: owner_directory(root),
+            test,
+            uncompiled: false,
         };
+        pending[usize::from(test)].push((declared, root.clone()));
+    }
+    let mut visited = BTreeSet::new();
+    while let Some((declared, root)) = pending.iter_mut().find_map(Vec::pop) {
+        let Declared {
+            file,
+            directory,
+            test,
+            uncompiled: left_out,
+        } = declared;
         // `#[path = "../src/shared.rs"]` climbs out of its directory; the
         // path is normalised lexically so the workspace check and the file
         // set see one spelling of it.
@@ -384,8 +414,13 @@ fn resolve_module_tree(
         };
         // A file is test code by the first route that reaches it; it is
         // walked again for every crate that reaches it, to find its owners.
-        if files.insert(file.clone()) && test {
-            tests.insert(file.clone());
+        if files.insert(file.clone()) {
+            if test {
+                tests.insert(file.clone());
+            }
+            if left_out {
+                uncompiled.insert(file.clone());
+            }
         }
         if !visited.insert((file.clone(), root.clone())) {
             continue;
@@ -397,23 +432,63 @@ fn resolve_module_tree(
         })?;
         let parsed = SourceFile::parse(&source, Edition::CURRENT).tree();
         let mut declared = Vec::new();
+        let gates = Gates {
+            cfg: builds(&root),
+            test,
+            uncompiled: left_out,
+        };
         collect_module_declarations(
             parsed.items(),
             &file,
             &directory,
             false,
-            false,
+            gates,
             &mut declared,
         );
-        for (child, owner, gated) in declared {
-            if test || gated {
-                pending_tests.push((child, owner, root.clone()));
+        for child in declared {
+            let turn = if child.uncompiled {
+                2
             } else {
-                pending.push((child, owner, root.clone()));
-            }
+                usize::from(child.test)
+            };
+            pending[turn].push((child, root.clone()));
         }
     }
-    Ok(())
+    Ok(ModuleTree {
+        files,
+        tests,
+        uncompiled,
+        owners,
+    })
+}
+
+/// What is known of the code around a module's declaration.
+#[derive(Clone, Copy)]
+struct Gates<'a> {
+    cfg: Option<&'a crate::rust_instrumenter::TargetCfg>,
+    /// It is test code.
+    test: bool,
+    /// The target's cfg leaves it out.
+    uncompiled: bool,
+}
+
+impl Gates<'_> {
+    fn inside(self, module: &ra_ap_syntax::SyntaxNode) -> Self {
+        Self {
+            test: self.test || test_item(module),
+            uncompiled: self.uncompiled || self.cfg.is_some_and(|cfg| cfg.compiles_out(module)),
+            ..self
+        }
+    }
+
+    fn declare(self, file: PathBuf, directory: PathBuf) -> Declared {
+        Declared {
+            file,
+            directory,
+            test: self.test,
+            uncompiled: self.uncompiled,
+        }
+    }
 }
 
 /// Resolve `.` and `..` components without touching the filesystem.
@@ -438,15 +513,14 @@ fn owner_directory(file: &Path) -> PathBuf {
 /// Walk the items of one module body. `directory` is where this module's
 /// `mod name;` children live; `inline` says whether we are inside a
 /// `mod name { ... }` block, which changes what `#[path]` is relative to.
-/// `gated` says whether the body is test code, and is passed on with each
-/// declared file.
+/// `gates` say what the body is, and are passed on with each declared file.
 fn collect_module_declarations(
     items: impl Iterator<Item = ast::Item>,
     file: &Path,
     directory: &Path,
     inline: bool,
-    gated: bool,
-    pending: &mut Vec<(PathBuf, PathBuf, bool)>,
+    gates: Gates,
+    pending: &mut Vec<Declared>,
 ) {
     for item in items {
         match item {
@@ -454,7 +528,7 @@ fn collect_module_declarations(
                 let Some(name) = module.name() else {
                     continue;
                 };
-                let gated = gated || test_item(module.syntax());
+                let gates = gates.inside(module.syntax());
                 let name = name.text().to_string();
                 let path_attribute = module.attrs().find_map(|attr| {
                     let is_path = attr
@@ -464,7 +538,7 @@ fn collect_module_declarations(
                 });
                 if let Some(list) = module.item_list() {
                     let nested = directory.join(&name);
-                    collect_module_declarations(list.items(), file, &nested, true, gated, pending);
+                    collect_module_declarations(list.items(), file, &nested, true, gates, pending);
                 } else if let Some(path) = path_attribute {
                     // Relative to the file's own directory at the top level,
                     // to the inline module's directory inside a block; the
@@ -476,17 +550,14 @@ fn collect_module_declarations(
                     };
                     let target = base.join(path);
                     let owner = owner_directory(&target);
-                    pending.push((target, owner, gated));
+                    pending.push(gates.declare(target, owner));
                 } else {
                     // `name.rs` and `name/mod.rs` both put their children in
                     // `directory/name/`.
                     let children = directory.join(&name);
-                    pending.push((
-                        directory.join(format!("{name}.rs")),
-                        children.clone(),
-                        gated,
-                    ));
-                    pending.push((children.join("mod.rs"), children, gated));
+                    let file = directory.join(format!("{name}.rs"));
+                    pending.push(gates.declare(file, children.clone()));
+                    pending.push(gates.declare(children.join("mod.rs"), children));
                 }
             }
             ast::Item::MacroCall(call) => {
@@ -504,12 +575,9 @@ fn collect_module_declarations(
                     // decides which one counts.
                     for name in token_tree_modules(call.syntax()) {
                         let children = directory.join(&name);
-                        pending.push((
-                            directory.join(format!("{name}.rs")),
-                            children.clone(),
-                            gated,
-                        ));
-                        pending.push((children.join("mod.rs"), children, gated));
+                        let file = directory.join(format!("{name}.rs"));
+                        pending.push(gates.declare(file, children.clone()));
+                        pending.push(gates.declare(children.join("mod.rs"), children));
                     }
                     continue;
                 }
@@ -521,11 +589,8 @@ fn collect_module_declarations(
                 }
                 // Included code is spliced into this module: its own `mod`
                 // declarations resolve where this module's do.
-                pending.push((
-                    owner_directory(file).join(literal),
-                    directory.to_path_buf(),
-                    gated,
-                ));
+                let included = owner_directory(file).join(literal);
+                pending.push(gates.declare(included, directory.to_path_buf()));
             }
             _ => {}
         }
@@ -715,17 +780,10 @@ fn decline_proc_macro_obligations(
     if proc_macro_roots.is_empty() {
         return;
     }
-    let mut reached = BTreeSet::new();
-    resolve_module_tree(
-        workspace,
-        proc_macro_roots,
-        &BTreeSet::new(),
-        &mut reached,
-        &mut BTreeSet::new(),
-        &mut BTreeMap::new(),
-    )
-    .expect("the proc-macro crates' modules were resolved with every crate's");
+    let reached = resolve_module_tree(workspace, proc_macro_roots, &BTreeSet::new(), |_| None)
+        .expect("the proc-macro crates' modules were resolved with every crate's");
     let files = reached
+        .files
         .iter()
         .map(|path| confined_relative(workspace, path).expect(INSIDE))
         .collect::<BTreeSet<_>>();
@@ -1103,17 +1161,21 @@ pub(crate) fn prepare_with_compiler(
     let started = std::time::Instant::now();
     let (roots, proc_macro_roots) = crate_roots(&workspace, &packages)?;
     let worker_roots = worker_library_roots(&packages);
-    let mut files = BTreeSet::new();
-    let mut tests = BTreeSet::new();
-    let mut owners = BTreeMap::new();
-    resolve_module_tree(
-        &workspace,
-        &roots,
-        &test_target_roots(&packages),
-        &mut files,
-        &mut tests,
-        &mut owners,
-    )?;
+    let ModuleTree {
+        mut files,
+        tests,
+        uncompiled,
+        owners,
+    } = resolve_module_tree(&workspace, &roots, &test_target_roots(&packages), |root| {
+        worker_roots.get(root).or(cfg)
+    })?;
+    // A module for another system is as an item for one: nothing in it is
+    // instrumented or counted, and the scope says why.
+    files.retain(|file| !uncompiled.contains(file));
+    let uncompiled = uncompiled
+        .iter()
+        .map(|path| confined_relative(&workspace, path).expect(INSIDE))
+        .collect::<Vec<_>>();
     // Which crates compile each file, by the name the gates carry.
     let owners = owners
         .into_iter()
@@ -1442,7 +1504,7 @@ pub(crate) fn prepare_with_compiler(
     });
     let target_directory = copy_target_directory(&workspace);
     let kept = sources.keys().cloned().collect::<Vec<_>>();
-    let scope = match source_roots {
+    let mut scope = match source_roots {
         Some(source_roots) => source_roots
             .scope(&kept, &outside)
             .map_err(|error| RustProjectError::SourceRoots(error.to_string()))?,
@@ -1462,6 +1524,7 @@ pub(crate) fn prepare_with_compiler(
             )
         }
     };
+    scope.leave_out(uncompiled, RUST_NOT_COMPILED);
     manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
     Ok(PreparedRustProject {
         workspace_root: workspace,
@@ -1539,17 +1602,8 @@ pub(crate) fn prepare_rust_strong_project(
         return Err(RustProjectError::NoWorkspacePackages);
     }
     let (roots, proc_macro_roots) = crate_roots(&workspace, &packages)?;
-    let mut files = BTreeSet::new();
-    let mut tests = BTreeSet::new();
-    let mut owners = BTreeMap::new();
-    resolve_module_tree(
-        &workspace,
-        &roots,
-        &test_target_roots(&packages),
-        &mut files,
-        &mut tests,
-        &mut owners,
-    )?;
+    let ModuleTree { files, owners, .. } =
+        resolve_module_tree(&workspace, &roots, &test_target_roots(&packages), |_| None)?;
     let sources = files
         .iter()
         .map(|path| {
@@ -2582,17 +2636,13 @@ fn integration_choice() {
         let test_roots = [workspace.join("tests/it.rs")]
             .into_iter()
             .collect::<BTreeSet<_>>();
-        let (mut files, mut tests, mut owners) =
-            (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
-        resolve_module_tree(
-            &workspace,
-            &roots,
-            &test_roots,
-            &mut files,
-            &mut tests,
-            &mut owners,
-        )
-        .unwrap();
+        let ModuleTree {
+            files,
+            tests,
+            uncompiled,
+            owners,
+        } = resolve_module_tree(&workspace, &roots, &test_roots, |_| None).unwrap();
+        assert!(uncompiled.is_empty());
         let names = |set: &BTreeSet<PathBuf>| {
             set.iter()
                 .map(|p| {
@@ -2629,7 +2679,89 @@ fn integration_choice() {
             owners[&workspace.join("src/a.rs")],
             [workspace.join("src/lib.rs")].into_iter().collect()
         );
+        // Without a crate there is no file.
+        let none = BTreeSet::new();
+        let empty = resolve_module_tree(&workspace, &none, &none, |_| None).unwrap();
+        assert!(empty.files.is_empty() && empty.owners.is_empty());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A module the target's `#[cfg]` leaves out is listed and no more: its
+    /// file, what that declares, and what is in an inline one. A file another
+    /// module or crate compiles is counted, and so is one behind a cfg only
+    /// the build settles.
+    #[test]
+    fn a_module_for_another_target_is_left_out() {
+        let root = fixture();
+        fs::write(
+            root.join("src/lib.rs"),
+            concat!(
+                "#[cfg(target_arch = \"arm\")]\nmod arm;\n",
+                "#[cfg(target_arch = \"arm\")]\nmod inline {\n    mod deep;\n}\n",
+                "#[cfg(target_arch = \"arm\")]\n#[path = \"both.rs\"]\nmod one;\n",
+                "#[cfg(target_arch = \"x86_64\")]\n#[path = \"both.rs\"]\nmod one;\n",
+                "#[cfg(feature = \"extra\")]\nmod extra;\n",
+                "#[cfg(all(test, target_arch = \"arm\"))]\nmod arm_tests;\n",
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src/arm/within")).unwrap();
+        fs::create_dir_all(root.join("src/inline")).unwrap();
+        fs::write(
+            root.join("src/arm.rs"),
+            "mod below;\nmod within {\n    mod leaf;\n}\npub fn a() {}\n",
+        )
+        .unwrap();
+        for file in [
+            "arm/below",
+            "arm/within/leaf",
+            "inline/deep",
+            "both",
+            "extra",
+            "arm_tests",
+        ] {
+            fs::write(root.join(format!("src/{file}.rs")), "pub fn f() {}\n").unwrap();
+        }
+        let cfg =
+            crate::rust_instrumenter::TargetCfg::new(&["target_arch=\"x86_64\"".parse().unwrap()]);
+        let left_out = [
+            "src/arm.rs",
+            "src/arm/below.rs",
+            "src/arm/within/leaf.rs",
+            "src/arm_tests.rs",
+            "src/inline/deep.rs",
+        ];
+        let written = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        for roots in [None, Some("src")] {
+            // Each is of the project as it was written.
+            fs::write(root.join("src/lib.rs"), &written).unwrap();
+            fs::write(root.join("src/both.rs"), "pub fn f() {}\n").unwrap();
+            fs::write(root.join("src/extra.rs"), "pub fn f() {}\n").unwrap();
+            let roots = roots.map(|given| {
+                crate::source_discovery::ExplicitSourceRoots::resolve(&root, &[given.to_owned()])
+                    .unwrap()
+            });
+            let prepared = prepare_rust_project_for(&root, roots.as_ref(), Some(&cfg)).unwrap();
+            let counted = prepared.manifest.points.iter();
+            let counted = counted
+                .map(|point| point.file.as_str())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(counted, BTreeSet::from(["src/both.rs", "src/extra.rs"]));
+            assert!(prepared.manifest.unmeasured.is_empty());
+            let scope = prepared.manifest.scope.unwrap();
+            let entries = scope["entries"].as_array().unwrap().iter();
+            let excluded = entries
+                .filter(|entry| entry["reason"] == RUST_NOT_COMPILED)
+                .map(|entry| entry["file"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(excluded, left_out);
+            let kept = fs::read_to_string(root.join("src/arm.rs")).unwrap();
+            assert_eq!(
+                kept,
+                "mod below;\nmod within {\n    mod leaf;\n}\npub fn a() {}\n"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

@@ -38,7 +38,10 @@ const CPPUTEST: usize = 6;
 const OWN: &str = "SUPERCOV_CPP_";
 
 /// More names than this are not given to a process.
-const LONGEST: usize = if cfg!(windows) { 20_000 } else { 100_000 };
+#[cfg(windows)]
+const LONGEST: usize = 20_000;
+#[cfg(not(windows))]
+const LONGEST: usize = 100_000;
 
 /// What starting a process costs besides the program, in microseconds.
 const SPAWN: u64 = 3_000;

@@ -2,8 +2,8 @@ name: Flaky coverage
 
 # Self Coverage on main left gaps in files no commit had changed since main
 # last held 100%: a test covers them only some of the time. Each such run's
-# gaps go to one comment on the flaky-test census (issue 394), kept current,
-# so a race is fixed while it is fresh (scripts/coverage-flakes.mjs report).
+# gaps go to one comment on the open issue labelled `flaky-tests`, kept
+# current, so a race is fixed while it is fresh (scripts/coverage-flakes.mjs report).
 
 on:
   workflow_run:

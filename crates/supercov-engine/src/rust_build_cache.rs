@@ -59,16 +59,33 @@ struct RustBuildCacheIdentity<'a> {
     architecture: &'static str,
 }
 
-fn tool_version(program: &str, arguments: &[&str]) -> String {
-    Command::new(program)
-        .args(arguments)
-        .launch_output()
+fn tool_version(program: &str, arguments: &[&str]) -> Option<String> {
+    let mut command = Command::new(program);
+    command.args(arguments);
+    crate::rust_cargo_configuration::asked_once(command, Launch::launch_output)
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or("unavailable".into())
+}
+
+/// What `ask` says of the compiler and of Cargo, the first a run asks of
+/// either: both at once, and one after the other what was not answered then.
+/// `rustup` installs what `rust-toolchain.toml` names and is not there yet as
+/// the first of its programs starts, and two that do so at once fail each
+/// other ("could not rename 'downloaded' file", 12 times of 12): the run
+/// ended there, and the next one worked.
+fn tools(ask: impl Fn(&str, &[&str]) -> Option<String> + Sync) -> (String, String) {
+    let rustc = || ask("rustc", &["-vV"]);
+    // Its version and commit: `-Vv` asks the system for its name as well,
+    // with programs of its own.
+    let cargo = || ask("cargo", &["-V"]);
+    let (first, second) = crate::threads::both(rustc, cargo);
+    let answered = |answer: Option<String>, again: &dyn Fn() -> Option<String>| {
+        answer.or_else(again).unwrap_or("unavailable".into())
+    };
+    (answered(first, &rustc), answered(second, &cargo))
 }
 
 /// What a run's build is known by.
@@ -99,12 +116,7 @@ pub fn rust_build_keys(
         .unwrap_or_else(|| build_command.join("\0"))
         .into_bytes();
     build_configuration.extend_from_slice(rest);
-    let (rustc, cargo) = crate::threads::both(
-        || tool_version("rustc", &["-vV"]),
-        // Its version and commit: `-Vv` asks the system for its name as well,
-        // with programs of its own.
-        || tool_version("cargo", &["-V"]),
-    );
+    let (rustc, cargo) = tools(tool_version);
     let mut identity = RustBuildCacheIdentity {
         schema_version: RUST_BUILD_CACHE_SCHEMA_VERSION,
         source_fingerprint: &integrity.fingerprint.source,
@@ -591,6 +603,34 @@ mod tests {
         TransformWriter::default().finish(&root, &Numbering::default());
         assert_eq!(read_transforms(&root).unwrap().0, Numbering::default());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The first two programs of a toolchain that is not all there yet fail
+    /// each other as `rustup` installs the rest.
+    #[test]
+    fn a_tool_that_did_not_answer_beside_the_other_is_asked_again() {
+        use std::sync::Mutex;
+        for (failing, wanted) in [
+            (&["rustc"][..], ("rustc!", "cargo!")),
+            (&["cargo"], ("rustc!", "cargo!")),
+            (&["rustc", "cargo"], ("rustc!", "cargo!")),
+            (&["rustc", "rustc"], ("unavailable", "cargo!")),
+            (&[], ("rustc!", "cargo!")),
+        ] {
+            let left = Mutex::new(failing.to_vec());
+            let (rustc, cargo) = tools(|program, _| {
+                let mut left = left.lock().unwrap();
+                let fails = left.iter().position(|failing| *failing == program);
+                match fails {
+                    Some(at) => {
+                        left.remove(at);
+                        None
+                    }
+                    None => Some(format!("{program}!")),
+                }
+            });
+            assert_eq!((&*rustc, &*cargo), wanted, "{failing:?}");
+        }
     }
 
     /// Changing a test selection can reuse a build. Preserve all build

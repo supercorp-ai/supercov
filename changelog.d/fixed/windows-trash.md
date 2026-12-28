@@ -1,1 +1,0 @@
-- Windows: `.supercov/.trash` is emptied in a project with installed packages. Every run left its last copy and evidence there for good. The next run, or `supercov runs clean`, removes what earlier versions left.
