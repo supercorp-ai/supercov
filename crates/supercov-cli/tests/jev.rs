@@ -968,6 +968,24 @@ fn a_busy_gateway_is_waited_for_and_a_broken_one_is_named() {
     );
     assert_eq!(requests, 4, "three retries, then the failure");
 
+    // A connection that is lost is made again once.
+    let lost = |fault: &str| {
+        let (base, seen) = gateway_with(MODEL, answer_no, |_| None);
+        let mut environment = through(&base).to_vec();
+        environment.push(("SUPERCOV_TEST_FAULT", fault));
+        let ran = project.supercov_with(&["quality", "src/users.js", "--refresh"], &environment);
+        let requests = seen.lock().unwrap().len();
+        (ran, requests)
+    };
+    let (once, requests) = lost("jev-connection=1");
+    assert!(once.succeeds().contains("Quality good"));
+    assert_eq!(requests, 1, "the second connection asked");
+    let (always, requests) = lost("jev-connection");
+    assert!(always.exits(2).contains(
+        "error  src/users.js  (127.0.0.1 did not answer (injected fault at jev-connection), twice; retry the command)"
+    ));
+    assert_eq!(requests, 0);
+
     for (faults, message) in [
         (
             (|_| Some((401, r#"{"error":"bad key"}"#))) as common::Faults,
