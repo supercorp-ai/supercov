@@ -235,6 +235,42 @@ pub(crate) fn builds_before(root: &Path, command: &[String]) -> Vec<Vec<String>>
     builds
 }
 
+/// Whether `dotnet test` in `root` hands what it does not know to the tests,
+/// and not to MSBuild: Microsoft's testing platform runs them there.
+fn is_testing_platform(root: &Path) -> bool {
+    let files = root
+        .ancestors()
+        .flat_map(|directory| ["global.json", "dotnet.config"].map(|name| directory.join(name)));
+    let mut texts = files.filter_map(|file| std::fs::read_to_string(file).ok());
+    texts.any(|text| text.contains("Microsoft.Testing.Platform"))
+}
+
+/// The same command with a build of one process, where it is a `dotnet test`
+/// that does not say how many it has. MSBuild starts one for each core, and
+/// they end with the run: in a build of a few projects, starting them takes
+/// longer than they save.
+pub(crate) fn in_one_process(root: &Path, command: &[String]) -> Vec<String> {
+    let own = command.iter().position(|word| word == "--");
+    let own = &command[..own.unwrap_or(command.len())];
+    let says = |word: &String| {
+        let name = option_of(word).trim_start_matches(['-', '/']);
+        let name = name.to_ascii_lowercase();
+        let is_option = word.starts_with(['-', '/']);
+        is_program(word) || is_option && ["m", "maxcpucount"].contains(&&*name)
+    };
+    let is_open = match own {
+        [dotnet, verb, rest @ ..] => {
+            name_of(dotnet) == "dotnet" && verb == "test" && !rest.iter().any(says)
+        }
+        _ => false,
+    };
+    let mut command = command.to_vec();
+    if is_open && !is_testing_platform(root) {
+        command.insert(2, "-m:1".into());
+    }
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +290,39 @@ mod tests {
         let command = command.split(' ').map(str::to_owned).collect::<Vec<_>>();
         let builds = builds_before(root, &command);
         builds.iter().map(|build| build.join(" ")).collect()
+    }
+
+    #[test]
+    fn a_small_build_has_one_process() {
+        let root = shop();
+        let given = |command: &str| {
+            let command = command.split(' ').map(str::to_owned).collect::<Vec<_>>();
+            in_one_process(&root, &command).join(" ")
+        };
+        for (command, expected) in [
+            ("dotnet test", "dotnet test -m:1"),
+            (
+                "/opt/dotnet/dotnet.exe test tests -f net9.0 -- -m:2 a.dll",
+                "/opt/dotnet/dotnet.exe test -m:1 tests -f net9.0 -- -m:2 a.dll",
+            ),
+        ] {
+            assert_eq!(given(command), expected);
+        }
+        for command in [
+            "dotnet",
+            "dotnet run --project tests",
+            "make test",
+            "-- dotnet test",
+            "dotnet test -m",
+            "dotnet test /M:4",
+            "dotnet test --maxcpucount:2",
+            "dotnet test bin/Shop.Tests.dll",
+        ] {
+            assert_eq!(given(command), command);
+        }
+        let platform = r#"{"test": {"runner": "Microsoft.Testing.Platform"}}"#;
+        std::fs::write(root.join("global.json"), platform).unwrap();
+        assert_eq!(given("dotnet test"), "dotnet test");
     }
 
     #[test]
