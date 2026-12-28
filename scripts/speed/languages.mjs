@@ -671,21 +671,17 @@ another('csharp-fluentvalidation', 'altcover', altcover(projects['csharp-fluentv
 another('csharp-morelinq', 'altcover', altcover(projects['csharp-morelinq'], { version: '8.9.3', only: 'MoreLinq' }));
 // OpenClover rewrites the sources before they are compiled, and reports after
 // the tests, both in the one command.
-const openclover = ({ test, directory = '' }) => {
+const openclover = ({ test }) => {
   const goal = (name) => `org.openclover:clover-maven-plugin:5.1.1:${name}`;
   return {
     covered: /<metrics [^>]*coveredelements="[1-9]/,
     native: test.replace(/ test\b/, ` ${goal('setup')} test ${goal('clover')}`),
-    nativeReport: `${directory}target/site/clover/clover.xml`,
+    nativeReport: 'target/site/clover/clover.xml',
     nativeSetup: undefined,
   };
 };
-// (It cannot read jsoup's sources: "unexpected token: private".) What it writes
-// into gson's gives warnings, which gson's build takes for errors.
-another('jvm-gson', 'openclover', {
-  ...openclover({ ...projects['jvm-gson'], directory: 'gson/' }),
-  nativeSetup: "sed -i 's|<failOnWarning>true|<failOnWarning>false|' pom.xml && grep -q '<failOnWarning>false' pom.xml",
-});
+// It cannot read jsoup's sources ("unexpected token: private"), and gson's
+// compiler checks refuse what it writes into gson's.
 another('jvm-commons-cli', 'openclover', openclover(projects['jvm-commons-cli']));
 another('jvm-commons-csv', 'openclover', openclover(projects['jvm-commons-csv']));
 another('jvm-kotlinpoet', 'kover', {
