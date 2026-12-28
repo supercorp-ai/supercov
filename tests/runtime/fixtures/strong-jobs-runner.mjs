@@ -46,12 +46,15 @@ const [begun, baseline] = ["begun", "baseline"].map((name) => join(dirname(proce
 if (mutant !== "-")
     writeFileSync(begun, "");
 // A run without a mutant after the baseline is a control. The mutant's run
-// after it takes the mark.
+// after it takes the mark. Only in a suite with a "loaded" test, whose pass
+// runs one job at a time: of jobs side by side two took it at once, which Windows
+// refuses one of them, and that one ended before it had written its tests.
+const loaded = Object.values(suite.rules).flatMap(Object.values).some((rule) => rule.split(",").includes("loaded"));
 const controlled = join(dirname(process.env.FAKE_SUITE), "controlled");
-const afterControl = mutant !== "-" && existsSync(controlled);
+const afterControl = loaded && mutant !== "-" && existsSync(controlled);
 if (afterControl)
     rmSync(controlled, { force: true });
-else if (mutant === "-" && existsSync(baseline))
+else if (loaded && mutant === "-" && existsSync(baseline))
     writeFileSync(controlled, "");
 const longestBaseline = () => existsSync(baseline) ? Number(readFileSync(baseline, "utf8")) : 0;
 // Windows refuses to remove a file that something else holds open, for as long
