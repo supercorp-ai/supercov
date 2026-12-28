@@ -1,23 +1,16 @@
 name: Install uv
-description: Put uv on PATH, from PyPI if setup-uv cannot fetch it.
+description: Put uv on PATH, from PyPI.
 inputs:
   version:
     description: uv's version.
-    # A version, not the latest: asking GitHub's API for the latest release
-    # timed out on 2026-11-24 and failed the job before its tests.
     default: "0.13.9"
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v7
-      id: install
-      continue-on-error: true
-      with:
-        version: ${{ inputs.version }}
-    # setup-uv reads its list of versions from one host, which answered 503
-    # or not at all three times on 2026-12-27. PyPI has the same uv.
-    - if: steps.install.outcome == 'failure'
-      shell: bash
+    # Not by setup-uv, which first asks one host for a list of versions: that
+    # timed out or answered 503 on 2026-11-24 and four times on 2026-12-27,
+    # and failed the job before its tests.
+    - shell: bash
       env:
         VERSION: ${{ inputs.version }}
       run: |
@@ -25,7 +18,7 @@ runs:
         "$python" -m venv "$RUNNER_TEMP/uv"
         bin="$RUNNER_TEMP/uv/bin"
         [ -d "$bin" ] || bin="$RUNNER_TEMP/uv/Scripts"
-        "$bin/python" -m pip install --quiet --retries 5 "uv==$VERSION"
+        "$bin/python" -m pip install --quiet --disable-pip-version-check --retries 10 "uv==$VERSION"
         # A folder with uv alone: the venv's own python would come before the
         # job's.
         mkdir -p "$RUNNER_TEMP/uv-bin"

@@ -892,7 +892,7 @@ jobs:
       # A Mac here has three slow processors, and builds Xcode projects too, one
       # after the other: three at once and a simulator can bring it to a halt.
       - run: npm run test:swift
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 18 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 18 }}
         env:
           SUPERCOV_REQUIRE_SWIFT: "1"
       # A failure here ends this commit's other runs too: no waiting on them.

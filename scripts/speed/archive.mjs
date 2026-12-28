@@ -4,29 +4,53 @@
 import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 
-// A byte no JSON holds: a record's reference to an id of `result-ids.json`.
-const REFERENCE = 1;
+// Bytes no JSON holds: a record's reference to an id of `result-ids.json`, its
+// list of hits, and its list of decisions.
+const [REFERENCE, HITS, DECISIONS] = [1, 2, 3];
+const CONDITION = { '00': null, '01': false, '10': true };
 
-// `record` with its ids put back. A reference is how far its id's place is
-// from the last one's, a zigzag LEB128 number.
+// `record` as it was before it was packed. An id is how far its place is from
+// the last one's, a zigzag LEB128 number.
 export function withIds(record, ids) {
   const pieces = [];
-  let from = 0;
   let place = 0;
-  for (let at = record.indexOf(REFERENCE); at !== -1; at = record.indexOf(REFERENCE, from)) {
-    pieces.push(record.subarray(from, at));
-    let number = 0;
-    let shift = 1;
-    from = at + 1;
-    let byte;
-    do {
-      byte = record[from++];
-      number += (byte & 0x7f) * shift;
-      shift *= 128;
-    } while (byte > 0x7f);
-    place += number % 2 ? -(number + 1) / 2 : number / 2;
+  let at = 0;
+  const number = () => {
+    let sum = 0n;
+    for (let shift = 0n; ; shift += 7n) {
+      const byte = record[at++];
+      sum |= BigInt(byte & 0x7f) << shift;
+      if (byte < 0x80) return sum;
+    }
+  };
+  const id = () => {
+    const step = Number(number());
+    place += step % 2 ? -(step + 1) / 2 : step / 2;
     if (!ids[place]) throw new Error(`a record refers to id ${place} of ${ids.length}`);
-    pieces.push(ids[place]);
+    return ids[place];
+  };
+  const list = (item) => Array.from({ length: Number(number()) }, item);
+  const evaluation = () => {
+    const bits = number().toString(2);
+    const values = bits.slice(1, -1).match(/../g) ?? [];
+    return { values: values.map((bits) => CONDITION[bits]), outcome: bits.endsWith('1') };
+  };
+  let from = 0;
+  while (at < record.length) {
+    const code = record[at];
+    if (code < REFERENCE || code > DECISIONS) {
+      at += 1;
+      continue;
+    }
+    pieces.push(record.subarray(from, at));
+    at += 1;
+    if (code === REFERENCE) pieces.push(id());
+    else if (code === HITS) pieces.push(Buffer.from(JSON.stringify(list(() => id().toString()))));
+    else {
+      const decisions = list(() => ({ id: id().toString(), vectors: list(evaluation) }));
+      pieces.push(Buffer.from(JSON.stringify(decisions)));
+    }
+    from = at;
   }
   pieces.push(record.subarray(from));
   return Buffer.concat(pieces);

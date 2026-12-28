@@ -1,1 +1,0 @@
-- **PHP: mutation testing.** `supercov mutants -- vendor/bin/phpunit` makes Infection's mutants and says which your tests catch, under PHPUnit 8 to 13, Pest and ParaTest. It needs neither PCOV nor Xdebug, runs each mutant against only the tests that reach it, and keeps the verdicts nothing changed could move for the next run.

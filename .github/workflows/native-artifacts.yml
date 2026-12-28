@@ -114,7 +114,7 @@ jobs:
         # instead of 1 GiB on Linux x64. Larger reports can still grow, and
         # the tests themselves inherit no allocator settings.
         env:
-          CFLAGS_x86_64_unknown_linux_gnu: -DMI_DEFAULT_ARENA_RESERVE=131072
+          CFLAGS_x86_64_unknown_linux_gnu: -DMI_DEFAULT_ARENA_RESERVE=131072 -DMI_SKIP_COLLECT_ON_EXIT=1
         run: cargo zigbuild --release --target ${{ matrix.target }}.${{ matrix.glibc }} -p supercov
       - name: Build static musl binary
         if: matrix.musl

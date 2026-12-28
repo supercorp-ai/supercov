@@ -1,0 +1,10 @@
+# The allocator gives back every page as the process ends unless it is told
+# not to: 4-8 ms after a run of a few thousand tests, for memory the system
+# takes back anyway. By target, so that no project a test builds reads it.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-DMI_SKIP_COLLECT_ON_EXIT=1"
+CFLAGS_aarch64_unknown_linux_gnu = "-DMI_SKIP_COLLECT_ON_EXIT=1"
+CFLAGS_x86_64_unknown_linux_musl = "-DMI_SKIP_COLLECT_ON_EXIT=1"
+CFLAGS_aarch64_unknown_linux_musl = "-DMI_SKIP_COLLECT_ON_EXIT=1"
+CFLAGS_x86_64_apple_darwin = "-DMI_SKIP_COLLECT_ON_EXIT=1"
+CFLAGS_aarch64_apple_darwin = "-DMI_SKIP_COLLECT_ON_EXIT=1"

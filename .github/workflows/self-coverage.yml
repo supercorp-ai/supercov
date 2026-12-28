@@ -260,6 +260,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
+          # What `rust-toolchain.toml` names: left out, the first command of
+          # the measuring step fetched them, and failed there on 2026-12-27
+          # ("detected conflict: 'bin/cargo-fmt'").
+          components: clippy, rustfmt
       - uses: actions/setup-go@v6
         with:
           go-version: stable

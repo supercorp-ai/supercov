@@ -1,2 +1,0 @@
-- **Ruby: suites run faster under Supercov, most of all those of many short tests.** What a line, branch or condition records costs one array read once its test has said it, and what a test recorded is written as one record. i18n's suite takes 1.12 s after an edit, where it took 1.28.
-- Ruby: an edit no longer makes Ruby compile the files after the edited one again. Supercov keeps what Ruby compiled from run to run, and one changed file used to change what was put into nearly all of them.
