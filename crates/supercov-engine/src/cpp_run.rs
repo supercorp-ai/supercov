@@ -416,8 +416,13 @@ crate::lap("replace workspace");
         // fault-site: cpp-run.evidence
         fs::create_dir_all(&evidence).map_err(said)?;
 crate::lap("evidence dir");
-        let mut project =
-            prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates)?;
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        let (made, project) = crate::threads::both(
+            || make_tools(&state, self.program, &paths),
+            || prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates),
+        );
+        let mut project = project?;
+        made?;
 crate::lap("prepare project");
         name_the_copy(root, &workspace, &committed);
 crate::lap("name the copy");
@@ -444,11 +449,9 @@ crate::lap("hide");
             forget_compiled_headers(&workspace);
         }
 crate::lap("place");
-        let paths = std::env::var_os("PATH").unwrap_or_default();
         state
             .keep_json("digests.json", &project.digests)
-            .and_then(|()| state.keep_json("place.json", &place))
-            .and_then(|()| make_tools(&state, self.program, &paths))?;
+            .and_then(|()| state.keep_json("place.json", &place))?;
 crate::lap("keep json, make tools");
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(

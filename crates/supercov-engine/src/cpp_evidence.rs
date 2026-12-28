@@ -333,9 +333,14 @@ pub(crate) fn everything(processes: &[Process]) -> BTreeSet<u32> {
     let rest = processes.iter().flat_map(|process| &process.rest);
     // Most tests reach much of what others do, so each number is marked first.
     let mut pages = BTreeMap::<u32, Vec<bool>>::new();
-    for number in tests.chain(rest) {
-        let page = pages.entry(number >> 16);
-        page.or_insert_with(|| vec![false; 1 << 16])[(number & 0xffff) as usize] = true;
+    // What follows a number is most often in the same page.
+    let mut numbers = tests.chain(rest).copied().peekable();
+    while let Some(first) = numbers.peek().map(|number| number >> 16) {
+        let page = pages.entry(first);
+        let page = page.or_insert_with(|| vec![false; 1 << 16]);
+        while let Some(number) = numbers.next_if(|number| number >> 16 == first) {
+            page[(number & 0xffff) as usize] = true;
+        }
     }
     let numbers = pages.iter().flat_map(|(page, marks)| {
         let marked = (0..).zip(marks).filter(|(_, marked)| **marked);
@@ -1078,7 +1083,7 @@ mod tests {
             probes: BTreeMap::new(),
             widths: Vec::new(),
             proven: (0..64).map(|number| (number, vec![number])).collect(),
-            ways: std::collections::HashMap::new(),
+            ways: crate::interned::FastMap::default(),
             files: 1,
         }
     }
