@@ -107,6 +107,7 @@ extern int __scv_ftruncate(int, long) __SCV_NAMED("ftruncate");
 extern long __scv_read(int, void *, unsigned long) __SCV_NAMED("read");
 extern long __scv_write(int, const void *, unsigned long) __SCV_NAMED("write");
 extern void *__scv_mmap(void *, unsigned long, int, int, int, long) __SCV_NAMED("mmap");
+extern int __scv_compare(const void *, const void *, unsigned long) __SCV_NAMED("memcmp");
 extern int __scv_getpid(void) __SCV_NAMED("getpid");
 extern int __scv_getppid(void) __SCV_NAMED("getppid");
 extern int __scv_clock(int, void *) __SCV_NAMED("clock_gettime");
@@ -144,19 +145,38 @@ __SCV_SHARED unsigned __scv_length(const char *text) {
     return length;
 }
 
+/* The next number from `at` on that was written to, or as many as there are.
+   Most tests reach little of a project, and this is compiled as the project is,
+   which may be without optimizations: the C library passes over what is empty. */
+__SCV_SHARED unsigned long __scv_next(unsigned long at) {
+    while (at < __SCV_N) {
+#ifndef _WIN32
+        if (!(at % 512) && !__scv_h[at] && !__scv_compare(__scv_h + at, __scv_h + at + 1, 511)) {
+            at += 512;
+            continue;
+        }
+#endif
+        if (!(at % 8) && !*(__scv_wide *)(void *)(__scv_h + at)) {
+            at += 8;
+            continue;
+        }
+        if (__scv_h[at]) break;
+        at++;
+    }
+    return at;
+}
+
 /* One record: what ran since the last, under a name. A forked child writes into
    the same array, and its parent reports for it. */
 __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) {
     unsigned head[8], ids[1024];
-    unsigned long i, count = 0;
+    unsigned long i, count = 0, there;
     __scv_wide now;
     if (__scv_s[1] <= 0 || __scv_s[2] != __scv_getpid()) return;
     now = __scv_now(0);
-    for (i = 0; i < __SCV_N / 8; i++) {
-        if (((__scv_wide *)(void *)__scv_h)[i]) {
-            unsigned k;
-            for (k = 0; k < 8; k++) count += __scv_h[i * 8 + k] != 0;
-        }
+    for (i = __scv_next(0); i < __SCV_N; i = __scv_next(i + 1)) {
+        if (count < 1024) ids[count] = (unsigned)i;
+        count++;
     }
     head[0] = kind;
     head[1] = length;
@@ -168,22 +188,21 @@ __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) 
     head[7] = (unsigned)(now >> 32);
     if (__scv_write(__scv_s[1], head, sizeof head) < 0) return;
     if (length && __scv_write(__scv_s[1], name, length) < 0) return;
-    count = 0;
-    for (i = 0; i < __SCV_N / 8; i++) {
-        if (((__scv_wide *)(void *)__scv_h)[i]) {
-            unsigned k;
-            for (k = 0; k < 8; k++) {
-                if (!__scv_h[i * 8 + k]) continue;
-                ids[count++] = (unsigned)(i * 8 + k);
-                if (count == 1024) {
-                    if (__scv_write(__scv_s[1], ids, sizeof ids) < 0) return;
-                    count = 0;
-                }
-            }
-            ((__scv_wide *)(void *)__scv_h)[i] = 0;
+    /* As many as were said: threads go on, and what they add is the next
+       record's. */
+    while (count) {
+        there = count < 1024 ? count : 1024;
+        if (__scv_write(__scv_s[1], ids, there * sizeof *ids) < 0) return;
+        for (i = 0; i < there; i++) __scv_h[ids[i]] = 0;
+        count -= there;
+        if (!count) break;
+        i = ids[1023];
+        for (there = 0; there < count && there < 1024; there++) {
+            i = __scv_next(i + 1);
+            if (i >= __SCV_N) break;
+            ids[there] = (unsigned)i;
         }
     }
-    if (count && __scv_write(__scv_s[1], ids, count * sizeof *ids) < 0) return;
     __scv_t = __scv_now(0);
 }
 
