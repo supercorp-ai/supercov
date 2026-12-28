@@ -223,7 +223,7 @@ const projects = {
     edit: 'lib/rack/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/rack/rack', ref: 'v3.1.8',
+    repo: 'https://github.com/rack/rack', ref: 'v3.2.9',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake test TESTOPTS=--seed=1',
   },
