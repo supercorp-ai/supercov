@@ -19,17 +19,26 @@ pub trait Launch {
 impl Launch for Command {
     #[track_caller]
     fn launch(&mut self) -> io::Result<Child> {
-        crate::fault::io_here("spawn", "spawn", io::ErrorKind::NotFound, || self.spawn())
+        crate::fault::io_here("spawn", "spawn", io::ErrorKind::NotFound, || {
+            crate::last_resort::mark(self);
+            self.spawn()
+        })
     }
 
     #[track_caller]
     fn launch_output(&mut self) -> io::Result<Output> {
-        crate::fault::io_here("spawn", "output", io::ErrorKind::NotFound, || self.output())
+        crate::fault::io_here("spawn", "output", io::ErrorKind::NotFound, || {
+            crate::last_resort::mark(self);
+            self.output()
+        })
     }
 
     #[track_caller]
     fn launch_status(&mut self) -> io::Result<ExitStatus> {
-        crate::fault::io_here("spawn", "status", io::ErrorKind::NotFound, || self.status())
+        crate::fault::io_here("spawn", "status", io::ErrorKind::NotFound, || {
+            crate::last_resort::mark(self);
+            self.status()
+        })
     }
 }
 

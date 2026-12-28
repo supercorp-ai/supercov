@@ -364,6 +364,10 @@ fn main() -> ExitCode {
             Err(_) => ExitCode::from(125),
         };
     }
+    if os_arguments.as_slice() == [OsStr::new(supercov_engine::last_resort::COMMAND)] {
+        supercov_engine::last_resort::wait(std::io::stdin().lock());
+        return ExitCode::SUCCESS;
+    }
     // Every command past these reads its arguments as text; Supercov's own
     // path, which need not be, is not one of them.
     let arguments = match os_arguments

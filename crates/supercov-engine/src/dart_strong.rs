@@ -28,6 +28,9 @@ use crate::strong_driver::StrongPass;
 use crate::strong_plan::Verdict;
 use crate::workspace::file_url;
 
+/// The number of the mutant that is on, as the runtime reads it.
+pub(crate) const MUTANT_VARIABLE: &str = "SUPERCOV_MUTANT";
+
 const RUNTIME: [(&str, &str); 4] = [
     (
         "engines.dart",
@@ -362,9 +365,9 @@ impl Program<'_> {
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
             .env("SUPERCOV_ISOLATES", self.isolates());
         if mutant == 0 {
-            command.env_remove("SUPERCOV_MUTANT");
+            command.env_remove(MUTANT_VARIABLE);
         } else {
-            command.env("SUPERCOV_MUTANT", mutant.to_string());
+            command.env(MUTANT_VARIABLE, mutant.to_string());
         }
         Ok(command)
     }
