@@ -214,8 +214,10 @@ impl Toolchain {
                 .map(|(path, _)| home.join(path).display().to_string());
             let host = self.host.display().to_string();
             let program = making.join("rewriter").display().to_string();
+            // Optimized it takes six times as long to compile, which it never
+            // makes up for: what parses for it is the toolchain's own.
             let mut arguments = [
-                "-O",
+                "-Onone",
                 "-wmo",
                 "-suppress-warnings",
                 "-module-name",
