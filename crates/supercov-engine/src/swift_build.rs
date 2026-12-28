@@ -2343,7 +2343,7 @@ mod tests {
     fn an_edit_is_built_by_the_command_itself() {
         let work = Work::new(
             "edit",
-            "case \"$1\" in package) echo '{}'; exit;; esac\ncase \"$*\" in *--skip-build*) skips=' built';; esac\necho \"$1$skips\" >> \"$HERE/did\"\n[ \"$1\" = test ] || exec test ! -e \"$HERE/refused\"\n[ -z \"$skips\" ] || exit 4\n[ ! -e \"$HERE/runs\" ] || touch \"$(cat \"$HERE/runs\")/$$.hits\"\nexit $(cat \"$HERE/ends\")",
+            "case \"$1\" in package) echo '{}'; exit;; esac\ncase \"$*\" in *--skip-build*) skips=' built';; esac\necho \"$1$skips\" >> \"$HERE/did\"\n[ \"$1\" = test ] || exec test ! -e \"$HERE/refused\"\n[ -z \"$skips\" ] || exit 4\n[ ! -e \"$HERE/spoiled\" ] || { at=$(cat \"$HERE/spoiled\"); rm -r \"$at\"; touch \"$at\"; }\n[ ! -e \"$HERE/runs\" ] || touch \"$(cat \"$HERE/runs\")/$$.hits\"\nexit $(cat \"$HERE/ends\")",
             "echo '{}'",
         );
         let here = &work.root;
@@ -2397,6 +2397,13 @@ mod tests {
         fs::write(here.join("refused"), "").unwrap();
         assert_eq!(edited("Sources/f.swift", "5"), Some(5));
         assert!(!built());
+        // Nor can it be readied again where nothing is to be recorded in.
+        fs::remove_file(here.join("refused")).unwrap();
+        assert_eq!(edited("Sources/g.swift", "0"), None);
+        let evidence = evidence_in(&place).display().to_string();
+        fs::write(here.join("spoiled"), evidence).unwrap();
+        assert_eq!(edited("Sources/h.swift", "5"), Some(5));
+        assert_eq!(did(), "test\n");
     }
 
     /// What a command says is kept, in its order, until it may be said.
