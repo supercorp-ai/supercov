@@ -210,8 +210,20 @@ final class PHPUnit_Supercov
     private static function ring(int $seconds): void
     {
         if (isset(self::$job['ends'])) {
-            pcntl_alarm(max(1, min($seconds, self::$job['ends'] - time())));
+            self::alarm(max(1, min($seconds, self::$job['ends'] - time())));
         }
+    }
+
+    /**
+     * Has the system end this process in so many seconds. On an Apple Silicon Mac PHP's own time limit has a handler for that
+     * signal, which would exit instead, as any program that fails does. One that the project set is left there.
+     */
+    private static function alarm(int $seconds): void
+    {
+        if (pcntl_signal_get_handler(SIGALRM) === SIG_DFL) {
+            pcntl_signal(SIGALRM, SIG_DFL);
+        }
+        pcntl_alarm($seconds);
     }
 
     public static function ended(string $status): void
@@ -384,7 +396,7 @@ final class PHPUnit_Supercov
         $process = pcntl_fork();
         if ($process === 0) {
             posix_setpgid(0, 0);
-            pcntl_alarm($job['seconds']);
+            self::alarm($job['seconds']);
             if ($job['cold']) {
                 self::startAgain($job);
             }
