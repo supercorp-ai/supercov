@@ -775,13 +775,14 @@ impl<'s> Finder<'s> {
         };
         let mut asked = Vec::new();
         let mut made = Vec::<Node>::new();
-        for node in within(body, own).filter(|node| children(*node).is_empty()) {
+        let mut leaves = within(body, own).filter(|node| children(*node).is_empty());
+        leaves.try_for_each(|node| {
             match self.text(node) {
                 // A variable of that name, unless a pattern makes it.
                 "target" if !makes && !self.source[..node.start_byte()].ends_with('.') => {}
                 "target" => {
-                    let member = node.parent()?;
-                    let of = field(member, "object").filter(|of| *of != node)?;
+                    let of = node.parent().and_then(|member| field(member, "object"));
+                    let of = of.filter(|of| *of != node)?;
                     // What a `?.` before it leaves out, it leaves out with all
                     // that follows, and a type or a library is no value.
                     let said = self.text(of);
@@ -803,7 +804,8 @@ impl<'s> Finder<'s> {
                 }
                 _ => {}
             }
-        }
+            Some(())
+        })?;
         Some((asked, made))
     }
 
@@ -1577,6 +1579,19 @@ mod tests {
             (
                 "f(a) { if (a case WeakReference(:final target)) b; }",
                 "f(a) {_$s.w(); if (a case WeakReference(:final target)) b; }",
+            ),
+            (
+                "WeakReference? r; f() { super.target; }",
+                "WeakReference? r; f() {_$s.w(); super.target; }",
+            ),
+            (
+                "f() { a(WeakReference(b), WeakReference(c)); }",
+                "f() { {_$s.w();if(!(1)){a(WeakReference(b), WeakReference(c));}} }",
+            ),
+            // And beside a mutant that begins there too.
+            (
+                "WeakReference? r; f() {g(() => 1); r?.a.target; }",
+                "WeakReference? r; f() {_$s.w();if(!(1)){g(() => 1);} r?.a.target; }",
             ),
             (
                 "f() { WeakReference? a = b; }",

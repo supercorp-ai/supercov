@@ -1313,6 +1313,9 @@ mod tests {
         let mut above = self::mutated("final a = !b;\nf() {\n  return [!c];\n}\n");
         let moved = [(Place::Own, 0), (Place::Here, 0)];
         assert_eq!(refused(&mut above, "final a"), moved);
+        // One in a program of its own does not stand there.
+        let moved = [(Place::Own, 0), (Place::Body, 0)];
+        assert_eq!(refused(&mut above, "final a"), moved);
         // Nor of one above it that is followed by others: `(a ?? b)` is the
         // start of what the compiler refuses two lines below.
         let mut of_lines = self::mutated(

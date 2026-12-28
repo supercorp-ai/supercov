@@ -288,6 +288,23 @@ try {
   measured(project, [php, 'artisan', 'test']);
   assertFixture(project, {});
 
+  // A loop whose every turn takes long is not waited for until it has had
+  // all its turns, nor is a test that is slow by itself said to hang.
+  if (forks) {
+    writeFileSync(resolve(project, 'src/Slow.php'), "<?php\n\nnamespace App;\n\nfinal class Slow\n{\n    public static function sum(int $n): int\n    {\n        $sum = 0;\n        while ($n > 0) {\n            usleep(2000);\n            $sum += $n;\n            $n--;\n        }\n        return $sum;\n    }\n}\n");
+    writeFileSync(resolve(project, 'tests/unit/SlowTest.php'), "<?php\n\nuse App\\Slow;\nuse PHPUnit\\Framework\\TestCase;\n\nrequire_once __DIR__ . '/../../src/Slow.php';\n\nfinal class SlowTest extends TestCase\n{\n    public function testSum(): void\n    {\n        $this->assertSame(6, Slow::sum(3));\n    }\n}\n");
+    measured(project, phpunit('unit', '--filter', 'SlowTest'));
+    const began = Date.now();
+    const pass = supercov(project, ['runs', 'latest', 'mutants', 'test']);
+    assert.equal(pass.status, 0, pass.stderr);
+    const { mutants } = query(project, ['mutants', '--limit', '100']);
+    const endless = mutants.filter(({ strong }) => strong?.status === 'timeout').map(({ id }) => id);
+    assert.deepEqual(endless, ['src/Slow.php:13:13-13:17:Decrement:++'], JSON.stringify(mutants));
+    assert.ok(Date.now() - began < 90_000, `${Date.now() - began} ms\n${pass.stderr}`);
+    rmSync(resolve(project, 'src/Slow.php'));
+    rmSync(resolve(project, 'tests/unit/SlowTest.php'));
+  }
+
   // A change to one method affects the test that ran it.
   const shapes = resolve(project, 'src/Shapes.php');
   const before = readFileSync(shapes, 'utf8');

@@ -1944,6 +1944,28 @@ mod tests {
                 ),
             ),
             (
+                "// swift-tools-version:4.2\nP(swiftLanguageVersions: [4,])",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: [.version(\"4\"), ]){}",
+                    own("4.2")
+                ),
+            ),
+            // One that is made elsewhere, and one that does not end.
+            (
+                "// swift-tools-version:4.0\nP(swiftLanguageVersions: all)",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: all){}",
+                    own("4")
+                ),
+            ),
+            (
+                "// swift-tools-version:4.0\nP(swiftLanguageVersions: [4",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: [4{}",
+                    own("4")
+                ),
+            ),
+            (
                 "// swift-tools-version:4.0",
                 format!("// swift-tools-version:5.0{}", own("4")),
             ),

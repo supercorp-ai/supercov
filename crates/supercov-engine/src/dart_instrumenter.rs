@@ -2783,6 +2783,10 @@ mod tests {
                 "class const A(final int b) { this : assert(b > 1); } class C(var int d) { this : e = f(d){<1>} int e; } class G(var int h) { this : assert(h > 1) { <2>i(); } } class const J(final int k) { this { l(); } }",
             ),
             (
+                "enum A(final int b) { c(1); this : assert(b > 0); }",
+                "enum A(final int b) { c(1); this : assert(b > 0); }",
+            ),
+            (
                 "mixin class A { A(); A.b(); } mixin class C { C(this.d); } mixin class E { E() { f(); } }",
                 "mixin class A { A(); A.b(); } mixin class C { C(this.d){<1>} } mixin class E { E() { <2>f(); } }",
             ),
