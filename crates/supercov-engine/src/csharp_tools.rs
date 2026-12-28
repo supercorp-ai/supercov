@@ -659,40 +659,38 @@ impl Shared {
     /// What a project was compiled of, and what it was compiled to, in a few
     /// letters: nothing where not all of it is known.
     fn made(&self, targets: &str, host: &str, request: &[String]) -> Option<Made> {
-        let mut digest = Sha256::new();
-        let home = self.home.to_string_lossy();
-        for text in [&*home, targets, host]
-            .into_iter()
-            .chain(request.iter().take(6).map(|text| &**text))
-        {
-            digest.update((text.len() as u64).to_le_bytes());
-            digest.update(text);
-        }
         let [directory, _, _, _, _, map, arguments @ ..] = request else {
             return None;
         };
         let directory = Path::new(directory);
-        let mut outputs = vec![directory.join(map)];
-        let mut inputs = Vec::new();
-        for argument in arguments {
-            let texts = match argument.strip_prefix('@') {
-                // fault-site: csharp-tools.made.response-file
-                Some(list) => {
-                    words(&fs::read_to_string(directory.join(list.trim_matches('"'))).ok()?)?
-                }
-                None => vec![argument.clone()],
+        let arguments = arguments.iter().map(|argument| {
+            let Some(list) = argument.strip_prefix('@') else {
+                return Some(vec![argument.clone()]);
             };
-            for text in texts {
-                digest.update((text.len() as u64).to_le_bytes());
-                digest.update(&text);
-                match file_of(directory, &text)? {
-                    Named::Input(file) => inputs.push(file),
-                    Named::Output(file) => outputs.push(file),
-                    Named::Nothing => {}
-                }
-            }
-        }
-        for file in inputs.iter().chain(&outputs) {
+            // fault-site: csharp-tools.made.response-file
+            words(&fs::read_to_string(directory.join(list.trim_matches('"'))).ok()?)
+        });
+        let arguments = arguments.collect::<Option<Vec<_>>>()?.concat();
+        let named = arguments.iter().map(|text| file_of(directory, text));
+        let named = named.collect::<Option<Vec<_>>>()?;
+        let mut digest = Sha256::new();
+        let home = self.home.to_string_lossy();
+        let asked = [&*home, targets, host].into_iter();
+        let asked = asked.chain(request.iter().take(6).chain(&arguments).map(|text| &**text));
+        asked.for_each(|text| {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text);
+        });
+        let mut outputs = vec![directory.join(map)];
+        outputs.extend(named.iter().filter_map(|named| match named {
+            Named::Output(file) => Some(file.clone()),
+            _ => None,
+        }));
+        let inputs = named.iter().filter_map(|named| match named {
+            Named::Input(file) => Some(file),
+            _ => None,
+        });
+        inputs.chain(&outputs).try_for_each(|file| {
             // What is not the project's own is never written again: its time
             // is enough.
             if file.starts_with(&self.copy) {
@@ -703,7 +701,8 @@ impl Shared {
                 let about = fs::metadata(file).ok()?;
                 digest.update(format!("{} {:?}", about.len(), about.modified()));
             }
-        }
+            Some(())
+        })?;
         let digest = format!("{:x}", digest.finalize());
         Some(Made { digest, outputs })
     }
