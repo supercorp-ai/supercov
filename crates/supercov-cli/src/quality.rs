@@ -1354,15 +1354,36 @@ pub(crate) fn evaluate(
 ) -> Result<ApiResponse, String> {
     let host = host(endpoint);
     let mut attempt = 0;
+    let mut lost = false;
     loop {
         wait_out_any_pause();
-        let mut response = agent
-            .post(endpoint)
-            .header("Authorization", format!("Bearer {key}"))
-            .send_json(request)
-            .map_err(|_| {
-                format!("{host} transport failed (connection, TLS or timeout); retry the command")
-            })?;
+        let sent = supercov_engine::fault::io(
+            "jev-connection",
+            std::io::ErrorKind::ConnectionRefused,
+            || {
+                agent
+                    .post(endpoint)
+                    .header("Authorization", format!("Bearer {key}"))
+                    .send_json(request)
+                    .map_err(ureq::Error::into_io)
+            },
+        );
+        let mut response = match sent {
+            Ok(response) => response,
+            // One lost connection, of the hundreds a repository's files take,
+            // left a file without its verdict: Windows gave up on one after
+            // 21 seconds, to a server that answered every other.
+            Err(_) if !lost => {
+                lost = true;
+                pause_for(Duration::from_secs(1) + jitter());
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{host} did not answer ({error}), twice; retry the command"
+                ));
+            }
+        };
         let status = response.status().as_u16();
         if (status == 429 || (500..600).contains(&status)) && attempt < 3 {
             let asked = response
