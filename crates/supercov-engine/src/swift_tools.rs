@@ -214,15 +214,14 @@ impl Toolchain {
         digest.update(LIGHTER);
         let place = cache_of(&self.environment)?.join(format!("supercov/swift/{}", short(digest)));
         let made = made_whole(&place, |making| {
-            interfaces_in(&self.host)
-                .and_then(|interfaces| {
-                    interfaces.iter().try_for_each(|(module, name)| {
-                        let text = fs::read_to_string(self.host.join(module).join(name))?;
-                        fs::create_dir_all(making.join(module))?;
-                        fs::write(making.join(module).join(name), lighter(&text))
-                    })
+            let mut interfaces = interfaces_in(&self.host).into_iter();
+            let made = interfaces.try_for_each(|(module, name)| {
+                let to = making.join(&module);
+                fs::read_to_string(self.host.join(&module).join(&name)).and_then(|text| {
+                    fs::create_dir_all(&to).and_then(|()| fs::write(to.join(&name), lighter(&text)))
                 })
-                .map_err(|error| failed(&self.host, error))
+            });
+            made.map_err(|error| failed(&self.host, error))
         });
         made.ok().map(|()| place)
     }
@@ -291,6 +290,11 @@ impl Toolchain {
 /// Another number for each way [`lighter`] makes them.
 const LIGHTER: &str = "1";
 
+#[cfg(target_os = "macos")]
+const OWN_CACHE: &str = "Library/Caches";
+#[cfg(not(target_os = "macos"))]
+const OWN_CACHE: &str = ".cache";
+
 /// Where programs keep what they can make again for the user.
 fn cache_of(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
     let of = |name: &str| {
@@ -298,33 +302,29 @@ fn cache_of(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
         let found = variables.find(|(variable, value)| variable == name && !value.is_empty());
         found.map(|(_, value)| PathBuf::from(value))
     };
-    let own = if cfg!(target_os = "macos") {
-        "Library/Caches"
-    } else {
-        ".cache"
-    };
-    let cache = of("XDG_CACHE_HOME").or_else(|| Some(of("HOME")?.join(own)));
+    let cache = of("XDG_CACHE_HOME").or_else(|| of("HOME").map(|home| home.join(OWN_CACHE)));
     cache.filter(|cache| cache.is_absolute())
 }
 
 /// The interfaces of the modules in `host` that are for everyone, by the
 /// directory each is in.
-fn interfaces_in(host: &Path) -> std::io::Result<Vec<(OsString, OsString)>> {
-    let mut found = Vec::new();
-    for module in fs::read_dir(host)? {
-        let module = module?;
-        if module.path().extension() != Some(OsStr::new("swiftmodule")) {
-            continue;
-        }
-        for file in fs::read_dir(module.path())? {
-            let name = file?.file_name();
-            let said = name.to_string_lossy();
-            if said.ends_with(".swiftinterface") && !said.ends_with(".private.swiftinterface") {
-                found.push((module.file_name(), name));
-            }
-        }
-    }
-    Ok(found)
+fn interfaces_in(host: &Path) -> Vec<(OsString, OsString)> {
+    let names = |directory: &Path| {
+        let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+        entries.map(|entry| entry.file_name()).collect::<Vec<_>>()
+    };
+    let modules = names(host).into_iter();
+    let modules =
+        modules.filter(|module| Path::new(module).extension() == Some(OsStr::new("swiftmodule")));
+    let interfaces = modules.flat_map(|module| {
+        let files = names(&host.join(&module)).into_iter();
+        files.map(move |name| (module.clone(), name))
+    });
+    let interfaces = interfaces.filter(|(_, name)| {
+        let name = name.to_string_lossy();
+        name.ends_with(".swiftinterface") && !name.ends_with(".private.swiftinterface")
+    });
+    interfaces.collect()
 }
 
 /// An interface that the compiler reads in two thirds of the time: it is not
@@ -491,7 +491,7 @@ mod tests {
             fs::write(module.join(name), "public struct A {\n}\n").unwrap();
         }
         let compiler = root.join("swiftc");
-        fs::write(&compiler, "#!/bin/sh\necho \"$1 $2\" >> \"$HERE/asked\"\n[ \"$1\" != -I ] || [ ! -e \"$HERE/refuses\" ] || exit 1\nwhile [ \"$1\" != -o ]; do shift; done\necho > \"$2\"\n").unwrap();
+        fs::write(&compiler, "#!/bin/sh\necho \"$1 $2\" >> \"$HERE/asked\"\n[ ! -e \"$HERE/fails\" ] || exit 1\n[ \"$1\" != -I ] || [ ! -e \"$HERE/refuses\" ] || exit 1\nwhile [ \"$1\" != -o ]; do shift; done\necho > \"$2\"\n").unwrap();
         fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
         let variables = [
             ("PATH", root.clone()),
@@ -515,7 +515,7 @@ mod tests {
         toolchain.rewriter(&root.join("one")).unwrap();
         let place = toolchain.interfaces().unwrap();
         assert_eq!(asked(), [format!("-I {}", place.display())]);
-        let made = interfaces_in(&place).unwrap();
+        let made = interfaces_in(&place);
         assert_eq!(
             made,
             [("SwiftSyntax.swiftmodule".into(), "x.swiftinterface".into())]
@@ -526,6 +526,17 @@ mod tests {
             asked(),
             [format!("-I {}", place.display()), "-Onone -wmo".into()]
         );
+        // One that cannot be read leaves the compiler its own, and one that
+        // was given its own is not asked again.
+        fs::create_dir(module.join("y.swiftinterface")).unwrap();
+        fs::write(root.join("fails"), "").unwrap();
+        let another = Toolchain {
+            identity: "7".into(),
+            ..toolchain
+        };
+        assert_eq!(another.interfaces(), None);
+        another.rewriter(&root.join("three")).unwrap_err();
+        assert_eq!(asked(), ["-Onone -wmo"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
