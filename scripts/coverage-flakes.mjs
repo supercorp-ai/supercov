@@ -10,9 +10,9 @@
 //
 //   node scripts/coverage-flakes.mjs report <run-id>
 //     For a Self Coverage or Slow tier run on main that failed: its flaky
-//     gaps, kept in one comment on the flaky-test census (issue 394), so a
-//     race that covers a line only some of the time is fixed while it is
-//     fresh.
+//     gaps, kept in one comment on the open issue labelled `flaky-tests`
+//     (scripts/flaky-tests.mjs), so a race that covers a line only some of
+//     the time is fixed while it is fresh.
 //
 // The commands use the `gh` CLI (GH_TOKEN). The decisions are the exported
 // functions, tested in tests/release/coverage-flakes.test.mjs.
@@ -20,10 +20,9 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { trackingIssue } from './flaky-tests.mjs';
 
-/** The census of flaky tests, where flaky coverage is reported too. */
-export const CENSUS = 394;
-/** What marks the one comment this keeps on the census. */
+/** What marks the one comment this keeps on the tracking issue. */
 export const COVERAGE_MARKER = '<!-- supercov:flaky-coverage -->';
 const METRICS = ['lines', 'branches', 'mcdc'];
 
@@ -136,11 +135,14 @@ function report(run) {
     `[Run ${run}](${url}) left ${classified.flaky.length} gap(s) in files unchanged since ${classified.base.slice(0, 12)}, which main held at 100%. A test covers each only some of the time; each needs a test that covers it every time (as #452 did for \`rust_worker.rs\`):`, '',
     ...classified.flaky.slice(0, 50).map((gap) => `- ${describeGap(gap)}`), '',
     `Updated ${new Date().toISOString().slice(0, 16)} UTC.`].join('\n');
-  const comments = JSON.parse(gh('api', `repos/${repository()}/issues/${CENSUS}/comments?per_page=100`));
+  // The open one, never a number: 394, named here once, was closed and its
+  // gaps went where no one looked.
+  const issue = trackingIssue(repository());
+  const comments = JSON.parse(gh('api', `repos/${repository()}/issues/${issue}/comments?per_page=100`));
   const kept = comments.find((comment) => comment.body?.includes(COVERAGE_MARKER));
   if (kept) gh('api', '-X', 'PATCH', `repos/${repository()}/issues/comments/${kept.id}`, '-f', `body=${body}`);
-  else gh('api', '-X', 'POST', `repos/${repository()}/issues/${CENSUS}/comments`, '-f', `body=${body}`);
-  summary(`Reported ${classified.flaky.length} flaky gap(s) on #${CENSUS}.`);
+  else gh('api', '-X', 'POST', `repos/${repository()}/issues/${issue}/comments`, '-f', `body=${body}`);
+  summary(`Reported ${classified.flaky.length} flaky gap(s) on #${issue}.`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('coverage-flakes.mjs')) {
