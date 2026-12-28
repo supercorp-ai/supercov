@@ -23,19 +23,14 @@ template <class T> bool __scv_went_well(const T &stats, long) { return !stats.fa
 namespace {
 struct ScvGoogleTest : ::testing::EmptyTestEventListener {
     const char *suite = "";
-    void before(const char *next) {
-        __scv_outside(suite);
-        suite = next;
-    }
 #ifdef INSTANTIATE_TEST_SUITE_P
-    void OnTestSuiteStart(const ::testing::TestSuite &s) override { before(s.name()); }
-    void OnTestSuiteEnd(const ::testing::TestSuite &) override { before(""); }
+    void OnTestSuiteStart(const ::testing::TestSuite &s) override { suite = s.name(); }
+    void OnTestSuiteEnd(const ::testing::TestSuite &) override { suite = ""; }
 #else
-    void OnTestCaseStart(const ::testing::TestCase &s) override { before(s.name()); }
-    void OnTestCaseEnd(const ::testing::TestCase &) override { before(""); }
+    void OnTestCaseStart(const ::testing::TestCase &s) override { suite = s.name(); }
+    void OnTestCaseEnd(const ::testing::TestCase &) override { suite = ""; }
 #endif
     void OnTestStart(const ::testing::TestInfo &t) override {
-        __scv_outside(suite);
         ::std::string name = suite;
         name += '.';
         name += t.name();
@@ -61,7 +56,6 @@ struct ScvCatch : Catch::EventListenerBase {
     const bool first = __scv_reports(2);
     void testCaseStarting(Catch::TestCaseInfo const &t) override {
         if (!first) return;
-        __scv_outside("");
         __scv_begins(t.lineInfo.file, t.name.c_str());
     }
     void testCaseEnded(Catch::TestCaseStats const &s) override {
@@ -81,7 +75,6 @@ struct ScvCatch : Catch::TestEventListenerBase {
     const bool first = __scv_reports(2);
     void testCaseStarting(Catch::TestCaseInfo const &t) override {
         if (!first) return;
-        __scv_outside("");
         __scv_begins(t.lineInfo.file, t.name.c_str());
     }
     bool assertionEnded(Catch::AssertionStats const &) override { return true; }
@@ -102,7 +95,6 @@ struct ScvDoctest : doctest::IReporter {
     void test_run_start() override {}
     void test_run_end(const doctest::TestRunStats &) override {}
     void test_case_start(const doctest::TestCaseData &t) override {
-        __scv_outside("");
         __scv_begins(text(t.m_file), text(t.m_name));
     }
     /* Again for its next subcase. */
@@ -133,7 +125,6 @@ struct ScvBoost : boost::unit_test::test_observer {
     static void begins(boost::unit_test::test_unit const &t) {
         const boost::unit_test::const_string file = t.p_file_name;
         const ::std::string path(file.begin(), file.end()), name = t.full_name();
-        __scv_outside("");
         __scv_begins(path.c_str(), name.c_str());
     }
     void test_unit_start(boost::unit_test::test_unit const &t) override {
@@ -176,7 +167,6 @@ struct ScvCppUTest : TestPlugin {
         }
         const SimpleString file = t.getFile();
         failures = result.getFailureCount();
-        __scv_outside("");
         __scv_begins(file.asCharString(), name);
     }
     void postTestAction(UtestShell &, TestResult &result) override {
@@ -232,7 +222,6 @@ void __scv_unity(UnityTestFunction test, const char *name, const int line) {
     if (!__scv_chosen(name)) return;
 #endif
     __scv_reports(4);
-    __scv_outside("");
     __scv_begins(Unity.TestFile, name);
     UnityDefaultTestRun(test, name, line);
     __scv_ends(Unity.TestFailures != failures ? 'f' : Unity.TestIgnores != ignores ? 's' : 'p');

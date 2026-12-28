@@ -106,6 +106,12 @@ extern int __scv_close(int) __SCV_NAMED("close");
 extern int __scv_ftruncate(int, long) __SCV_NAMED("ftruncate");
 extern long __scv_read(int, void *, unsigned long) __SCV_NAMED("read");
 extern long __scv_write(int, const void *, unsigned long) __SCV_NAMED("write");
+/* The C library's `iovec`. */
+struct __scv_part {
+    const void *at;
+    unsigned long length;
+};
+extern long __scv_writes(int, const struct __scv_part *, int) __SCV_NAMED("writev");
 extern void *__scv_mmap(void *, unsigned long, int, int, int, long) __SCV_NAMED("mmap");
 extern int __scv_compare(const void *, const void *, unsigned long) __SCV_NAMED("memcmp");
 extern int __scv_getpid(void) __SCV_NAMED("getpid");
@@ -172,6 +178,9 @@ __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) 
     unsigned head[8], ids[1024];
     unsigned long i, count = 0, there;
     __scv_wide now;
+#ifndef _WIN32
+    struct __scv_part parts[3];
+#endif
     if (__scv_s[1] <= 0 || __scv_s[2] != __scv_getpid()) return;
     now = __scv_now(0);
     for (i = __scv_next(0); i < __SCV_N; i = __scv_next(i + 1)) {
@@ -186,13 +195,24 @@ __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) 
     head[5] = (unsigned)(__scv_t >> 32);
     head[6] = (unsigned)now;
     head[7] = (unsigned)(now >> 32);
+    there = count < 1024 ? count : 1024;
+#ifdef _WIN32
     if (__scv_write(__scv_s[1], head, sizeof head) < 0) return;
     if (length && __scv_write(__scv_s[1], name, length) < 0) return;
+    if (there && __scv_write(__scv_s[1], ids, there * sizeof *ids) < 0) return;
+#else
+    /* At once: there are two records for each test. */
+    parts[0].at = head;
+    parts[0].length = sizeof head;
+    parts[1].at = name;
+    parts[1].length = length;
+    parts[2].at = ids;
+    parts[2].length = there * sizeof *ids;
+    if (__scv_writes(__scv_s[1], parts, 3) < 0) return;
+#endif
     /* As many as were said: threads go on, and what they add is the next
        record's. */
     while (count) {
-        there = count < 1024 ? count : 1024;
-        if (__scv_write(__scv_s[1], ids, there * sizeof *ids) < 0) return;
         for (i = 0; i < there; i++) __scv_h[ids[i]] = 0;
         count -= there;
         if (!count) break;
@@ -202,6 +222,8 @@ __SCV_SHARED void __scv_flush(unsigned kind, const char *name, unsigned length) 
             if (i >= __SCV_N) break;
             ids[there] = (unsigned)i;
         }
+        there = count < 1024 ? count : 1024;
+        if (__scv_write(__scv_s[1], ids, there * sizeof *ids) < 0) return;
     }
     __scv_t = __scv_now(0);
 }
@@ -486,10 +508,8 @@ __SCV_SHARED int __scv_reports(int framework) {
     __scv_s[4] = framework;
     return 1;
 }
-/* What ran until now ran outside of the test that begins, for the suite named
-   first if any. */
-__SCV_SHARED void __scv_outside(const char *suite) { __scv_flush(3, suite, __scv_length(suite)); }
-/* The file a test is in, on a line of its own, and what it is called. */
+/* The file a test is in, on a line of its own, and what it is called. What ran
+   until now ran outside of it. */
 __SCV_SHARED void __scv_begins(const char *file, const char *test) {
     char text[4096];
     unsigned at = 0;
