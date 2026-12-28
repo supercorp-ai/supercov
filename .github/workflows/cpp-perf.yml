@@ -1,0 +1,17 @@
+name: C++ perf
+on:
+  push:
+    branches: [scratch/cpp-perf]
+permissions: { contents: read }
+jobs:
+  perf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors }
+      - run: CARGO_PROFILE_MEASURE_STRIP=none CARGO_PROFILE_MEASURE_DEBUG=1 cargo build --locked --profile measure --bin supercov
+      - run: sudo apt-get update -qq; sudo apt-get install -y -qq strace linux-tools-common linux-tools-$(uname -r) clang-18 > /dev/null; bash scripts/scratch/perf.sh
