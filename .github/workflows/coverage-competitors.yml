@@ -188,7 +188,7 @@ jobs:
           chmod +x "$RUNNER_TEMP"/bin/*
           nproc
           if [ "$SPEED_DIAGNOSE" = 1 ]; then sudo apt-get install -y -qq strace > /dev/null; fi
-          node scripts/speed/languages.mjs
+          bash scripts/jinja-parts.sh "$RUNNER_TEMP/bin/supercov"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
