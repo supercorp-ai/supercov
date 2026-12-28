@@ -4,7 +4,7 @@ name: Coverage against each language's own tool
 # one runner per public project (scripts/speed/languages.mjs with
 # SPEED_NATIVE=1): cargo-llvm-cov, coverage.py (pytest-cov, branch), go test
 # -coverprofile, SimpleCov (branch), JaCoCo, PCOV and Xdebug (lines), coverlet,
-# gcov with gcovr, Clang's own coverage, and for JavaScript each runner's
+# gcov with gcovr, Clang's own coverage, Dart's and Swift's own, and for JavaScript each runner's
 # own (V8's in Vitest and Node, Istanbul's in Jest and nyc). Supercov is built
 # from the ref the run is dispatched on.
 
@@ -165,6 +165,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - if: startsWith(matrix.project, 'dart-')
+        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
+      - if: startsWith(matrix.project, 'swift-')
+        uses: ./.github/actions/swift-toolchain
       - uses: actions/download-artifact@v4
         with:
           name: supercov
