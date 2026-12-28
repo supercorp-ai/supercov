@@ -19,7 +19,7 @@ jobs:
       - run: |
           H=$(git rev-parse HEAD); mkdir -p $RUNNER_TEMP/b
           git checkout -q 65e794989dbad1d6e222d5df0f5d20268422880d; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov $RUNNER_TEMP/b/old
-          git checkout -q b1e95526aa6cb9987eb32573067003937b539ea8; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov $RUNNER_TEMP/b/new
+          git checkout -q 690f4f02031f265a6c1b96bd897a8b30c49d5212; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov $RUNNER_TEMP/b/new
           git checkout -q $H
       - run: sudo apt-get install -y -qq clang-18 >/dev/null; bash scripts/scratch/same.sh
       - if: always()
