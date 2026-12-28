@@ -15,6 +15,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { assertAssessed } from './assess-with-stand-in.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -167,7 +168,7 @@ function assertMutants(project, command, { killed, left, killers }) {
   assert.match(again.stdout, /ran 0 mutant\(s\)/u, again.stdout);
 }
 
-function dart() {
+async function dart() {
   const project = installed('dart');
   const before = listed(project);
   const plain = run('dart', ['test'], project);
@@ -247,8 +248,14 @@ function dart() {
     assert.doesNotMatch(report, /\.supercov/u, `${file}\n${report.slice(0, 3000)}`);
   }
 
-  // A change to one function affects the test that ran it.
   measured(project, ['dart', 'test']);
+  // Each statement is asked about by a test that ran it, shown by itself.
+  await assertAssessed(binary, project, environment, [
+    { test: 'sizes', has: /test\('sizes'[^]*'large'/u, not: /test\('(?:kinds|lengths|both)'/u },
+    { test: 'initials', has: /setUpAll[^]*test\('initials'/u, not: /test\('(?:kinds|seasons|both)'/u },
+  ]);
+
+  // A change to one function affects the test that ran it.
   const shapes = resolve(project, 'lib/shapes.dart');
   const source = readFileSync(shapes, 'utf8');
   writeFileSync(shapes, source.replace("return 'empty';", "return 'none';"));
@@ -281,7 +288,7 @@ function dart() {
   console.log('[dart-coverage] programs, isolates, failures, what the command writes and affected tests read as they are, and each mutant ends as it should');
 }
 
-function flutter() {
+async function flutter() {
   const project = installed('flutter');
   const plain = run('flutter', ['test'], project);
   assert.equal(plain.status, 0, `${plain.stdout}\n${plain.stderr}`);
@@ -293,6 +300,8 @@ function flutter() {
     assert.deepEqual(testsOf(project, 'lib/counter.dart:17'), ['counts', 'says when it is full']);
     assert.deepEqual(testsOf(project, 'lib/main.dart:12'), ['counts']);
   }
+  // Once: the same questions are answered from what was kept.
+  await assertAssessed(binary, project, environment, [{ test: 'counts', has: /testWidgets\('counts'[^]*'Reset'/u, not: /testWidgets\('says/u }]);
   const report = resolve(project, 'coverage/lcov.info');
   assert.ok(existsSync(report), 'flutter test --coverage left no report in the project');
   assert.doesNotMatch(readFileSync(report, 'utf8'), /\.supercov/u);
@@ -303,7 +312,7 @@ function flutter() {
 }
 
 try {
-  for (const tool of asked) ({ dart, flutter })[tool]();
+  for (const tool of asked) await { dart, flutter }[tool]();
 } finally {
   if (process.env.KEEP) console.log(temporary);
   else rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
