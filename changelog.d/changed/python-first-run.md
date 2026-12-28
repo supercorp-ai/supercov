@@ -1,1 +1,0 @@
-- **Python: the first run of a file takes less time.** Adding the probes to it is about 1.5 times faster, and it is done again only when the file changes.

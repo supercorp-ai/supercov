@@ -1,1 +1,0 @@
-- **Swift on a Mac: the first run takes less time.** The tests no longer wait for XCTest and all of AppKit to compile, where the project itself does not use them: swift-log builds in 9.4 seconds instead of 13.8.
