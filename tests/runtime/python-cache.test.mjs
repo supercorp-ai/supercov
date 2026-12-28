@@ -505,7 +505,7 @@ plan = {"statements": [{"id": "s2", "start": [2, 4], "into": "s3"}, {"id": "s3",
         "functions": [{"id": "f", "name": "pick", "span": [[1, 0], [9, 20]], "first": "s2"}],
         "decisions": [{"id": "d", "span": [[5, 15], [5, 28]], "outcomeTrue": "d:t", "outcomeFalse": "d:f",
                        "whenTrue": "s6", "whenFalse": "s7", "conditions": [{"span": [[5, 15], [5, 28]], "not": 0}]}],
-        "logical": [logical(1, 4, 20, 37), logical(2, 4, 20, 37), logical(1, 7, 19, 56)]}
+        "logical": [logical(1, 4, 20, 37), logical(2, 4, 20, 37), logical(1, 7, 19, 49)]}
 index = probes.index_plan({"files": {"m.py": plan}})
 names = {probes.SLOT_HEADER + n: name for n, name in enumerate(index.ids)}
 region = index.regions[0]
