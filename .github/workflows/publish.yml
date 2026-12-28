@@ -243,8 +243,15 @@ jobs:
   # A release that stopped halfway is completed by running this again: the
   # registries skip what they already have, and the tag is reused rather than
   # remade.
+  #
+  # PyPI alone does not hold it: it refuses files once all of a project's
+  # versions reach its size limit. For 5.4.0 that kept the release and every
+  # channel after it from going out. The run still
+  # fails, and running its failed jobs again completes PyPI. A job after a
+  # failed one is skipped unless its `if` says otherwise, so each below does.
   release:
     needs: [publish, pypi, rubygems, crates]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.rubygems.result == 'success' && needs.crates.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -302,7 +309,7 @@ jobs:
   gradle-plugin:
     name: Gradle plugin
     needs: release
-    if: vars.PUBLISH_GRADLE_PLUGIN != ''
+    if: ${{ !cancelled() && needs.release.result == 'success' && vars.PUBLISH_GRADLE_PLUGIN != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -336,7 +343,7 @@ jobs:
   maven-plugin:
     name: Maven plugin
     needs: release
-    if: vars.PUBLISH_MAVEN_PLUGIN != ''
+    if: ${{ !cancelled() && needs.release.result == 'success' && vars.PUBLISH_MAVEN_PLUGIN != '' }}
     runs-on: ubuntu-latest
     # Central takes up to half an hour from the upload to the publication.
     timeout-minutes: 60
@@ -375,7 +382,7 @@ jobs:
   # registry needs first; until then the job is skipped.
   nuget:
     needs: release
-    if: vars.NUGET_USER != ''
+    if: ${{ !cancelled() && needs.release.result == 'success' && vars.NUGET_USER != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -401,7 +408,7 @@ jobs:
 
   dart:
     needs: release
-    if: vars.PUBLISH_DART_PACKAGE == 'true'
+    if: ${{ !cancelled() && needs.release.result == 'success' && vars.PUBLISH_DART_PACKAGE == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -426,6 +433,7 @@ jobs:
   # within the same organisation. Without it the step says so and stops.
   homebrew:
     needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -474,6 +482,7 @@ jobs:
   # install finds that.
   homebrew-verify:
     needs: homebrew
+    if: ${{ !cancelled() && needs.homebrew.result == 'success' }}
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
