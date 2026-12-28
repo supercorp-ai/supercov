@@ -299,8 +299,9 @@ async function flutter() {
     assertCoverage(project, { totals: [10, 12, 7, 10, 0, 2], tests: 3, gaps: FLUTTER_GAPS, runner: 'flutter-test' });
     assert.deepEqual(testsOf(project, 'lib/counter.dart:17'), ['counts', 'says when it is full']);
     assert.deepEqual(testsOf(project, 'lib/main.dart:12'), ['counts']);
-    await assertAssessed(binary, project, environment, [{ test: 'counts', has: /testWidgets\('counts'[^]*'Reset'/u, not: /testWidgets\('says/u }]);
   }
+  // Once: the same questions are answered from what was kept.
+  await assertAssessed(binary, project, environment, [{ test: 'counts', has: /testWidgets\('counts'[^]*'Reset'/u, not: /testWidgets\('says/u }]);
   const report = resolve(project, 'coverage/lcov.info');
   assert.ok(existsSync(report), 'flutter test --coverage left no report in the project');
   assert.doesNotMatch(readFileSync(report, 'utf8'), /\.supercov/u);

@@ -1308,7 +1308,7 @@ impl Files {
     }
 
     /// The file that has the test `name` of `file`, and where in it. A file
-    /// of Dart may only run the tests of those it imports.
+    /// of Dart, C or C++ may only run the tests of those it takes in.
     pub(super) fn place(
         &self,
         language: Language,
@@ -1316,16 +1316,26 @@ impl Files {
         read: impl Fn(&str) -> Option<Arc<str>>,
     ) -> (String, Option<Located>) {
         let source = read(file).unwrap_or_default();
-        if language != Language::Dart {
+        if matches!(language, Language::CSharp | Language::Swift) {
             return (file.to_owned(), locate(language, &source, name, runner));
+        }
+        let helpers = self.helpers(language, file, &source);
+        let files = || std::iter::once(file).chain(helpers.iter().map(String::as_str));
+        let placed = |found: Option<(&str, Located)>| match found {
+            Some((file, located)) => (file.to_owned(), Some(located)),
+            None => (file.to_owned(), None),
+        };
+        if language == Language::Cpp {
+            return placed(files().find_map(|file| {
+                let source = read(file).unwrap_or_default();
+                Some((file, locate(language, &source, name, runner)?))
+            }));
         }
         let titles = |file: &str| {
             kept(&self.titles, file, || {
                 Code::read(language, &read(file).unwrap_or_default()).titled()
             })
         };
-        let helpers = self.helpers(language, file, &source);
-        let files = || std::iter::once(file).chain(helpers.iter().map(String::as_str));
         let whole = files().find_map(|file| Some((file, titles(file).whole(name)?)));
         let part = |of_a_test: bool| {
             files().find_map(|file| {
@@ -1333,10 +1343,7 @@ impl Files {
                 (test || !of_a_test).then_some((file, located))
             })
         };
-        let found = whole.or_else(|| part(true)).or_else(|| part(false));
-        found.map_or((file.to_owned(), None), |(file, located)| {
-            (file.to_owned(), Some(located))
-        })
+        placed(whole.or_else(|| part(true)).or_else(|| part(false)))
     }
 
     /// The files of the project that a test's file gets something from.
@@ -2022,7 +2029,7 @@ MY_TEST(total) { }
 
     /// `all_test.dart` that calls the `main` of others.
     #[test]
-    fn a_test_of_dart_may_be_in_a_file_that_its_own_imports() {
+    fn a_test_may_be_in_a_file_that_its_own_takes_in() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
@@ -2044,6 +2051,20 @@ MY_TEST(total) { }
         assert_eq!(place("all adds"), ("a.dart".into(), Some(2)));
         assert_eq!(place("all else"), ("all_test.dart".into(), Some(3)));
         assert_eq!(place("else"), ("all_test.dart".into(), None));
+
+        write(
+            "all.c",
+            "#include \"own.inc\"\nint main(void) { RUN_TEST(test_adds); }\n",
+        );
+        write("own.inc", "\nMY_TEST(adds) { }\n");
+        let files = Files::of(Language::Cpp, root, std::iter::empty());
+        let place = |name: &str| {
+            let read = |file: &str| Some(std::fs::read_to_string(root.join(file)).ok()?.into());
+            let (file, located) = files.place(Language::Cpp, ("all.c", name, "unity"), read);
+            (file, located.map(|located| located.start))
+        };
+        assert_eq!(place("test_adds"), ("own.inc".into(), Some(1)));
+        assert_eq!(place("test_else"), ("all.c".into(), None));
     }
 
     #[test]
