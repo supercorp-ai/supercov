@@ -1,0 +1,1 @@
+- **Gradle: a plugin from the Gradle Plugin Portal.** Add `plugins { id("com.supercov") version "5.+" }` to `settings.gradle.kts` and run `./gradlew supercovTest`. Nothing else has to be installed.
