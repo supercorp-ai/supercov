@@ -1,0 +1,1 @@
+- **Swift: packages with `swift-tools-version` 4.0 to 4.2 can be measured.** Their manifest was refused before.

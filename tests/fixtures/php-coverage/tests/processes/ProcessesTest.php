@@ -11,7 +11,8 @@ final class ProcessesTest extends TestCase
 {
     public function testAProgramOfTheProject(): void
     {
-        $words = [PHP_BINARY, __DIR__ . '/../../bin/greet.php', 'ann'];
+        // Such a program has to end well where PHP has no `ini_set` too.
+        $words = [PHP_BINARY, '-d', 'disable_functions=ini_set', __DIR__ . '/../../bin/greet.php', 'ann'];
         $child = proc_open($words, [1 => ['pipe', 'w']], $pipes);
         $this->assertSame('hi ann', trim(stream_get_contents($pipes[1])));
         fclose($pipes[1]);

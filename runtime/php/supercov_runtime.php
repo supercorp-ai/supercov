@@ -254,8 +254,11 @@ final class PHPUnit_Supercov
 
     public static function end(): void
     {
-        // A program that ran out of memory has none to write this with.
-        ini_set('memory_limit', '-1');
+        // A program that ran out of memory has none to write this with. PHP can
+        // be told to have no such function.
+        if (function_exists('ini_set')) {
+            ini_set('memory_limit', '-1');
+        }
         self::write();
         // And for the last time when the functions the program registered have
         // run, and the destructors of what it still had after them: PHP

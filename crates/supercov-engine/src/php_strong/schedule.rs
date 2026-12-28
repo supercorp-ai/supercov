@@ -456,9 +456,11 @@ impl Round {
         self.needs.get(&test).copied().unwrap_or_default()
     }
 
-    /// How many turns of loops a test takes.
-    pub(super) fn turns(&self, test: usize) -> u64 {
-        self.of(test).turns
+    /// How many turns of loops a test takes, and how many seconds it may with
+    /// a mutant: a loop that has turns left can take ever longer for each.
+    pub(super) fn may_take(&self, test: usize) -> (u64, u64) {
+        let needs = self.of(test);
+        (needs.turns, SECONDS + needs.time.div_ceil(50_000))
     }
 
     /// How long tests take with what their classes need, in microseconds.
@@ -749,6 +751,9 @@ impl Round {
             .collect()
     }
 }
+
+/// The seconds a test may take with a mutant beyond 20 times what it takes.
+const SECONDS: u64 = 10;
 
 /// What a process says whose loop had no turns left.
 pub(super) const LOOPS: &str = "a loop did not end";

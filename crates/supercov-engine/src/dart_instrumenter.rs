@@ -941,10 +941,11 @@ impl<'s, 't> Collector<'s, 't> {
             .into_iter()
             .filter(|member| member.kind() == "member_declaration")
             .collect::<Vec<_>>();
+        // An enum's constructors are constant whether they say so or not.
+        let enumerated = class.kind() == "enum_declaration";
         // `class const A(final int x);` declares its constructor there.
-        let constant_header = child(class, "const").is_some();
+        let constant_header = enumerated || child(class, "const").is_some();
         let constant = constant_header
-            || class.kind() == "enum_declaration"
             || members.iter().any(|member| {
                 child(*member, "declaration").is_some_and(|declaration| {
                     child(declaration, "constant_constructor_signature").is_some()
@@ -960,7 +961,11 @@ impl<'s, 't> Collector<'s, 't> {
                 {
                     let end = child(member, ";").expect("a declaration ends in one");
                     let primary = signature.kind() == "primary_constructor_body_signature";
-                    if !(primary && constant_header) && constructs(signature, class, self.source) {
+                    if enumerated && !primary {
+                        self.constant_constructor(declaration, signature);
+                    } else if !(primary && constant_header)
+                        && constructs(signature, class, self.source)
+                    {
                         self.bodiless_constructor(declaration, signature, end, mixin);
                     }
                 } else {
@@ -2726,6 +2731,10 @@ mod tests {
                 "enum E { a, b(1); const E([this.i = 0]); final int i; final j = f(); get k => (<1?>?(1):S.n); }",
             ),
             (
+                "enum E { a(1), b(2); E(this.i) : j = i + 1; E.c() : this(3); factory E.d() => a; final int i, j; }",
+                "enum E { a(1), b(2); E(this.i) : j = i + 1; E.c() : this(3); factory E.d() => (<1?>?(a):S.n); final int i, j; }",
+            ),
+            (
                 "class A = B with C; class D extends B { }",
                 "class A = B with C; class D extends B { }",
             ),
@@ -2772,6 +2781,10 @@ mod tests {
             (
                 "class const A(final int b) { this : assert(b > 1); } class C(var int d) { this : e = f(d); int e; } class G(var int h) { this : assert(h > 1) { i(); } } class const J(final int k) { this { l(); } }",
                 "class const A(final int b) { this : assert(b > 1); } class C(var int d) { this : e = f(d){<1>} int e; } class G(var int h) { this : assert(h > 1) { <2>i(); } } class const J(final int k) { this { l(); } }",
+            ),
+            (
+                "enum A(final int b) { c(1); this : assert(b > 0); }",
+                "enum A(final int b) { c(1); this : assert(b > 0); }",
             ),
             (
                 "mixin class A { A(); A.b(); } mixin class C { C(this.d); } mixin class E { E() { f(); } }",
