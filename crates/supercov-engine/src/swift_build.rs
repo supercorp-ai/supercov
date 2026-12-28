@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, PipeReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -419,8 +419,6 @@ pub(crate) struct Build<'a> {
     mutants: bool,
     /// Whether the command may build what was edited.
     leaves: bool,
-    /// Whether the compiler refused edits of a file that is another now.
-    wary: bool,
 }
 
 /// A package that was built, for whoever runs its tests.
@@ -842,7 +840,8 @@ impl Build<'_> {
                 files.push((path.clone(), from, of));
             }
         }
-        self.wary = files.iter().any(|(path, ..)| {
+        // Where the compiler refused edits of a file before, it may again.
+        self.leaves &= !files.iter().any(|(path, ..)| {
             let refused = self.package.refused.get(path);
             refused.is_some_and(|refused| !refused.edits.is_empty())
         });
@@ -1152,7 +1151,7 @@ package.targets += [
         let is_built = self.package.state() == self.package.built;
         // Little of an edit is ever refused, and the command builds what it
         // tests in the time that a build of its own takes to start.
-        let left = !is_built && self.leaves && !self.wary && !self.package.built.is_empty();
+        let left = !is_built && self.leaves && !self.package.built.is_empty();
         let built = if is_built || left {
             Ok(Vec::new())
         } else {
@@ -1307,8 +1306,11 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
             mutants: pass.is_some(),
             // A build's progress is drawn on a terminal as it goes.
             leaves: pass.is_none()
-                && !std::io::stdout().is_terminal()
-                && !std::io::stderr().is_terminal(),
+                && ![
+                    std::io::stdout().is_terminal(),
+                    std::io::stderr().is_terminal(),
+                ]
+                .contains(&true),
         };
         let given = arguments.clone();
         let ready = |arguments: &mut Vec<OsString>| {
@@ -1403,24 +1405,49 @@ impl Held {
     }
 }
 
+/// Whether what this process says and its errors go to one place, where lines
+/// are to keep their order.
+fn is_one_place() -> bool {
+    use crate::process_supervision::{one_place, own_handle};
+    let handles = own_handle(&std::io::stdout()).zip(own_handle(&std::io::stderr()));
+    handles.is_some_and(|(stdout, stderr)| one_place(&stdout, &stderr))
+}
+
+/// Has `command` say all it says into pipes, one if `together`: each with
+/// whether it is of its errors.
+fn piped(command: &mut Command, together: bool) -> std::io::Result<Vec<(bool, PipeReader)>> {
+    let pipe = || crate::fault::io("swift-build-pipe", std::io::ErrorKind::Other, std::io::pipe);
+    pipe().and_then(|(errors, to)| {
+        let mut heard = vec![(true, errors)];
+        let stdout = if together {
+            to.try_clone()
+        } else {
+            pipe().map(|(said, to)| {
+                heard.push((false, said));
+                to
+            })
+        };
+        stdout.map(|stdout| {
+            command.stdout(stdout).stderr(to);
+            heard
+        })
+    })
+}
+
 /// Starts `command`, waits for it, and says what it says from when `opens`
-/// says so.
+/// says so. Without pipes it says all of it itself.
 fn held(
     mut command: Command,
     program: &Path,
+    together: bool,
     opens: impl Fn() -> bool + Send + 'static,
 ) -> (i32, Arc<Mutex<Held>>) {
-    use crate::process_supervision::{RELAY_GRACE, one_place, own_handle};
     let held = Arc::new(Mutex::new(Held {
         kept: Some(Vec::new()),
         opens: Box::new(opens),
     }));
-    let handles = own_handle(&std::io::stdout()).zip(own_handle(&std::io::stderr()));
-    // Lines that go to one place keep their order in one pipe.
-    let together = handles.is_some_and(|(stdout, stderr)| one_place(&stdout, &stderr));
-    let mut heard = Vec::new();
-    let mut hear = |errors: bool| {
-        let (mut from, to) = std::io::pipe().ok()?;
+    let pipes = piped(&mut command, together).unwrap_or_default();
+    let heard = pipes.into_iter().map(|(errors, mut from)| {
         let (held, (done, ended)) = (held.clone(), std::sync::mpsc::channel());
         crate::threads::background(move || {
             use std::io::Read as _;
@@ -1431,25 +1458,14 @@ fn held(
             }
             let _ = done.send(());
         });
-        heard.push(ended);
-        Some(to)
-    };
-    if together {
-        if let Some((to, second)) = hear(true).and_then(|to| Some((to.try_clone().ok()?, to))) {
-            command.stdout(to).stderr(second);
-        }
-    } else {
-        if let Some(to) = hear(false) {
-            command.stdout(to);
-        }
-        if let Some(to) = hear(true) {
-            command.stderr(to);
-        }
-    }
+        ended
+    });
+    let heard = heard.collect::<Vec<_>>();
     let code = waited(command, program);
     // A process that the tests left behind may hold a pipe open.
+    let grace = crate::process_supervision::RELAY_GRACE;
     for ended in heard {
-        let _ = ended.recv_timeout(RELAY_GRACE);
+        let _ = ended.recv_timeout(grace);
     }
     (code, held)
 }
@@ -1582,7 +1598,9 @@ impl Run<'_> {
         let before = recorded();
         let (program, command) = command_of(self.environment, "swift", ready);
         // What the compiler says of the copy's code is not of the project's.
-        let (code, said) = held(command, &program, move || recorded() > before);
+        let (code, said) = held(command, &program, is_one_place(), move || {
+            recorded() > before
+        });
         let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
         // Tests that ran were built.
         if said.passes() {
@@ -1606,12 +1624,13 @@ impl Run<'_> {
                 let (program, command) = command_of(self.environment, "swift", &again);
                 waited(command, &program)
             }
-            Ok(Some(Err(why))) => {
-                say("swift", &why);
-                code
-            }
-            _ => {
-                said.pass();
+            // What the compiler says of the project's own code, if that is it.
+            why => {
+                let why = why.map(|built| built.and_then(Result::err).unwrap_or_default());
+                say(
+                    "swift",
+                    &why.unwrap_or_else(|why| format!("[supercov] {why}\n").into_bytes()),
+                );
                 code
             }
         }
@@ -1642,7 +1661,6 @@ impl Run<'_> {
             branches: std::env::var_os(LINES_VARIABLE).is_none(),
             mutants: self.mutants,
             leaves: self.leaves,
-            wary: false,
         };
         #[cfg(target_os = "macos")]
         {
@@ -1866,7 +1884,6 @@ mod tests {
             branches: true,
             mutants: false,
             leaves: false,
-            wary: false,
         };
         let mut errors = BTreeMap::new();
         let mut blamed = |places: &[(usize, usize)]| {
@@ -2011,7 +2028,6 @@ mod tests {
                 branches: true,
                 mutants: false,
                 leaves: false,
-                wary: false,
             }
         }
     }
@@ -2381,6 +2397,37 @@ mod tests {
         fs::write(here.join("refused"), "").unwrap();
         assert_eq!(edited("Sources/f.swift", "5"), Some(5));
         assert!(!built());
+    }
+
+    /// What a command says is kept, in its order, until it may be said.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_says_is_held_until_it_may_be_said() {
+        let program = Path::new("sh");
+        let kept = |together, opens| {
+            let mut command = Command::new(program);
+            command.args(["-c", "echo one; echo two >&2; exit 3"]);
+            let (code, held) = held(command, program, together, move || opens);
+            assert_eq!(code, 3);
+            let mut kept = held.lock().unwrap().kept.take()?;
+            kept.sort();
+            let texts = kept.iter().map(|(errors, text)| (*errors, &**text));
+            let texts = texts.map(|(errors, text)| (errors, String::from_utf8_lossy(text)));
+            Some(
+                texts
+                    .map(|(errors, text)| format!("{errors} {text}"))
+                    .collect::<String>(),
+            )
+        };
+        let apart = "false one\ntrue two\n";
+        assert_eq!(kept(false, false).as_deref(), Some(apart));
+        let one = kept(true, false).unwrap().replace("true ", "");
+        assert_eq!(one, "one\ntwo\n");
+        assert_eq!(kept(false, true), None);
+        // Without a pipe nothing is held.
+        let fault = "swift-build-pipe";
+        let none = crate::fault::during(fault, || kept(false, false));
+        assert_eq!(none.as_deref(), Some(""));
     }
 
     /// One that a signal ends, and one that is not there.
