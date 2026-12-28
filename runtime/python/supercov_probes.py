@@ -510,6 +510,14 @@ def _temporary(path: str):
     return open(name, "wb"), name
 
 
+def _text_of(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as stream:
+            return stream.read()
+    except OSError:
+        return None
+
+
 def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
     """Prepare an immutable run plan once; children load only files they use.
 
@@ -621,11 +629,11 @@ PROBE_NAMES = {
 }
 
 
-def instrument(tree, probes, report=None):
+def instrument(tree, probes, report=None, text=None):
     """Insert the plan's probes into a parsed module, in place; see `supercov_instrument`."""
     import supercov_instrument
 
-    return supercov_instrument.instrument(tree, probes, report)
+    return supercov_instrument.instrument(tree, probes, report, text)
 
 
 # -- compiling with a cache ---------------------------------------------------
@@ -693,7 +701,7 @@ class Probing:
         optimize = operator.index(optimize)
         if optimize == -1:
             optimize = sys.flags.optimize
-        cached_path = None
+        cached_path = text = None
         if self.cache_directory is not None and isinstance(source, (bytes, str)):
             text = source if isinstance(source, bytes) else source.encode("utf-8")
             # Named for what compiles it -- file, numbering, interpreter,
@@ -734,7 +742,10 @@ class Probing:
             source, filename, "exec", flags | _PyCF_ONLY_AST, True, optimize
         )
         limitations = []
-        instrument(tree, probes, lambda *item: limitations.append(item))
+        if text is None and type(probes) is SiteProbes:
+            # pytest parses a test file itself and hands over its tree.
+            text = _text_of(filename)
+        instrument(tree, probes, lambda *item: limitations.append(item), text)
         # Importers supply their own future flags; never inherit this module's
         # annotations future. The compile wrapper resolves its caller's flags.
         code = _original_compile(tree, filename, "exec", flags, True, optimize)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 
 from supercov_probes import PROBE_NAMES, FileProbes, SiteProbes
 
@@ -30,6 +31,10 @@ _STORE = ast.Store()
 
 # What gives a function's own locals, or runs code that sees them.
 _LOCALS = frozenset(("locals", "vars", "dir", "eval", "exec"))
+# What a text without any name `_identifiers` looks for does not have. Only an
+# ASCII one tells: elsewhere a name may be spelled in letters that Python
+# reads as these.
+_NAMED = re.compile(rb"_scv_|\b(?:%s)\b" % "|".join(sorted(_LOCALS)).encode("ascii"))
 
 
 def _at(node: ast.AST, line: int, column: int) -> ast.AST:
@@ -64,9 +69,11 @@ def _fields(node: ast.AST) -> list:
     return [(field, values.get(field)) for field in node._fields]
 
 
-def _identifiers(tree: ast.AST) -> set[str]:
+def _identifiers(tree: ast.AST, text: bytes | None) -> set[str]:
     """The file's names that one of the probes' could be, `_scv_...`, and which
     of `_LOCALS` it has. A string constant like one is taken for a name."""
+    if text is not None and text.isascii() and _NAMED.search(text) is None:
+        return set()
     names: set[str] = set()
     nodes = [tree]
     while nodes:
@@ -86,14 +93,16 @@ def _identifiers(tree: ast.AST) -> set[str]:
     return names
 
 
-def choose_alias(tree: ast.AST, stem: str) -> str:
+def choose_alias(tree: ast.AST, stem: str, text: bytes | None = None) -> str:
     """A module-level name the file does not use anywhere.
 
     A single leading underscore: a double one would be mangled inside class
     bodies, and the probes there read the same module global as everywhere.
     """
-    taken = _identifiers(tree)
     candidate = f"_scv_{stem}"
+    if text is not None and text.isascii() and b"_scv_" not in text:
+        return candidate
+    taken = _identifiers(tree, text)
     counter = 0
     while candidate in taken:
         counter += 1
@@ -809,14 +818,16 @@ class _DecidedNone(ast.NodeTransformer):
         return guarded
 
 
-def instrument(tree: ast.Module, probes, report=None) -> ast.Module:
-    """Insert the plan's probes into a parsed module, in place."""
+def instrument(tree: ast.Module, probes, report=None, text: bytes | None = None) -> ast.Module:
+    """Insert the plan's probes into a parsed module, in place. `text` is what
+    it was parsed from, where that is known: searched for the names a file may
+    not have, it answers for nearly every file without a walk of its tree."""
     if isinstance(probes, SiteProbes):
-        alias = choose_alias(tree, "s")
+        alias = choose_alias(tree, "s", text)
         instrument_sites(tree, probes, alias)
         _import_aliases(tree, {"site_probe": alias})
         return tree
-    taken = _identifiers(tree)
+    taken = _identifiers(tree, text)
     names = {}
     mutant_probes = getattr(probes, "mutant_probes", None)
     for attribute, stem in PROBE_NAMES.items():

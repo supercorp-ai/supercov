@@ -545,3 +545,34 @@ given, seen = ran(lambda: 1, nothing, nothing)
 assert given == 1
 assert seen == ["s4", "4:1:short", "4:2:short", "s5", "s7", "s4", "4:1:evaluated", "4:2:evaluated", "s5", "s6", "s9", "7:1:evaluated", "s9"], seen
 `));
+
+test('a text without the names looked for answers for its tree', { skip }, () => run(fixture + `
+import ast
+import supercov_instrument as instrumenter
+def names(source):
+    text = source.encode('utf-8')
+    return instrumenter._identifiers(ast.parse(source), text), instrumenter._identifiers(ast.parse(source), None)
+for source, expected in [
+    ('value = 1\\n', set()),
+    ('directory = evaluate(variables)\\n', set()),
+    ('_scv_s = 1\\n', {'_scv_s'}),
+    ('def f():\\n    return locals()\\n', {'locals'}),
+    ('from m import _scv_h2 as h\\n', {'_scv_h2'}),
+    ('def f():\\n    global _scv_h\\n', {'_scv_h'}),
+    # Letters Python reads as these: only the tree tells.
+    ('_\\u017fcv_s = \\uff44ir()\\n', {'_scv_s', 'dir'}),
+]:
+    assert names(source) == (expected, expected), (source, names(source))
+# A comment that has one costs a walk and changes nothing.
+assert names('x = 1  # eval\\n') == (set(), set())
+alias = lambda source: instrumenter.choose_alias(ast.parse(source), 's', source.encode('utf-8'))
+assert alias('exec("x")\\n') == '_scv_s'
+assert alias('_scv_s = 1\\n') == '_scv_s1'
+assert alias('_\\u017fcv_s = 1\\n') == '_scv_s1'
+# pytest hands over a test file's tree: its text is read where there is one.
+with tempfile.TemporaryDirectory() as temporary:
+    path = pathlib.Path(temporary) / 'test_a.py'
+    path.write_text('_scv_s = 1\\nassert _scv_s\\n')
+    assert probes._text_of(str(path)) == path.read_bytes()
+    assert probes._text_of(str(path) + '.none') is None
+`))
