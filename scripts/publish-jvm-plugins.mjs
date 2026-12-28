@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const repository = resolve(import.meta.dirname, "..");
 const WEEK = 7 * 24 * 60 * 60 * 1000;
@@ -66,6 +67,22 @@ export function notNow(metadata, version, weekly, now) {
   return weekly && now < next ? `its newest version there is less than a week old; the first release from ${new Date(next).toISOString().slice(0, 16)}Z on is published` : null;
 }
 
+/**
+ * What a registry lists of a plugin, or null where it knows none. A registry
+ * that is busy (429, or an error of its own) is asked again after a while: the
+ * Gradle Plugin Portal answers 429 to the addresses GitHub's machines share.
+ */
+export async function listed({ name, metadata }, { ask = fetch, wait = sleep, tries = 8 } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    const response = await ask(metadata, { headers: { "user-agent": "supercov-release (https://github.com/supercorp-ai/supercov)", "cache-control": "no-cache" } });
+    if (response.ok) return response.text();
+    if (response.status === 404) return null;
+    const busy = response.status === 429 || response.status >= 500;
+    assert(busy && attempt < tries, `${name} answered ${response.status}`);
+    await wait(30_000);
+  }
+}
+
 async function main(which, how) {
   const registry = REGISTRIES[which];
   assert(registry && ["--every", "--weekly", "--dry-run"].includes(how), "usage: publish-jvm-plugins.mjs <gradle|maven> <--every|--weekly|--dry-run>");
@@ -76,9 +93,7 @@ async function main(which, how) {
   if (!dryRun) {
     const missing = registry.secrets.filter((name) => !process.env[name]);
     assert.deepEqual(missing, [], "secrets that are not set");
-    const response = await fetch(registry.metadata, { headers: { "user-agent": "supercov-release (https://github.com/supercorp-ai/supercov)", "cache-control": "no-cache" } });
-    assert(response.ok || response.status === 404, `${registry.name} answered ${response.status}`);
-    const reason = notNow(response.ok ? await response.text() : null, version, how === "--weekly", Date.now());
+    const reason = notNow(await listed(registry), version, how === "--weekly", Date.now());
     if (reason) {
       console.log(`[jvm-plugins] ${which} ${version} is not published on ${registry.name}: ${reason}.`);
       return;

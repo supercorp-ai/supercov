@@ -103,9 +103,10 @@ for free, and asks for a
 [paid plan](https://central.sonatype.org/news/20260908_publisher_tiers_commercial_use/)
 for artifacts it counts as commercial.
 
-Once the first version of both is up, take what says that they are not published
-yet out of `README.md` and `docs/supported-suites.md`, and announce them with a
-fragment in `changelog.d/added`.
+Maven's plugin is up since 5.3.0. Gradle's waits for its first review: once it
+is up, take what says so out of `docs/supported-suites.md`, name the plugin in
+`README.md` and `docs/getting-started.md`, and announce it with a fragment in
+`changelog.d/added`.
 
 `node scripts/publish-jvm-plugins.mjs maven --dry-run` (and `gradle`) makes and
 signs the same files and uploads nothing.
@@ -114,11 +115,10 @@ signs the same files and uploads nothing.
 
 `packaging/nuget` and `packaging/pub` are small launchers: each fetches the
 archive of its own version from the GitHub release, so publishing takes them
-after the release is made. Neither needs a secret. Both jobs are skipped until
-their registry is set up:
+after the release is made. Neither needs a secret. Both are set up; this is how:
 
 **NuGet.** Sign in at <https://www.nuget.org> and add a trusted publishing
-policy: repository owner `supercorp-ai`, repository `supercov`, workflow
+policy, in an organization whose email address is confirmed: repository owner `supercorp-ai`, repository `supercov`, workflow
 `publish.yml`, no environment. Then tell the job whose policy it is:
 
 ```sh

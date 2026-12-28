@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { releaseProperties } from "../../scripts/jvm-release.mjs";
-import { notNow } from "../../scripts/publish-jvm-plugins.mjs";
+import { listed, notNow } from "../../scripts/publish-jvm-plugins.mjs";
 
 const repository = resolve(import.meta.dirname, "../..");
 const read = (path) => readFileSync(resolve(repository, path), "utf8");
@@ -44,4 +44,18 @@ test("a version is published once, and weekly where the registry limits releases
   assert.equal(notNow(metadata("20270110093000", ["5.2.0"]), "5.3.0", false, monday), null, "the day after, with no limit");
   assert.match(notNow(metadata("20270104093001", ["5.2.0"]), "5.3.0", true, monday), /first release from 2027-01-11T09:30Z/u);
   assert.equal(notNow(metadata("20270104093000", ["5.2.0"]), "5.3.0", true, monday), null, "a week later");
+});
+
+test("a busy registry is asked again, and one that refuses is not", async () => {
+  const registry = { name: "The registry", metadata: "https://registry.test/plugin.xml" };
+  const asked = async (...statuses) => {
+    let waits = 0;
+    const ask = async () => { const status = statuses.shift(); return new Response(status === 200 ? "<metadata/>" : "", { status }); };
+    const text = await listed(registry, { ask, wait: async () => { waits += 1; }, tries: 3 });
+    return [text, waits];
+  };
+  assert.deepEqual(await asked(429, 503, 200), ["<metadata/>", 2]);
+  assert.deepEqual(await asked(404), [null, 0], "the first version");
+  await assert.rejects(asked(403, 200), /The registry answered 403/u);
+  await assert.rejects(asked(429, 429, 429, 200), /The registry answered 429/u);
 });
