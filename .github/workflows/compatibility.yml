@@ -1,13 +1,13 @@
 name: Compatibility
 on:
   push:
-    branches: [scratch/field]
+    branches: [scratch/asserts]
 jobs:
   binary:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-        with: { ref: fix/field-projects }
+        with: { ref: feat/assertions-four-languages }
       - run: cargo build --release -p supercov
       - uses: actions/upload-artifact@v4
         with: { name: binary, path: target/release/supercov }
@@ -16,12 +16,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [php, csharp, dart, cpp, swift]
+        language: [csharp, dart, cpp, swift]
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     container: ${{ matrix.language == 'swift' && 'swift:6.4.3' || '' }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with: { ref: feat/assertions-four-languages, path: own }
       - uses: actions/setup-node@v5
         with: { node-version: 24 }
       - if: matrix.language == 'php'
@@ -37,7 +39,7 @@ jobs:
         run: apt-get update -q && apt-get install -yq libsqlite3-dev zlib1g-dev
       - uses: actions/download-artifact@v5
         with: { name: binary, path: bin }
-      - run: bash scratch/field.sh scratch/${{ matrix.language }}.txt
+      - run: bash scratch/asserts.sh scratch/${{ matrix.language }}.txt
       - if: always()
         uses: actions/upload-artifact@v4
-        with: { name: "field-${{ matrix.language }}", path: field-out }
+        with: { name: "asserts-${{ matrix.language }}", path: field-out }

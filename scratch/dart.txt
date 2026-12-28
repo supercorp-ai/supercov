@@ -3,7 +3,6 @@ rxdart|ReactiveX/rxdart|packages/rxdart|dart pub get|dart test
 path|dart-lang/core|pkgs/path|dart pub get|dart test -p vm
 args|dart-lang/core|pkgs/args|dart pub get|dart test -p vm
 shelf|dart-lang/shelf|pkgs/shelf|dart pub get|dart test -p vm
-dio|cfug/dio|dio|dart pub get|dart test -p vm --exclude-tags=httpbun,proxy
 riverpod|rrousselGit/riverpod|packages/riverpod|dart pub get|dart test
 get-it|fluttercommunity/get_it||flutter pub get|flutter test
 go-router|flutter/packages|packages/go_router|flutter pub get|flutter test
