@@ -1,0 +1,41 @@
+name: Gradle plugin from the portal
+on:
+  push:
+    branches: [scratch/gradle-install]
+permissions: { contents: read }
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        gradle: ["8.14.3", "9.2.1"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "21" }
+      - uses: gradle/actions/setup-gradle@v5
+        with: { gradle-version: "${{ matrix.gradle }}", cache-disabled: true }
+      - run: |
+          mkdir -p p/src/main/java/a p/src/test/java/a; cd p
+          echo 'rootProject.name = "p"' > settings.gradle.kts
+          cat > build.gradle.kts <<'X'
+          plugins {
+            java
+            id("com.supercov") version "5.3.0"
+          }
+          repositories { mavenCentral() }
+          dependencies {
+            testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
+            testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+          }
+          tasks.test { useJUnitPlatform() }
+          X
+          echo 'package a; public class A { public static int sign(int n) { if (n < 0) { return -1; } return 1; } }' > src/main/java/a/A.java
+          echo 'package a; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.*; class ATest { @Test void positive() { assertEquals(1, A.sign(5)); } }' > src/test/java/a/ATest.java
+          gradle tasks --all | grep -i supercov
+          gradle supercovTest
+          gradle supercovTest | tail -5
+          ls .supercov/runs
