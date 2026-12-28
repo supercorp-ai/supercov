@@ -14,6 +14,7 @@ import { cpSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, stat
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { assertAssessed } from './assess-with-stand-in.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const binary = process.env.SUPERCOV_BINARY ?? resolve(repository, 'target/debug/supercov');
@@ -166,6 +167,12 @@ try {
   if (!/version 6\.2\b/u.test(toolchain)) assert.equal(query(project, ['--tag', 'slow']).tests, 1);
   const runners = passes(binary, ['runs', 'latest', 'runners'], project).stdout;
   for (const [runner, count] of Object.entries(TESTS)) assert.match(runners, new RegExp(`^${runner}\\s+${count} test\\(s\\)`, 'mu'));
+
+  // Each statement is asked about by a test that ran it, shown by itself.
+  await assertAssessed(binary, project, process.env, [
+    { test: 'ShopTests.PricesTests/testStaffHaveItFreeOnSundays', has: /class PricesTests[^]*onSunday: false/u, not: /func testDiscounts/u },
+    { test: 'ShopTests.countsDown()', has: /@Test[^]*func countsDown\(\)/u, not: /func parses/u },
+  ]);
 
   // A second run builds nothing, in the copy or in the project.
   const [copy] = globSync('.supercov/workspaces/*/sample', { cwd: project }).map((path) => resolve(project, path));

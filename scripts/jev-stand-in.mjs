@@ -5,12 +5,14 @@
 // `ANSWER=no` the opposite.
 //
 // Prints its port on the first line of stdout. After each request it writes
-// how many it has answered to the file named by `SEEN`.
+// how many it has answered to the file named by `SEEN`, and what it was asked
+// into the directory named by `KEEP`.
 import http from 'node:http';
 import { writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const yes = process.env.ANSWER !== 'no';
-const seen = process.env.SEEN;
+const { KEEP: keep, SEEN: seen } = process.env;
 let requests = 0;
 
 function answer(question) {
@@ -32,6 +34,7 @@ const server = http.createServer((request, response) => {
     const body = Buffer.concat(chunks);
     const asked = JSON.parse(body.toString());
     requests += 1;
+    if (keep) writeFileSync(resolve(keep, `${requests}.json`), body);
     if (seen) writeFileSync(seen, String(requests));
     const reply = JSON.stringify({
       model: 'typesafe/jev-1.13-20260917',

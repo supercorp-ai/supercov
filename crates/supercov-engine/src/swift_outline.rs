@@ -89,7 +89,7 @@ fn line_end(bytes: &[u8], at: usize) -> usize {
 }
 
 /// Where the comment ends that begins at `at`: one may have others in it.
-fn comment(bytes: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn comment(bytes: &[u8], at: usize) -> Option<usize> {
     match bytes[at..] {
         [b'/', b'/', ..] => return Some(line_end(bytes, at)),
         [b'/', b'*', ..] => {}
@@ -110,7 +110,7 @@ fn comment(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// Where the text ends that begins at `at`: `"…"`, `"""…"""`, either between
 /// `#`s, and `#/…/#`.
-fn string(bytes: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn string(bytes: &[u8], at: usize) -> Option<usize> {
     let hashes = bytes[at..].iter().take_while(|byte| **byte == b'#').count();
     let mut at = at + hashes;
     let quote = match bytes.get(at)? {

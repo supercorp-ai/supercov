@@ -941,7 +941,7 @@ package.targets += [
         );
         for manifest in self.manifests() {
             let bytes = self.bytes(&manifest)?;
-            let text = [&bytes, added.as_bytes()].concat();
+            let text = [&settable(&bytes), added.as_bytes()].concat();
             let written = Written {
                 from: digest(&bytes),
                 to: digest(&text),
@@ -1509,6 +1509,55 @@ pub(crate) fn variables(program: &Path, copy: &Path, home: &Path) -> Vec<(OsStri
     variables
 }
 
+/// A manifest whose targets can be given compiler settings. Those came with
+/// tools version 5, so one of version 4 becomes that and keeps the language it
+/// had: the languages named in it, which 4.0 wrote as whole numbers, or else the
+/// one its tools version stands for.
+fn settable(manifest: &[u8]) -> Vec<u8> {
+    const VERSION: &str = "swift-tools-version:";
+    const LANGUAGES: &str = "swiftLanguageVersions:";
+    let kept = || manifest.to_vec();
+    let Ok(text) = std::str::from_utf8(manifest) else {
+        return kept();
+    };
+    let Some((before, after)) = text.split_once(VERSION) else {
+        return kept();
+    };
+    let said = after.trim_start();
+    let end = said.find(|c: char| c != '.' && !c.is_ascii_digit());
+    let (version, rest) = said.split_at(end.unwrap_or(said.len()));
+    let mut parts = version.split('.');
+    if parts.next() != Some("4") {
+        return kept();
+    }
+    let minor = parts.next().and_then(|minor| minor.parse::<u32>().ok());
+    let language = if minor.unwrap_or(0) < 2 { "4" } else { "4.2" };
+    let list = rest.split_once(LANGUAGES).and_then(|(before, after)| {
+        let (list, after) = after.split_once('[')?.1.split_once(']')?;
+        Some((before, list, after))
+    });
+    let rest = list.map_or_else(
+        || rest.to_owned(),
+        |(before, list, after)| {
+            let named = list.split(',').map(|one| {
+                let one = one.trim();
+                let whole = !one.is_empty() && one.bytes().all(|byte| byte.is_ascii_digit());
+                if whole {
+                    format!(".version(\"{one}\")")
+                } else {
+                    one.replace(".v3", ".version(\"3\")")
+                }
+            });
+            let named = named.collect::<Vec<_>>().join(", ");
+            format!("{before}{LANGUAGES} [{named}]{after}")
+        },
+    );
+    format!(
+        "{before}{VERSION}5.0{rest}\nif package.swiftLanguageVersions == nil {{ package.swiftLanguageVersions = [.version(\"{language}\")] }}\n"
+    )
+    .into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1871,6 +1920,71 @@ mod tests {
             let work = Work::new("unread", swift, "");
             let why_not = work.build(Package::default()).describe().unwrap_err();
             assert!(why_not.starts_with(why), "{why_not}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_of_tools_version_4_can_be_given_settings() {
+        let own = |language: &str| {
+            format!(
+                "\nif package.swiftLanguageVersions == nil {{ package.swiftLanguageVersions = [.version(\"{language}\")] }}\n"
+            )
+        };
+        for (manifest, settable_one) in [
+            (
+                "// swift-tools-version:4.0\nlet a = 1",
+                format!("// swift-tools-version:5.0\nlet a = 1{}", own("4")),
+            ),
+            (
+                "// swift-tools-version: 4.2.1\nP(swiftLanguageVersions: [.v3, .v4_2])",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: [.version(\"3\"), .v4_2]){}",
+                    own("4.2")
+                ),
+            ),
+            (
+                "// swift-tools-version:4\nP(swiftLanguageVersions: [3, 4])",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: [.version(\"3\"), .version(\"4\")]){}",
+                    own("4")
+                ),
+            ),
+            (
+                "// swift-tools-version:4.2\nP(swiftLanguageVersions: [4,])",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: [.version(\"4\"), ]){}",
+                    own("4.2")
+                ),
+            ),
+            // One that is made elsewhere, and one that does not end.
+            (
+                "// swift-tools-version:4.0\nP(swiftLanguageVersions: all)",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: all){}",
+                    own("4")
+                ),
+            ),
+            (
+                "// swift-tools-version:4.0\nP(swiftLanguageVersions: [4",
+                format!(
+                    "// swift-tools-version:5.0\nP(swiftLanguageVersions: [4{}",
+                    own("4")
+                ),
+            ),
+            (
+                "// swift-tools-version:4.0",
+                format!("// swift-tools-version:5.0{}", own("4")),
+            ),
+        ] {
+            let said = String::from_utf8(settable(manifest.as_bytes())).unwrap();
+            assert_eq!(said, settable_one);
+        }
+        for kept in [
+            b"// swift-tools-version:5.9\nlet a = 1".as_slice(),
+            b"let a = 1",
+            b"// swift-tools-version:4.0 \xff",
+        ] {
+            assert_eq!(settable(kept), kept);
         }
     }
 

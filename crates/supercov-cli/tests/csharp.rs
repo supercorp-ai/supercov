@@ -105,13 +105,10 @@ fn a_program_s_run_counts_as_a_whole() {
         .json();
     let gaps = gaps["data"].to_string();
     assert!(gaps.contains("src/Shop/Price.cs"), "{gaps}");
-    let assessed = project.supercov(&["runs", "latest", "assertions", "assess"]);
-    let said = assessed.stderr();
-    assert!(
-        said.contains("assertions are not assessed for C# yet"),
-        "{said}"
-    );
-    assessed.exits(2);
+    // No test of a file of its own ran, so there is no assertion to ask about.
+    let asked = ["runs", "latest", "assertions", "assess", "--dry-run"];
+    let asked = project.supercov(&asked).exits(0);
+    assert!(asked.contains(": 0 executed statements"), "{asked}");
 }
 
 /// Two runs become one of what either reached, which is up to date for as

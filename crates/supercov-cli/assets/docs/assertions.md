@@ -38,12 +38,13 @@ times out, or the process crashes. The change depends on the statement:
 
 | Statement | Change |
 | --- | --- |
-| `if` (and `elif`, `elsif`, `elseif`, `unless`, `else if`) | the condition inverted, each way separately (asserted if either is caught); a Rust `if let` is made not to match |
+| `if` (and `elif`, `elsif`, `elseif`, `unless`, `else if`) | the condition inverted, each way separately (asserted if either is caught); a Rust or Swift `if let` is made not to match, and a Swift `guard` counts as an `if` |
 | `return x`, and a block's value in Ruby, Rust and Kotlin | returns a stand-in for nothing, without evaluating `x` |
 | a `when`, `switch`, `try`, `loop` or Kotlin `throw` a function ends on | every value it returns becomes that stand-in (skipping it would leave the function nothing to return) |
 | declaration or assignment with a value | the value becomes that stand-in, without being evaluated |
 | JSX expression | the value becomes undefined |
-| `return true`/`false`, or a declaration of `true`/`false` (JavaScript, TypeScript, Python, PHP) | the boolean becomes the other one: `false` becoming `undefined` changes nothing a truthiness check reads |
+| the value after `=>` in C# and Dart, and the only expression of a Swift body | it is not evaluated, and the body gives that stand-in |
+| `return true`/`false`, or a declaration of `true`/`false` (JavaScript, TypeScript, Python, PHP, C#, Dart, C, C++, Swift) | the boolean becomes the other one: `false` becoming `undefined` changes nothing a truthiness check reads |
 | `return undefined`, `return None` or `return null` | skipped, since returning the stand-in would be the same code |
 | `throw` in TypeScript | throws a bare `new Error()` instead: deleting a throw seldom compiles, because it usually guards the narrowing the next line relies on |
 | anything else | skipped: the statement does not run |
@@ -53,7 +54,10 @@ A constructor's `super(...)` is not assessed: skipping it does not compile.
 The stand-in is `undefined` in JavaScript and TypeScript, `None` in Python,
 `nil` in Ruby and `null` in PHP. Go and the JVM languages replace a value after it is computed,
 as their mutation testers do: the zero value in Go, and `null`, `0` or `false`
-in Java and Kotlin. Rust has no value that fits every type, so it takes a
+in Java, Kotlin and C#. Dart, C, C++ and Swift are asked with the empty value of the
+type: `null` or `nil` where the type allows it, otherwise `0`, `false`, or an
+empty string or collection. Where a statement of C#, Dart, C, C++ or Swift already gives `0` or
+`""`, that becomes `1` or `"a"`. Rust has no value that fits every type, so it takes a
 different value of the same type, from the function's signature or the
 `let`'s annotation where there is one: a boolean negated, an `Ok` turned into
 an `Err` and back, a literal swapped (`false` for `true`, `1` for `0`), an
@@ -239,8 +243,9 @@ Measured on four JavaScript and TypeScript projects (7,393 executed statements):
   its element type; six of its sampled changes cannot be made, because no value
   of an unknown `T` can be written.
 
-PHP has not been checked this way yet. Its questions are asked as Python's are,
-with PHPUnit's and Pest's own rules said beside them.
+PHP, C#, Dart, C, C++ and Swift have not been checked this way yet. Their
+questions are built the same way, with each test framework's own rules said
+beside them, but how often the answers are right is not known.
 
 The share is a good measure of a project; a single statement's verdict is a
 judgment worth checking before acting on it. Supercov does not run mutated code
@@ -250,6 +255,8 @@ for this: nothing is executed, and your tests are never slowed.
 
 Runs of any language Supercov measures: JavaScript and TypeScript, Python
 (pytest, unittest), Ruby (RSpec, Minitest, test-unit, Cucumber), Go, Rust
-(libtest, nextest, doctests), Java and Kotlin (JUnit, TestNG), and PHP
-(PHPUnit, Pest), but not C# yet; and
-`TYPESAFE_API_KEY` for `assess`. Reading a saved result needs neither.
+(libtest, nextest, doctests), Java and Kotlin (JUnit, TestNG), PHP
+(PHPUnit, Pest), C# (xUnit, NUnit, MSTest), Dart and Flutter, C and C++
+(GoogleTest, Catch2, doctest, Boost.Test, CppUTest, Unity, and tests that are
+programs), and Swift (XCTest, Swift Testing); and `TYPESAFE_API_KEY` for
+`assess`. Reading a saved result needs neither.

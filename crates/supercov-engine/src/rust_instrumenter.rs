@@ -472,9 +472,13 @@ fn never_empty_naming(iterable: &ast::Expr, constants: bool) -> bool {
         ast::Expr::ParenExpr(inner) => inner
             .expr()
             .is_some_and(|inner| never_empty_naming(&inner, constants)),
-        ast::Expr::RefExpr(inner) => inner
-            .expr()
-            .is_some_and(|inner| never_empty_naming(&inner, constants)),
+        // `vec![x; n]` may be `vec![x; 0]`, and reads as `&   [x, n]`.
+        ast::Expr::RefExpr(inner) => {
+            !inner.syntax().text().to_string().starts_with("&   ")
+                && inner
+                    .expr()
+                    .is_some_and(|inner| never_empty_naming(&inner, constants))
+        }
         // A `const` or `static` of this file, by its bare name.
         ast::Expr::PathExpr(path) if constants => bare_name(path).is_some_and(|name| {
             constant_bodies(iterable, &name).any(|body| never_empty_naming(&body, false))
@@ -1610,7 +1614,8 @@ pub const FAILED_TRANSFORM_DUMP_ENV: &str = "SUPERCOV_RUST_DUMP_FAILED_INSTRUMEN
 /// reads as the call `name_(args)` at the same byte offsets -- the same
 /// statement start, the arguments an argument list. Probes then land inside
 /// the arguments, and the macro receives instrumented expressions. `vec![x;
-/// n]` reads as the array `[x; n]` instead, with `vec!` blanked. `matches!`
+/// n]` reads as the array `[x, n]` instead, with `vec!` blanked: its count is
+/// code that runs, unlike an array's length. `matches!`
 /// reads as a call on its scrutinee alone, its pattern blanked, and the whole
 /// `matches!` is a decision of its own.
 const EXPRESSION_MACROS: &[&str] = &[
@@ -1787,13 +1792,13 @@ fn is_statement_macro(call: &ast::MacroCall) -> bool {
     })
 }
 
-/// The offset just after the first top-level comma of a token tree, if any.
-fn first_top_level_comma_end(arguments: &ast::TokenTree) -> Option<usize> {
+/// The offset just after the first top-level `mark` of a token tree, if any.
+fn first_top_level_end(arguments: &ast::TokenTree, mark: SyntaxKind) -> Option<usize> {
     arguments
         .syntax()
         .children_with_tokens()
         .filter_map(|element| element.into_token())
-        .find(|token| token.kind() == SyntaxKind::COMMA)
+        .find(|token| token.kind() == mark)
         .map(|token| usize::from(token.text_range().end()))
 }
 
@@ -1847,7 +1852,7 @@ fn rewrite_expression_macros(
         if name == "matches" {
             // `matches!(e, pat)`: the scrutinee is an expression, the pattern
             // is not. Blank the pattern so the call reads as `matches_(e, )`.
-            let Some(comma_end) = first_top_level_comma_end(&arguments) else {
+            let Some(comma_end) = first_top_level_end(&arguments, SyntaxKind::COMMA) else {
                 continue;
             };
             blank(&mut rewritten[comma_end - start..end - start - 1]);
@@ -1861,8 +1866,10 @@ fn rewrite_expression_macros(
             // `vec![x; n]` is no argument list; as the array `[x; n]` it still
             // holds expressions. Blanking `vec!` moves the start of a
             // statement the macro forms on its own, so that shape stays.
-            if !parenthesised && !is_statement_macro(&call) {
-                let array = source.as_bytes()[start..end].to_vec();
+            let count = first_top_level_end(&arguments, SyntaxKind::SEMICOLON);
+            if let Some(count) = count.filter(|_| !parenthesised && !is_statement_macro(&call)) {
+                let mut array = source.as_bytes()[start..end].to_vec();
+                array[count - 1 - start] = b',';
                 let array_probe = format!(
                     "fn __supercov() {{ let _ = {}; }}",
                     String::from_utf8_lossy(&array)
@@ -1877,6 +1884,7 @@ fn rewrite_expression_macros(
                     // starts there, and its probe goes before the macro
                     // rather than between `vec!` and its brackets.
                     text[prefix_start] = b'&';
+                    text[count - 1] = b',';
                     changed = true;
                 }
             }
@@ -5314,7 +5322,7 @@ fn classify(values: &[i32], strict: bool) -> String {
     assert!(values.len() < 10 && (strict || !values.is_empty()), "bad input {:?}", values);
     debug_assert!(values.iter().all(|v| *v > -100));
     let doubled = vec![values.iter().map(|v| v * 2).sum::<i32>(), if strict { 1 } else { 2 }];
-    let repeated = vec![if strict { 1 } else { 0 }; values.len()];
+    let repeated = vec![if strict { 1 } else { 0 }; if strict { values.len() } else { 1 }];
     let small = matches!(values.first(), Some(v) if *v < 3);
     if matches!(values.len(), 1 | 2) && small {
         println!("small");
@@ -5390,6 +5398,13 @@ fn main() {
                 .code
                 .contains("vec![if  crate::__supercov_runtime_v1::branch(strict, ")
         );
+        // So does the count, which an array's length cannot.
+        assert!(
+            transformed
+                .code
+                .contains("}; if  crate::__supercov_runtime_v1::branch(strict, ")
+        );
+        assert!(transformed.manifest.unmeasured.is_empty());
         // A standalone `matches!` is a decision; one that is already an `if`
         // condition's atom is not doubled.
         assert!(
@@ -6235,6 +6250,8 @@ fn main() {
             ("0..0", false),
             ("3..1", false),
             ("[0; 3]", false),
+            ("vec![0; n]", false),
+            ("vec![0; n].iter()", false),
             ("[]", false),
             ("0x0..0x3", false),
             ("0..n", false),
@@ -7444,6 +7461,7 @@ pub fn documented(value: i32) -> i32 {
         for kept in [
             "fn f() -> Vec<u8> { let v = vec!(0; 3); v }\n",
             "fn f() -> Vec<u8> { let v = vec![1 => 2]; v }\n",
+            "fn f() -> Vec<u8> { let v = vec![1 => 2; 3]; v }\n",
             "fn f() { vec![0; 3]; }\n",
             // A `matches!` with no pattern has none to blank.
             "fn f(x: u8) -> bool { matches!(x) }\n",
@@ -7453,11 +7471,11 @@ pub fn documented(value: i32) -> i32 {
         // An attribute on the macro stays; only `vec!` itself goes.
         assert_eq!(
             view("fn f() -> Vec<u8> { let v = #[allow(unused)] vec![0; 3]; v }\n"),
-            "fn f() -> Vec<u8> { let v = #[allow(unused)] &   [0; 3]; v }\n"
+            "fn f() -> Vec<u8> { let v = #[allow(unused)] &   [0, 3]; v }\n"
         );
         assert_eq!(
             view("fn f() -> Vec<u8> {\n    let v = vec!\n        [0; 3];\n    v\n}\n"),
-            "fn f() -> Vec<u8> {\n    let v = &   \n        [0; 3];\n    v\n}\n"
+            "fn f() -> Vec<u8> {\n    let v = &   \n        [0, 3];\n    v\n}\n"
         );
         assert_eq!(
             view("fn f(x: Option<u8>) -> bool {\n    matches!(x,\n        Some(_))\n}\n"),

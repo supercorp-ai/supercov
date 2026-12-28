@@ -987,7 +987,9 @@ or of anything else no switch can stand in gets a file of its own.
   without the mutant too, in the same order after the same tests, kills
   nothing.
 - **Loops**: a loop that runs a million turns more than the test needs is a
-  `timeout` at once, without waiting for a time limit.
+  `timeout` at once, without waiting for a time limit. So is a test that takes
+  ten seconds more than 20 times what it takes without the mutant, where PHP
+  has `pcntl`.
 - **Tests that share something outside the project**, a database say: each
   worker sets `TEST_TOKEN`, as ParaTest does, which Laravel reads for a
   database of its own. Where tests still fail beside each other, the pass runs

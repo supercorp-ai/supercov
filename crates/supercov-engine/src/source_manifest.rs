@@ -2102,7 +2102,7 @@ fn name_match(entry: &Value, changed: &BTreeSet<String>) -> usize {
 }
 
 /// Whether `text` holds `word` as a whole identifier.
-fn names_word(text: &str, word: &str) -> bool {
+pub(crate) fn names_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(at, _)| {
         let before = text[..at].chars().last();
         let after = text[at + word.len()..].chars().next();

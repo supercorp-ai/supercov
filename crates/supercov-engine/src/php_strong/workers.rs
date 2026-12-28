@@ -361,10 +361,10 @@ impl Talk<'_, '_> {
     fn does(&mut self, job: &Job) -> Option<Answer> {
         let own = job.mutant;
         let own = own.and_then(|mutant| self.pass.alone(mutant, &self.worker.workspace));
-        let (turns, begun, strict, classes) = {
+        let (needs, begun, strict, classes) = {
             let round = self.session.round.lock().expect("round");
             let tests = round.lists.tests(job.list).to_vec();
-            let turns = tests.into_iter().map(|test| (test, round.turns(test)));
+            let needs = tests.into_iter().map(|test| (test, round.may_take(test)));
             let begun = round.has_begun();
             // Where a mutant has a file of its own, nobody may have loaded
             // the original before it.
@@ -379,7 +379,7 @@ impl Talk<'_, '_> {
                 let wanted = classes.filter(|(_, theirs)| own.is_none() || **theirs);
                 wanted.map(|(class, _)| class.clone()).collect()
             });
-            (turns.collect::<Vec<_>>(), begun, round.strict, classes)
+            (needs.collect::<Vec<_>>(), begun, round.strict, classes)
         };
         if let Some(classes) = classes {
             // Each fork has them then, and no longer loads its own.
@@ -389,7 +389,7 @@ impl Talk<'_, '_> {
         }
         let list = job.list * 2 + usize::from(begun);
         if self.told.insert(list) {
-            self.tell(list, &turns);
+            self.tell(list, &needs);
         }
         let Some((file, text)) = own else {
             return self.ask(job, list, strict, None);
@@ -405,13 +405,15 @@ impl Talk<'_, '_> {
         answer
     }
 
-    /// Tells of a list of tests, with the turns of loops each takes.
-    fn tell(&mut self, list: usize, tests: &[(usize, u64)]) {
+    /// Tells of a list of tests, with the turns of loops each takes and the
+    /// seconds it may.
+    fn tell(&mut self, list: usize, tests: &[(usize, (u64, u64))]) {
         let theirs = tests.iter();
-        let theirs = theirs.map(|(test, turns)| (self.to_theirs[*test], *turns));
-        let (tests, turns): (Vec<_>, Vec<_>) = theirs.unzip();
+        let theirs = theirs.map(|(test, needs)| (self.to_theirs[*test], *needs));
+        let (tests, needs): (Vec<_>, Vec<_>) = theirs.unzip();
+        let (turns, most): (Vec<_>, Vec<_>) = needs.into_iter().unzip();
         self.line
-            .say(&json!({ "list": list, "tests": tests, "turns": turns }));
+            .say(&json!({ "list": list, "tests": tests, "turns": turns, "most": most }));
     }
 
     fn ask(&mut self, job: &Job, list: usize, strict: bool, own: Option<&str>) -> Option<Answer> {

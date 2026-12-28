@@ -54,7 +54,7 @@ final class PHPUnit_Supercov
     /** @var resource The connection to the driver. */
     private static $connection;
 
-    /** @var array<int, array> The lists of tests that jobs name by a number, and the turns each takes. */
+    /** @var array<int, array> The lists of tests that jobs name by a number, the turns each takes and the seconds each may. */
     private static $lists = [];
 
     /** @var array|null The job this process does. */
@@ -201,6 +201,17 @@ final class PHPUnit_Supercov
         fwrite(self::$log, 'B' . self::$test . "\n");
         self::$began = microtime(true);
         self::$n = $job['mutant'] === 0 ? PHP_INT_MAX : self::turns(self::$test);
+        if ($job['mutant'] !== 0) {
+            self::ring($job['most'][self::$test] ?? PHP_INT_MAX);
+        }
+    }
+
+    /** Has this process end in so many seconds, or when the job's are over. */
+    private static function ring(int $seconds): void
+    {
+        if (isset(self::$job['ends'])) {
+            pcntl_alarm(max(1, min($seconds, self::$job['ends'] - time())));
+        }
     }
 
     public static function ended(string $status): void
@@ -216,6 +227,8 @@ final class PHPUnit_Supercov
 
     public static function finish(float $seconds): void
     {
+        // What comes between two tests is no test's.
+        self::ring(PHP_INT_MAX);
         if (self::$job['baseline']) {
             $turns = PHP_INT_MAX - self::$n;
             $now = microtime(true);
@@ -332,7 +345,9 @@ final class PHPUnit_Supercov
     {
         $list = self::$lists[$job['tests']];
         $job['tests'] = $list['tests'];
-        $job['turns'] = $list['tests'] === [] ? [] : array_combine($list['tests'], $list['turns']);
+        foreach (['turns', 'most'] as $needs) {
+            $job[$needs] = $list['tests'] === [] ? [] : array_combine($list['tests'], $list[$needs]);
+        }
         $job['log'] = __DIR__ . '/' . self::$name . '.log';
         file_put_contents($job['log'], '');
         self::forget($job['files']);
@@ -365,6 +380,7 @@ final class PHPUnit_Supercov
 
     private static function forked(array $job): string
     {
+        $job['ends'] = time() + $job['seconds'];
         $process = pcntl_fork();
         if ($process === 0) {
             posix_setpgid(0, 0);
@@ -568,13 +584,14 @@ final class PHPUnit_Supercov
         $all = unserialize((string) file_get_contents($job['all']));
         $suite = self::$runner->suite;
         $known = array_flip($all);
-        $methods = $tests = $turns = [];
+        $methods = $tests = $turns = $most = [];
         foreach ($job['tests'] as $test) {
             $methods[$method($all[$test])] = true;
             $now = $suite->numbers[$all[$test]] ?? null;
             if ($now !== null) {
                 $tests[] = $now;
                 $turns[$now] = $job['turns'][$test] ?? 0;
+                $most[$now] = $job['most'][$test] ?? PHP_INT_MAX;
             }
         }
         foreach ($suite->keys as $now => $key) {
@@ -583,7 +600,7 @@ final class PHPUnit_Supercov
             }
         }
         $suite->calls($all);
-        return ['tests' => $tests, 'turns' => $turns] + $job;
+        return ['tests' => $tests, 'turns' => $turns, 'most' => $most] + $job;
     }
 }
 
