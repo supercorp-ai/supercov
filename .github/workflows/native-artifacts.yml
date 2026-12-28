@@ -59,7 +59,8 @@ jobs:
     if: inputs.build-targets
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # An Intel Mac takes 30 minutes, and a slow one was stopped at 45.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(inputs.matrix-json) }}
