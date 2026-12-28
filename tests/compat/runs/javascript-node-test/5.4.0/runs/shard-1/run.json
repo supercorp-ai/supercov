@@ -1,7 +1,7 @@
 {
-  "id": "run_cc848593811cc421",
-  "startedAt": "2026-12-28T09:45:41.550Z",
-  "durationMs": 143.7,
+  "id": "run_b8686742d8981121",
+  "startedAt": "2026-12-28T15:12:55.491Z",
+  "durationMs": 108,
   "command": [
     "node",
     "--test",
@@ -22,9 +22,9 @@
       "tests": "9674ad7d760e0daac1159ad00f286b60c8e225bbe07177de1fcc8905d095c9c6",
       "dependencies": "76b57ae0c76b662be6aefb60e701521be010a76c40be969e25796bbbecf07f4c",
       "configuration": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "instrumenter": "e677a8433154fdb31aba4f11f94c84773c7adec135e510dc29b6742a4848ad5f",
+      "instrumenter": "b4aed7e2c0f9b09211a86f316ccc7164a0d59cd6121d9cf4583795c80af46084",
       "execution": "3ceaa277ca2461fac225d55bf8ce9627e269e3e447678c3bf805b7ba994e6b46",
-      "combined": "6a6017593dc720c2091d5a5044cc0ce39f5bf9103d33d0923a4ce49c6933e048",
+      "combined": "34a97ffa07473745c8727c09d38aa2d837bd558ac806f7fb505ab03a35752e25",
       "sourceFiles": 1,
       "testFiles": 2
     }
@@ -34,17 +34,17 @@
     "format": "framed+gzip",
     "file": "evidence.raw.gz",
     "files": 9,
-    "uncompressedBytes": 9867,
-    "compressedBytes": 4354
+    "uncompressedBytes": 9875,
+    "compressedBytes": 4367
   },
   "isolatedBuild": true,
   "timings": {
-    "initializationMs": 11.3,
-    "workspacePreparationMs": 15.2,
-    "adapterSetupMs": 4.7,
+    "initializationMs": 4.9,
+    "workspacePreparationMs": 7.8,
+    "adapterSetupMs": 2.4,
     "instrumentedBuildMs": 0,
-    "testCommandMs": 110,
-    "evidencePublicationMs": 1
+    "testCommandMs": 91,
+    "evidencePublicationMs": 0.8
   },
   "copy": 1,
   "recordedBy": "5.4.0"
