@@ -364,6 +364,8 @@ pub struct Population {
     /// Where the tests of C#, Dart, C, C++ and Swift can have helpers from,
     /// found when the first is asked about.
     typed_files: std::sync::OnceLock<typed::Files>,
+    /// Where the code of each of those tests is, found once.
+    typed_places: Vec<std::sync::OnceLock<(String, Option<Located>)>>,
     /// Files read once: every request and every cache key reads the same text.
     files: std::sync::Mutex<BTreeMap<String, Option<std::sync::Arc<str>>>>,
     /// Whether a test file contains a text fragment, by (file, fragment).
@@ -736,6 +738,7 @@ pub fn population_from(
         });
     let source_files = statements.iter().map(|s| s.file.clone()).collect();
     let test_codes = tests.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let typed_places = tests.iter().map(|_| std::sync::OnceLock::new()).collect();
     let unnumbered_test_codes = tests.iter().map(|_| std::sync::OnceLock::new()).collect();
     Population {
         root: root.to_path_buf(),
@@ -746,6 +749,7 @@ pub fn population_from(
         source_files,
         jvm_files,
         typed_files: Default::default(),
+        typed_places,
         files: Default::default(),
         quotes: Default::default(),
         test_codes,
@@ -1407,6 +1411,9 @@ impl Population {
             .iter_mut()
             .chain(&mut self.unnumbered_test_codes)
             .for_each(|code| *code = std::sync::OnceLock::new());
+        self.typed_files = Default::default();
+        let places = self.typed_places.iter_mut();
+        places.for_each(|place| *place = Default::default());
         self.views = Default::default();
         self
     }
@@ -1670,11 +1677,29 @@ impl Population {
         out.join("\n")
     }
 
+    fn typed(&self) -> &typed::Files {
+        let tests = || self.tests.iter().map(|test| test.file.as_str());
+        self.typed_files
+            .get_or_init(|| typed::Files::of(self.language, &self.root, tests()))
+    }
+
+    /// The file that has the test's code, and where in it.
+    fn typed_place(&self, test: usize) -> &(String, Option<Located>) {
+        self.typed_places[test].get_or_init(|| {
+            let t = &self.tests[test];
+            let test = (t.file.as_str(), t.name.as_str(), t.runner.as_str());
+            self.typed()
+                .place(self.language, test, |file| self.read(file))
+        })
+    }
+
     /// The code of a test of any other language: the file's first lines, the lines
     /// that frame it (its class or groups, its annotations), and its body.
     fn located_test_code(&self, test: usize) -> String {
         let t = &self.tests[test];
-        let text = self.read(&t.file).unwrap_or_default();
+        let place = self.language.is_typed().then(|| self.typed_place(test));
+        let file = place.map_or(&t.file, |(file, _)| file);
+        let text = self.read(file).unwrap_or_default();
         let lines = text.split('\n').collect::<Vec<_>>();
         let located = match self.language {
             Language::Ruby => ruby::locate(&text, &lines, &t.runner, &t.name),
@@ -1682,7 +1707,7 @@ impl Population {
             Language::Rust => rust_source::locate(&lines, &t.name),
             Language::Php => php::locate(&text, &t.name),
             Language::Jvm => jvm::locate(&lines, &t.name),
-            language => typed::locate(language, &text, &t.name, &t.runner),
+            _ => place.and_then(|(_, located)| located.clone()),
         };
         let fmt = |i: usize| format!("{:5} {}", i + 1, lines[i]);
         // Lines inside `/* ... */` (a license header, say) are comments too.
@@ -1710,7 +1735,10 @@ impl Population {
             .take(HEAD_LINES)
             .collect::<Vec<_>>();
         let head_end = head.last().map_or(0, |&i| i + 1);
-        let mut out = head.iter().map(|&i| fmt(i)).collect::<Vec<_>>();
+        // The test's own file may be only what runs another's.
+        let elsewhere = (*file != t.file).then(|| format!("  ... {file}"));
+        let shown = head.iter().map(|&i| fmt(i));
+        let mut out = elsewhere.into_iter().chain(shown).collect::<Vec<_>>();
         let Some(located) = located else {
             out.push("  ...".into());
             out.extend((head_end..(head_end + 200).min(lines.len())).map(fmt));
@@ -1850,10 +1878,9 @@ impl Population {
                 })
                 .collect(),
             language => {
-                let tests = || self.tests.iter().map(|test| test.file.as_str());
-                self.typed_files
-                    .get_or_init(|| typed::Files::of(language, &self.root, tests()))
-                    .helpers(language, &t.file, &text())
+                let (file, _) = self.typed_place(test);
+                let text = self.read(file).unwrap_or_default();
+                self.typed().helpers(language, file, &text).to_vec()
             }
         };
         let mut out = BTreeMap::new();
@@ -2481,6 +2508,7 @@ pub fn load_snapshot(path: &Path) -> Option<BTreeMap<String, String>> {
 
 /// Where a test sits in its file: its first line, its last, and lines that
 /// frame it (its class, groups or annotations), all zero-based.
+#[derive(Clone)]
 struct Located {
     context: Vec<usize>,
     start: usize,

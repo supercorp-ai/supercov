@@ -375,10 +375,10 @@ fn a_program_of_a_makefile_is_a_test() {
         &summary,
         &["Lines      100.00% (2/2)", "Branches   50.00% (1/2)"],
     );
-    // No test of a file of its own ran, so there is no assertion to ask about.
+    // The program is the test of what it includes.
     let asked = ["runs", "latest", "assertions", "assess", "--dry-run"];
     let asked = project.supercov(&asked).exits(0);
-    assert!(asked.contains(": 0 executed statements"), "{asked}");
+    assert!(asked.contains(": 1 executed statements"), "{asked}");
 }
 
 /// `supercov test` runs `ctest` where CMake is told of tests, in the directory

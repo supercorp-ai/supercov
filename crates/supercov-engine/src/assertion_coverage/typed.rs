@@ -6,6 +6,7 @@ use crate::cpp_lex::{Lexed, TokenKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Words of statements that hold others, and end where those do.
 const HOLDING: &[&str] = &[
@@ -667,7 +668,8 @@ impl<'a> Code<'a> {
     fn title(&self, call: &Call) -> Option<String> {
         let mut at = self.past_space(call.open + 1);
         let mut title = None::<String>;
-        while let Some(text) = self.texts.iter().find(|text| text.start == at) {
+        while let Ok(text) = self.texts.binary_search_by_key(&at, |text| text.start) {
+            let text = &self.texts[text];
             let written = &self.source[text.clone()];
             let raw = written.starts_with('r');
             let written = written.trim_start_matches('r');
@@ -689,49 +691,35 @@ impl<'a> Code<'a> {
         title
     }
 
-    /// The call of Dart that is the test `name`: the words of its groups and
-    /// its own.
-    fn call(&self, name: &str) -> Option<Located> {
-        let calls = self.calls();
-        let titled = calls
-            .iter()
-            .filter_map(|call| Some((call, self.title(call)?)))
-            .collect::<Vec<_>>();
-        let holds = |outer: &Call, inner: &Call| outer.open < inner.at && inner.at < outer.close;
-        let groups = |inner: &Call| {
-            let groups = titled.iter();
-            groups
-                .filter(|(call, _)| call.word == "group" && holds(call, inner))
-                .collect::<Vec<_>>()
-        };
-        let named = |exact: bool| {
-            titled.iter().find(|(call, title)| {
-                let around = groups(call).into_iter().map(|(_, title)| title.as_str());
-                let words = around.chain([title.as_str()]).collect::<Vec<_>>();
-                let words = words.join(" ");
-                call.word != "group"
-                    && if exact {
-                        name == words || name.starts_with(&format!("{words} (variant"))
-                    } else {
-                        fits(&words, name)
-                    }
-            })
-        };
-        let (found, _) = named(true).or_else(|| named(false))?;
-        let mut context = Vec::new();
-        for (group, _) in groups(found) {
-            context.push(self.line(group.at));
-        }
-        for call in calls.iter().filter(|call| call.word.starts_with("setUp")) {
-            if groups(call).iter().all(|(group, _)| holds(group, found)) {
-                context.extend(self.lines(call.at..call.close));
+    /// What a file of Dart registers with a text.
+    fn titled(&self) -> Titles {
+        let mut titles = Titles::default();
+        // Calls come in the order they begin in.
+        let mut around = Vec::<(usize, usize)>::new();
+        for call in self.calls() {
+            around.retain(|(_, close)| call.at < *close);
+            let groups = around.iter().map(|(group, _)| *group).collect::<Vec<_>>();
+            let lines = self.line(call.at)..self.line(call.close);
+            if call.word.starts_with("setUp") {
+                titles.set_ups.push((lines, groups));
+                continue;
             }
+            let Some(title) = self.title(&call) else {
+                continue;
+            };
+            let group = call.word == "group";
+            if group {
+                around.push((titles.all.len(), call.close));
+            }
+            titles.all.push(Titled {
+                group,
+                test: call.word.to_lowercase().contains("test"),
+                title,
+                groups,
+                lines,
+            });
         }
-        Some(Located {
-            context,
-            start: self.line(found.at),
-            end: self.line(found.close),
-        })
+        titles
     }
 
     /// The macro, or for Unity the function, that is the test `name`.
@@ -757,23 +745,33 @@ impl<'a> Code<'a> {
             }
             "catch2" | "doctest" => {
                 let scenario = call.word.contains("SCENARIO");
+                let case = call.word.contains("TEST_CASE") && !call.word.starts_with("BOOST");
+                if !scenario && !case {
+                    return false;
+                }
                 let texts = self.texts.iter();
-                let mut texts =
-                    texts.filter(|text| call.open < text.start && text.end <= call.close);
-                let title = texts.next().map(|text| {
-                    let text = &self.source[text.clone()];
-                    let text = text.trim_start_matches('"');
-                    let text = text.strip_suffix('"').unwrap_or(text);
-                    text.replace("\\\"", "\"")
-                });
+                let mut texts = texts
+                    .filter(|text| call.open < text.start && text.end <= call.close)
+                    .peekable();
+                let mut title = None::<String>;
+                while let Some(text) = texts.next() {
+                    let written = self.source[text.clone()].trim_start_matches('"');
+                    let written = written.strip_suffix('"').unwrap_or(written);
+                    let title = title.get_or_insert_default();
+                    title.push_str(&written.replace("\\\"", "\""));
+                    // One right behind another goes on with it.
+                    let next = self.past_space(text.end);
+                    if texts.peek().is_none_or(|text| text.start != next) {
+                        break;
+                    }
+                }
                 let name = name.trim_start();
                 let name = name.strip_prefix("Scenario: ").unwrap_or(name);
-                (scenario || call.word.contains("TEST_CASE") && !call.word.starts_with("BOOST"))
-                    && title.is_some_and(|title| {
-                        name.strip_prefix(title.trim()).is_some_and(|rest| {
-                            rest.is_empty() || rest.starts_with(" - ") || rest.starts_with('<')
-                        })
+                title.is_some_and(|title| {
+                    name.strip_prefix(title.trim()).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(" - ") || rest.starts_with('<')
                     })
+                })
             }
             "boost-test" => {
                 // `suite/name<int>/_0`.
@@ -833,6 +831,116 @@ impl<'a> Code<'a> {
             words.insert(word);
         }
         words
+    }
+}
+
+/// A `group` or a test of Dart.
+struct Titled {
+    group: bool,
+    /// Whether what registers it is called a test: `testWidgets`, `blocTest`.
+    test: bool,
+    title: String,
+    /// Those it is in, the outermost first.
+    groups: Vec<usize>,
+    lines: Range<usize>,
+}
+
+/// The groups and tests of a file of Dart, and what is run before the tests.
+#[derive(Default)]
+struct Titles {
+    all: Vec<Titled>,
+    set_ups: Vec<(Range<usize>, Vec<usize>)>,
+}
+
+impl Titles {
+    /// The test `name`: the words of its groups and its own.
+    fn whole(&self, name: &str) -> Option<Located> {
+        let words = |test: &Titled| {
+            let around = test.groups.iter().map(|group| &self.all[*group]);
+            let titles = around.chain([test]).map(|titled| titled.title.as_str());
+            titles.collect::<Vec<_>>().join(" ")
+        };
+        let tests = || self.all.iter().filter(|titled| !titled.group);
+        let exact = tests().find(|test| {
+            name.contains(&test.title) && {
+                let words = words(test);
+                name == words || name.starts_with(&format!("{words} (variant"))
+            }
+        });
+        // A helper is given texts too: `expectRelative('c/d', …)`.
+        let known = || tests().filter(|titled| titled.test);
+        let found = exact.or_else(|| known().find(|test| fits(&words(test), name)));
+        found.map(|test| self.located(test))
+    }
+
+    /// The test that `name` ends as, where a function or a loop makes groups
+    /// around it that are named by values. Or the group that it is in, where
+    /// it is itself named so, or is another file's: whether it is the test.
+    fn part(&self, name: &str) -> Option<(bool, Located)> {
+        let tails = std::iter::once(0).chain(name.match_indices(' ').map(|(at, _)| at + 1));
+        let tails = tails.collect::<Vec<_>>();
+        // How much of the name before `end` its groups say.
+        let said = |titled: &Titled, end: usize| {
+            let mut rest = &name[..end];
+            let mut said = 0;
+            for group in &titled.groups {
+                let title = self.all[*group].title.as_str();
+                if title.contains('$') {
+                    continue;
+                }
+                let at = rest.find(title)?;
+                rest = &rest[at + title.len()..];
+                said += title.len();
+            }
+            Some(said)
+        };
+        let mut best = None::<((bool, usize), &Titled)>;
+        for titled in &self.all {
+            let title = titled.title.as_str();
+            let known = if titled.group {
+                if title.is_empty() || title.contains('$') {
+                    continue;
+                }
+                name.find(title)
+                    .and_then(|at| Some((said(titled, at)?, title.len())))
+            } else if !titled.test {
+                None
+            } else {
+                let mut tails = tails.iter().filter(|at| {
+                    let tail = &name[**at..];
+                    tail == title || fits(title, tail)
+                });
+                tails.find_map(|at| {
+                    let own = title.split('$').next().unwrap_or("").len();
+                    Some((said(titled, *at)?, own))
+                })
+            };
+            let Some((around, own)) = known else {
+                continue;
+            };
+            let score = (!titled.group, around + own);
+            if own > 0 && best.as_ref().is_none_or(|(before, _)| *before < score) {
+                best = Some((score, titled));
+            }
+        }
+        best.map(|(_, titled)| (!titled.group, self.located(titled)))
+    }
+
+    fn located(&self, test: &Titled) -> Located {
+        let groups = test.groups.iter();
+        let mut context = groups
+            .map(|group| self.all[*group].lines.start)
+            .collect::<Vec<_>>();
+        for (lines, groups) in &self.set_ups {
+            if groups.iter().all(|group| test.groups.contains(group)) {
+                context.extend(lines.start..=lines.end);
+            }
+        }
+        Located {
+            context,
+            start: test.lines.start,
+            end: test.lines.end,
+        }
     }
 }
 
@@ -978,16 +1086,10 @@ fn fits(title: &str, name: &str) -> bool {
         })
 }
 
-/// Where a test is in its file.
-pub(super) fn locate(
-    language: Language,
-    source: &str,
-    name: &str,
-    runner: &str,
-) -> Option<Located> {
+/// Where a test is in its file, of any of them but Dart.
+fn locate(language: Language, source: &str, name: &str, runner: &str) -> Option<Located> {
     let code = Code::read(language, source);
     match language {
-        Language::Dart => code.call(name),
         Language::Cpp => code.macro_of(name, runner),
         _ => code.method(name),
     }
@@ -1126,6 +1228,24 @@ pub(super) struct Files {
     all: BTreeSet<String>,
     /// The files of tests that declare a type, by its name.
     types: BTreeMap<String, Vec<String>>,
+    /// What each file was found to use: every question about its tests asks.
+    used: Mutex<BTreeMap<String, Arc<Vec<String>>>>,
+    /// What each file of Dart registers.
+    titles: Mutex<BTreeMap<String, Arc<Titles>>>,
+}
+
+/// `map`'s value for `file`, made the first time.
+fn kept<T>(map: &Mutex<BTreeMap<String, Arc<T>>>, file: &str, make: impl FnOnce() -> T) -> Arc<T> {
+    let known = |map: &Mutex<BTreeMap<String, Arc<T>>>| {
+        let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(file).cloned()
+    };
+    known(map).unwrap_or_else(|| {
+        let made = Arc::new(make());
+        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.insert(file.to_owned(), made.clone());
+        made
+    })
 }
 
 /// The directory of what is built together with a test's file.
@@ -1187,8 +1307,44 @@ impl Files {
         files
     }
 
+    /// The file that has the test `name` of `file`, and where in it. A file
+    /// of Dart may only run the tests of those it imports.
+    pub(super) fn place(
+        &self,
+        language: Language,
+        (file, name, runner): (&str, &str, &str),
+        read: impl Fn(&str) -> Option<Arc<str>>,
+    ) -> (String, Option<Located>) {
+        let source = read(file).unwrap_or_default();
+        if language != Language::Dart {
+            return (file.to_owned(), locate(language, &source, name, runner));
+        }
+        let titles = |file: &str| {
+            kept(&self.titles, file, || {
+                Code::read(language, &read(file).unwrap_or_default()).titled()
+            })
+        };
+        let helpers = self.helpers(language, file, &source);
+        let files = || std::iter::once(file).chain(helpers.iter().map(String::as_str));
+        let whole = files().find_map(|file| Some((file, titles(file).whole(name)?)));
+        let part = |of_a_test: bool| {
+            files().find_map(|file| {
+                let (test, located) = titles(file).part(name)?;
+                (test || !of_a_test).then_some((file, located))
+            })
+        };
+        let found = whole.or_else(|| part(true)).or_else(|| part(false));
+        found.map_or((file.to_owned(), None), |(file, located)| {
+            (file.to_owned(), Some(located))
+        })
+    }
+
     /// The files of the project that a test's file gets something from.
-    pub(super) fn helpers(&self, language: Language, from: &str, source: &str) -> Vec<String> {
+    pub(super) fn helpers(&self, language: Language, from: &str, source: &str) -> Arc<Vec<String>> {
+        kept(&self.used, from, || self.used_by(language, from, source))
+    }
+
+    fn used_by(&self, language: Language, from: &str, source: &str) -> Vec<String> {
         let mut found = Vec::<String>::new();
         let mut add = |file: &str| {
             if file != from && !found.iter().any(|one| one == file) {
@@ -1540,7 +1696,9 @@ int run(int a) {
     /// The lines a test is shown with, each between `|`.
     fn shown(language: Language, source: &str, name: &str, runner: &str) -> Option<String> {
         let lines = source.split('\n').collect::<Vec<_>>();
-        let located = locate(language, source, name, runner)?;
+        let read = |_: &str| Some(source.into());
+        let (_, located) = Files::default().place(language, ("a", name, runner), read);
+        let located = located?;
         let of = |at: Vec<usize>| {
             let lines = at.into_iter().map(|at| lines[at].trim());
             lines.collect::<Vec<_>>().join("|")
@@ -1658,6 +1816,17 @@ func parses() { }
     blocTest<A, B>('adds \'up\'', build: () => A());
   });
   test(named, () => 5);
+  each((kind) {
+    group('$kind', () {
+      group('told', () {
+        test('of all', () => 6);
+        test('from $a to $b', () => 7);
+        check('from', () => 8);
+        group('', () {});
+      });
+    });
+    group('other', () => test('of all', () => 10));
+  });
 }
 "#;
         let shown = |name| shown(Language::Dart, source, name, "dart-test");
@@ -1688,7 +1857,20 @@ func parses() { }
         ] {
             assert_eq!(shown(name), Some(expected), "{name}");
         }
-        assert_eq!(shown("a cart"), None);
+        // Groups that are named by values, or by what calls the function the
+        // test is in.
+        let begins = |name, with: &str| {
+            let shown = shown(name).unwrap();
+            assert!(shown.starts_with(with), "{name}: {shown}");
+        };
+        begins("one told of all", "test('of all', () => 6);");
+        begins("one two told of all", "test('of all', () => 6);");
+        begins("one other of all", "group('other', () => test('of all'");
+        begins("one told from  to 2", "test('from $a to $b', () => 7);");
+        // Not the text of a helper; and only what is around it, where the
+        // test's own name is not known.
+        begins("one told that from", "group('told', () {");
+        begins("a cart", "group('a cart', () {");
         assert_eq!(shown("is not there"), None);
         for (title, name, expected) in [
             ("$a", "b", false),
@@ -1710,6 +1892,7 @@ TEST_F(Numbers, larger) {
   EXPECT_EQ(1, 1);
 }
 TEST_CASE("adds up", "[a]") { CHECK(1); }
+TEST_CASE("one that is too long for " "a \"line\"" * suite("b")) { CHECK(4); }
 SCENARIO("a \"cart\"") { CHECK(2); }
 TEST_CASE_METHOD(Fix, "of a fixture") { CHECK(3); }
 BOOST_AUTO_TEST_CASE(low, * boost::unit_test::label("a")) { }
@@ -1732,6 +1915,11 @@ MY_TEST(total) { }
                 "adds up",
                 "catch2",
                 "TEST_CASE(\"adds up\", \"[a]\") { CHECK(1); }",
+            ),
+            (
+                "one that is too long for a \"line\"",
+                "doctest",
+                "TEST_CASE(\"one that is too long for \" \"a \\\"line\\\"\" * suite(\"b\")) { CHECK(4); }",
             ),
             (
                 "adds up - int",
@@ -1832,6 +2020,32 @@ MY_TEST(total) { }
         }
     }
 
+    /// `all_test.dart` that calls the `main` of others.
+    #[test]
+    fn a_test_of_dart_may_be_in_a_file_that_its_own_imports() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+        write(
+            "all_test.dart",
+            "import 'a.dart' as a;\nimport 'b.dart' as b;\nvoid main() {\n  group('all', () { a.main(); });\n  b.main();\n}\n",
+        );
+        write("a.dart", "void main() {\n\n  test('adds', () => 1);\n}\n");
+        write("b.dart", "void main() {\n  test('adds up', () => 2);\n}\n");
+        let files = Files::of(Language::Dart, root, std::iter::empty());
+        let place = |name: &str| {
+            let test = ("all_test.dart", name, "dart-test");
+            let read = |file: &str| Some(std::fs::read_to_string(root.join(file)).ok()?.into());
+            let (file, located) = files.place(Language::Dart, test, read);
+            (file, located.map(|located| located.start))
+        };
+        assert_eq!(place("adds up"), ("b.dart".into(), Some(1)));
+        // In a group of the file that calls it.
+        assert_eq!(place("all adds"), ("a.dart".into(), Some(2)));
+        assert_eq!(place("all else"), ("all_test.dart".into(), Some(3)));
+        assert_eq!(place("else"), ("all_test.dart".into(), None));
+    }
+
     #[test]
     fn a_test_s_helpers_are_the_files_it_takes_something_from() {
         let project = tempfile::tempdir().unwrap();
@@ -1859,7 +2073,8 @@ MY_TEST(total) { }
         write("test/near.h", "");
         write("include/far/far.hpp", "");
         let helpers = |language, from: &str, source: &str| {
-            Files::of(language, root, [from].into_iter()).helpers(language, from, source)
+            let files = Files::of(language, root, [from].into_iter());
+            files.helpers(language, from, source).to_vec()
         };
         assert_eq!(
             helpers(
