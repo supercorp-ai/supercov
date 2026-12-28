@@ -2,15 +2,24 @@ name: Swift trace
 on:
   push:
     branches: [scratch/swift-trace]
-permissions:
-  contents: read
-  actions: read
+permissions: { contents: read }
 jobs:
   trace:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, fetch-depth: 0 }
       - uses: ./.github/actions/swift-toolchain
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors }
+      - run: npm ci --omit=optional
+      - run: |
+          H=$(git rev-parse HEAD); mkdir -p bin
+          git checkout -q origin/main; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov bin/old
+          git checkout -q origin/perf/swift-first-run; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov bin/new
+          git checkout -q $H
       - run: bash scripts/scratch/interfaces.sh
