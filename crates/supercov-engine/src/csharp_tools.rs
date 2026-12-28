@@ -625,7 +625,15 @@ impl Shared {
     /// Has a project compiled. A program that ends over one takes those it
     /// was compiling at the time with it, so each of them is tried again in
     /// one of its own.
+    ///
+    /// A build asks for one again where a file of it is newer, as one is that
+    /// the project writes in every build. What was compiled of the same text
+    /// stays.
     fn compile(&self, targets: &str, host: &str, request: &[String]) -> Answer {
+        let made = || self.made(targets, host, request);
+        if Asked::is_as_made(request, made) {
+            return (0, String::new());
+        }
         let attempt = |by: fn(&Self, &Roslyn) -> Result<Arc<Compiler>, String>| {
             let compiler = by(self, &self.roslyn(targets, host)?)?;
             compiler
@@ -637,7 +645,7 @@ impl Shared {
             Ok((NOT_MEASURED, why)) | Err(why) => why,
             Ok(answer) => {
                 if answer.0 == 0 {
-                    Asked::keep(targets, host, request);
+                    Asked::keep(targets, host, request, made());
                 }
                 return answer;
             }
@@ -646,6 +654,58 @@ impl Shared {
         let why = format!("it is not measured, and was compiled as it is: {why}");
         held(&self.trouble).insert(project, why);
         (NOT_MEASURED, String::new())
+    }
+
+    /// What a project was compiled of, and what it was compiled to, in a few
+    /// letters: nothing where not all of it is known.
+    fn made(&self, targets: &str, host: &str, request: &[String]) -> Option<Made> {
+        let mut digest = Sha256::new();
+        let home = self.home.to_string_lossy();
+        for text in [&*home, targets, host]
+            .into_iter()
+            .chain(request.iter().take(6).map(|text| &**text))
+        {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text);
+        }
+        let [directory, _, _, _, _, map, arguments @ ..] = request else {
+            return None;
+        };
+        let directory = Path::new(directory);
+        let mut outputs = vec![directory.join(map)];
+        let mut inputs = Vec::new();
+        for argument in arguments {
+            let texts = match argument.strip_prefix('@') {
+                // fault-site: csharp-tools.made.response-file
+                Some(list) => {
+                    words(&fs::read_to_string(directory.join(list.trim_matches('"'))).ok()?)?
+                }
+                None => vec![argument.clone()],
+            };
+            for text in texts {
+                digest.update((text.len() as u64).to_le_bytes());
+                digest.update(&text);
+                match file_of(directory, &text)? {
+                    Named::Input(file) => inputs.push(file),
+                    Named::Output(file) => outputs.push(file),
+                    Named::Nothing => {}
+                }
+            }
+        }
+        for file in inputs.iter().chain(&outputs) {
+            // What is not the project's own is never written again: its time
+            // is enough.
+            if file.starts_with(&self.copy) {
+                // fault-site: csharp-tools.made.read
+                digest.update(Sha256::digest(fs::read(file).ok()?));
+            } else {
+                // fault-site: csharp-tools.made.metadata
+                let about = fs::metadata(file).ok()?;
+                digest.update(format!("{} {:?}", about.len(), about.modified()));
+            }
+        }
+        let digest = format!("{:x}", digest.finalize());
+        Some(Made { digest, outputs })
     }
 
     /// Answers one build, which begins with the run's own name for itself: a
@@ -678,6 +738,112 @@ impl Shared {
     }
 }
 
+/// The arguments in a file of them: apart from each other by white space that
+/// is in no quotes. None where a quote stands for itself in one.
+fn words(list: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let list = list.trim_start_matches('\u{feff}');
+    if list.contains("\\\"") {
+        return None;
+    }
+    for letter in list.chars().chain(['\n']) {
+        match letter {
+            '"' => quoted = !quoted,
+            _ if letter.is_whitespace() && !quoted => {
+                words.extend(Some(std::mem::take(&mut word)).filter(|word| !word.is_empty()));
+            }
+            _ => word.push(letter),
+        }
+    }
+    Some(words)
+}
+
+/// The options of the C# compiler that name one file.
+const FILE_OPTIONS: [&str; 25] = [
+    "reference",
+    "r",
+    "link",
+    "l",
+    "addmodule",
+    "analyzer",
+    "a",
+    "additionalfile",
+    "analyzerconfig",
+    "resource",
+    "res",
+    "linkresource",
+    "linkres",
+    "keyfile",
+    "win32icon",
+    "win32manifest",
+    "win32res",
+    "sourcelink",
+    "ruleset",
+    "appconfig",
+    "embed",
+    "out",
+    "pdb",
+    "doc",
+    "refout",
+];
+
+/// What a project was compiled of and to.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Made {
+    digest: String,
+    outputs: Vec<PathBuf>,
+}
+
+/// The file an argument of the compiler names.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    Input(PathBuf),
+    Output(PathBuf),
+    Nothing,
+}
+
+/// The file `argument` names, if it names one. None where it can name more
+/// than can be told from it.
+fn file_of(directory: &Path, argument: &str) -> Option<Named> {
+    let option = argument.strip_prefix(['/', '-']).and_then(|option| {
+        let (name, value) = option.split_once(':').unwrap_or((option, ""));
+        // `/home/me/A.cs` is a file.
+        let is_name = name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "+-".contains(letter));
+        is_name.then(|| (name.to_ascii_lowercase(), value))
+    });
+    let Some((name, value)) = option else {
+        let is_one = !argument.contains(['*', '?']);
+        return is_one.then(|| Named::Input(directory.join(argument)));
+    };
+    if value.is_empty() {
+        return Some(Named::Nothing);
+    }
+    if !FILE_OPTIONS.contains(&&*name) {
+        // One that is not known here can read what it names.
+        let is_known = !["recurse", "lib"].contains(&&*name) && !directory.join(value).exists();
+        return is_known.then_some(Named::Nothing);
+    }
+    let value = match &*name {
+        // `/reference:alias=path`, and `/resource:path,name,public`.
+        "reference" | "r" | "link" | "l" => value.split_once('=').map_or(value, |(_, path)| path),
+        "resource" | "res" | "linkresource" | "linkres" => {
+            value.split_once(',').map_or(value, |(path, _)| path)
+        }
+        _ => value,
+    };
+    let file = directory.join(value);
+    let is_output = ["out", "pdb", "doc", "refout"].contains(&&*name);
+    Some(if is_output {
+        Named::Output(file)
+    } else {
+        Named::Input(file)
+    })
+}
+
 /// What a build asked of the compiler for one project, kept beside its map:
 /// asked again, the compiler has the project as that build did, with no build.
 #[derive(Debug, Serialize, Deserialize)]
@@ -685,9 +851,30 @@ struct Asked {
     targets: String,
     host: String,
     request: Vec<String>,
+    /// What [`Shared::made`] says of it.
+    made: Option<Made>,
 }
 
 impl Asked {
+    /// Whether what `request` asks for is there already, compiled of the same:
+    /// it is then as new as if it were compiled again, which a build looks at.
+    fn is_as_made(request: &[String], made: impl Fn() -> Option<Made>) -> bool {
+        let [directory, _, _, _, _, map, ..] = request else {
+            return false;
+        };
+        let last = Self::of(&Path::new(directory).join(map)).and_then(|asked| asked.made);
+        let now = std::time::SystemTime::now();
+        last.is_some_and(|last| {
+            made().is_some_and(|made| made == last)
+                && last.outputs.iter().all(|output| {
+                    // fault-site: csharp-tools.is-as-made
+                    fs::open_with(std::fs::OpenOptions::new().append(true), output)
+                        .and_then(|file| file.set_modified(now))
+                        .is_ok()
+                })
+        })
+    }
+
     /// Where that of the project with this map is.
     fn beside(map: &Path) -> PathBuf {
         map.with_extension("asked.json")
@@ -695,7 +882,7 @@ impl Asked {
 
     /// Keeps it. Best effort: without it the project's mutants cannot be
     /// listed until it is compiled again.
-    fn keep(targets: &str, host: &str, request: &[String]) {
+    fn keep(targets: &str, host: &str, request: &[String], made: Option<Made>) {
         let [directory, _, _, _, _, map, arguments @ ..] = request else {
             return;
         };
@@ -716,6 +903,7 @@ impl Asked {
                 targets: targets.to_owned(),
                 host: host.to_owned(),
                 request: [&request[..6], &kept].concat(),
+                made,
             };
             let asked = serde_json::to_vec(&asked).expect("plain data serializes");
             fs::write(Self::beside(&map), asked)
@@ -1082,6 +1270,122 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_names_what_a_project_is_compiled_of() {
+        assert_eq!(
+            words("\u{feff}/noconfig /define:\"A;B C\"\n  \"My Code/A.cs\"\r\n").unwrap(),
+            ["/noconfig", "/define:A;B C", "My Code/A.cs"]
+        );
+        assert_eq!(words(r#"/define:\"A\""#), None);
+        let root = directory();
+        file(&root.join("there"), "");
+        let of = |argument: &str| file_of(&root, argument);
+        let input = |name: &str| Some(Named::Input(root.join(name)));
+        for (argument, name) in [
+            ("Code/A.cs", "Code/A.cs"),
+            ("/home/me/A.cs", "/home/me/A.cs"),
+            ("/reference:a.dll", "a.dll"),
+            ("-R:global=a.dll", "a.dll"),
+            ("/resource:a.resx,Name,public", "a.resx"),
+            ("/res:a.resx", "a.resx"),
+            ("/keyfile:a.snk", "a.snk"),
+        ] {
+            assert_eq!(of(argument), input(name), "{argument}");
+        }
+        let output = Named::Output(root.join("a.dll"));
+        assert_eq!(of("/out:a.dll"), Some(output));
+        for argument in ["/debug+", "/embed", "/langversion:12"] {
+            assert_eq!(of(argument), Some(Named::Nothing), "{argument}");
+        }
+        for argument in ["*.cs", "/recurse:a", "/lib:a", "/errorlog:there"] {
+            assert_eq!(of(argument), None, "{argument}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_was_compiled_of_the_same_is_not_compiled_again() {
+        let root = directory();
+        let (copy, run) = (root.join("copy"), root.join("run"));
+        std::fs::create_dir(&run).unwrap();
+        let service = Service::start(&root, &copy, &run).unwrap();
+        let number = |of: u8| format!(r"\{of:03o}\000\000\000");
+        let answers = (1..=40).map(|of| [number(of), number(0), number(0)].concat());
+        let says = [number(0).repeat(3), answers.collect()].concat();
+        let says = format!("printf '{says}'; cat > /dev/null");
+        let roslyn = sdk(&root.join("sdk"), "exit 0", &says);
+        let targets = root.join("sdk/sdk/10.0.100/Roslyn");
+        let targets = targets.to_string_lossy().into_owned();
+        let (list, package) = (root.join("list.rsp"), root.join("package.dll"));
+        let (source, library) = (copy.join("Price.cs"), copy.join("obj/Shop.dll"));
+        let map = copy.join("obj/supercov.json");
+        for (path, text) in [
+            (&source, "class Price;"),
+            (&library, "compiled"),
+            (&package, "package"),
+            (&map, "{}"),
+        ] {
+            file(path, text);
+        }
+        let given = format!(
+            "/out:obj/Shop.dll /reference:{} Price.cs",
+            package.display()
+        );
+        file(&list, &given);
+        let directory = copy.display().to_string();
+        let list_of = format!("@{}", list.display());
+        let request = [
+            &directory,
+            "Shop.csproj",
+            "net10.0",
+            "",
+            "",
+            "obj/supercov.json",
+            "/noconfig",
+            &list_of,
+        ];
+        let request = request.map(str::to_owned);
+        let compiler = service.shared.common(&roslyn).unwrap();
+        let asks = || {
+            let before = compiler.asked.load(Ordering::SeqCst);
+            let answer = service.shared.compile(&targets, "", &request);
+            assert_eq!(answer, (0, String::new()));
+            compiler.asked.load(Ordering::SeqCst) != before
+        };
+        let written = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert!(asks());
+        let first = written(&library);
+        // The project writes the same again, and the build wants a program
+        // that is newer.
+        file(&source, "class Price;");
+        assert!(!asks());
+        assert!(written(&library) >= written(&source) && written(&library) > first);
+        // Its mutants are still listed as the build asked for it.
+        assert_eq!(service.again(&map, &["mutants".to_owned()]), Ok(()));
+        let changed = |path: &Path, text: &str| {
+            file(path, text);
+            assert!(asks(), "{} is {text}", path.display());
+            assert!(!asks(), "{} is {text}", path.display());
+        };
+        changed(&source, "class Price { }");
+        changed(&library, "another");
+        changed(&map, "{ }");
+        changed(&package, "the next version");
+        changed(&list, &format!("/optimize+ {given}"));
+        // What cannot be told is compiled every time.
+        for given in ["/recurse:src", "Gone.cs", "/gone.cs", r#"\""#] {
+            file(&list, given);
+            assert!(asks() && asks(), "{given}");
+        }
+        // So is what cannot be made newer.
+        file(&list, &given);
+        assert!(asks());
+        let mut mode = std::fs::metadata(&library).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&library, mode).unwrap();
+        assert!(asks());
+    }
+
+    #[test]
     fn a_text_that_is_cut_short_is_no_text() {
         let texts = ["one".to_owned(), String::new(), "zw\u{f6}lf".to_owned()];
         let bytes = list(&texts);
@@ -1269,6 +1573,7 @@ mod tests {
                 targets,
                 host,
                 request,
+                made: None,
             };
             let asked = serde_json::to_string(&asked).unwrap();
             file(&Asked::beside(&map), &asked);
