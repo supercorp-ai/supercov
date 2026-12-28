@@ -1,0 +1,27 @@
+name: C++ same answers
+on:
+  push:
+    branches: [scratch/cpp-same]
+permissions: { contents: read }
+jobs:
+  same:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors }
+      - run: npm ci --omit=optional
+      - run: |
+          H=$(git rev-parse HEAD); mkdir -p $RUNNER_TEMP/b
+          git checkout -q 65e794989dbad1d6e222d5df0f5d20268422880d; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov $RUNNER_TEMP/b/old
+          git checkout -q b1e95526aa6cb9987eb32573067003937b539ea8; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov $RUNNER_TEMP/b/new
+          git checkout -q $H
+      - run: sudo apt-get install -y -qq clang-18 >/dev/null; bash scripts/scratch/same.sh
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: answers, path: "${{ runner.temp }}/out" }
