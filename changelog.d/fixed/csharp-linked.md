@@ -1,1 +1,0 @@
-- C#: a source file that a test project compiles into itself, as a link to the library's, counts what its tests run of it.

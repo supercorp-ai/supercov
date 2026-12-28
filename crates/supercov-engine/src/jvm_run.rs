@@ -3635,10 +3635,12 @@ pub fn run_direct_jvm(
             coverage_model: jvm_coverage_model(),
         });
         add_values(&mut run, &evidence, &instrumented.project.value_sites);
-        validate_frontend_report_request(&run.declaration, &run.request)
-            .map_err(|error| error.to_string())?;
+        let (valid, mut entries) = crate::threads::both(
+            || validate_frontend_report_request(&run.declaration, &run.request),
+            || run.archive_entries(),
+        );
+        valid.map_err(|error| error.to_string())?;
         let archive_path = work_directory.join("evidence.raw.gz");
-        let mut entries = run.archive_entries();
         if let Some(mutants) = &instrumented.project.mutants {
             // The run's mutants, as it listed them, beside its evidence.
             let list = crate::mutant_list::MutantsFile::listed(

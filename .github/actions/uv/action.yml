@@ -1,0 +1,31 @@
+name: Install uv
+description: Put uv on PATH, from PyPI.
+inputs:
+  version:
+    description: uv's version.
+    default: "0.13.9"
+runs:
+  using: composite
+  steps:
+    # Not by setup-uv, which first asks one host for a list of versions: that
+    # timed out or answered 503 on 2026-11-24 and four times on 2026-12-27,
+    # and failed the job before its tests.
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        python=$(command -v python3 || command -v python)
+        "$python" -m venv "$RUNNER_TEMP/uv"
+        bin="$RUNNER_TEMP/uv/bin"
+        [ -d "$bin" ] || bin="$RUNNER_TEMP/uv/Scripts"
+        "$bin/python" -m pip install --quiet --disable-pip-version-check --retries 10 "uv==$VERSION"
+        # A folder with uv alone: the venv's own python would come before the
+        # job's.
+        mkdir -p "$RUNNER_TEMP/uv-bin"
+        cp "$bin"/uv* "$RUNNER_TEMP/uv-bin/"
+        if [ "$RUNNER_OS" = Windows ]; then
+          cygpath -w "$RUNNER_TEMP/uv-bin" >> "$GITHUB_PATH"
+        else
+          echo "$RUNNER_TEMP/uv-bin" >> "$GITHUB_PATH"
+        fi
+        "$RUNNER_TEMP/uv-bin/uv" --version

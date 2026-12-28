@@ -2,7 +2,7 @@
 // what a release requires of the statuses of its tree.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { beyondRelease, decide, IN_FULL, isEngine, ON_MAIN, missing, verdict } from '../../scripts/ci-tiers.mjs';
+import { again, beyondRelease, decide, IN_FULL, isEngine, ON_MAIN, missing, transient, verdict } from '../../scripts/ci-tiers.mjs';
 
 const pull = (fields = {}) => ({ title: 'Measure the thing', head: { ref: 'feature/x', sha: 'abc' }, labels: [], draft: false, ...fields });
 
@@ -186,4 +186,25 @@ test('release files are the version, the changelog, removed fragments and the ne
   // A file without a patch (too large to show), and no bump at all.
   assert.equal(beyondRelease([{ filename: 'package-lock.json', status: 'modified' }], '4.32.0', '4.33.0'), 'package-lock.json');
   assert.equal(beyondRelease(release, '4.32.0', '4.32.0'), 'no version bump');
+});
+
+test('a request that did not reach GitHub is made again, and an answer of its is not', () => {
+  // What failed the Slow tier's plan on 2026-12-23.
+  const lost = 'Get "https://api.github.com/repos/a/b/commits/c/statuses": dial tcp 20.29.134.17:443: i/o timeout';
+  assert.equal(transient(lost), true);
+  assert.equal(transient('gh: Bad Gateway (HTTP 502)'), true);
+  assert.equal(transient('gh: Not Found (HTTP 404)'), false);
+  let calls = 0;
+  const failing = (times, message) => () => {
+    calls += 1;
+    if (calls <= times) throw new Error(message);
+    return calls;
+  };
+  assert.equal(again(failing(2, lost), [0, 0]), 3);
+  calls = 0;
+  assert.throws(() => again(failing(9, lost), [0, 0]), /i\/o timeout/u);
+  assert.equal(calls, 3);
+  calls = 0;
+  assert.throws(() => again(failing(1, 'gh: Not Found (HTTP 404)'), [0, 0]), /404/u);
+  assert.equal(calls, 1);
 });

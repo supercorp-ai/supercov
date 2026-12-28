@@ -2145,7 +2145,7 @@ impl TargetCfg {
     }
 
     /// Whether a node's `#[cfg(..)]` keeps the compiler from building it.
-    fn compiles_out(&self, node: &ra_ap_syntax::SyntaxNode) -> bool {
+    pub(crate) fn compiles_out(&self, node: &ra_ap_syntax::SyntaxNode) -> bool {
         cfg_predicate(node).is_some_and(|expression| self.evaluate(&expression) == Some(false))
     }
 }

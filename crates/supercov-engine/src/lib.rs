@@ -79,6 +79,9 @@ mod dependents;
 pub mod docker_proxy;
 #[cfg(unix)]
 mod early_start;
+#[cfg(not(unix))]
+#[path = "early_start_windows.rs"]
+mod early_start;
 #[cfg(target_vendor = "apple")]
 pub use early_start::leaks;
 pub mod evidence_archive;

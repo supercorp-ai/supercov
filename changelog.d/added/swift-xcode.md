@@ -1,1 +1,0 @@
-- **Xcode projects: coverage of `xcodebuild test`, test by test.** Your own command is measured on the Mac and in simulators, with the scheme, destination and settings you give it, and nothing in the project changes. Needs Xcode 26.3 or newer. Physical devices are not measured.
