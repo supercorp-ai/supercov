@@ -1908,7 +1908,7 @@
     function mutantScore(run, tally) { if (!tally) return null; const strong = mutantData(run)?.strong && tally.mutationScore != null; const score = strong ? tally.mutationScore : tally.weakScore; return score == null ? null : score * 100; }
     const MUTANT_WEAK = { "not-reached": "Not reached", "not-infected": "Not infected", infected: "Infected", unknown: "Unknown", equivalent: "Equivalent" };
     const MUTANT_OUTCOME = { killed: "Killed", timeout: "Timed out", survived: "Survived", "no-coverage": "No coverage", equivalent: "Equivalent", unviable: "Unviable", error: "Error", "not-run": "Not run", pending: "No strong verdict" };
-    const MUTANT_LANGUAGE = { javascript: "JavaScript", typescript: "TypeScript", python: "Python", rust: "Rust", go: "Go", ruby: "Ruby", dart: "Dart", java: "Java", kotlin: "Kotlin", other: "Other" };
+    const MUTANT_LANGUAGE = { javascript: "JavaScript", typescript: "TypeScript", python: "Python", rust: "Rust", go: "Go", ruby: "Ruby", dart: "Dart", java: "Java", kotlin: "Kotlin", php: "PHP", cs: "C#", c: "C", cpp: "C++", swift: "Swift", other: "Other" };
     function mutantStatusLabel(status) { return MUTANT_WEAK[status] || status; }
     function mutantOutcomeLabel(outcome) { return MUTANT_OUTCOME[outcome] || outcome; }
     // What a mutant came to: its strong verdict, or its weak status before one.
@@ -2755,9 +2755,13 @@
       { id: "ruby", name: "Ruby", command: "supercov", setup: "Install the Ruby gem with gem install supercov if needed." },
       { id: "rust", name: "Rust", command: "supercov", setup: "Install the Rust crate with cargo install supercov if needed." },
       { id: "go", name: "Go", command: "go run github.com/supercorp-ai/supercov/cmd/supercov@latest" },
-      { id: "java", name: "Java", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=java." },
-      { id: "kotlin", name: "Kotlin", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=kotlin." },
-      { id: "dart", name: "Dart", command: "supercov", setup: "Use the native Supercov CLI from https://supercov.com/docs/?language=dart." }
+      { id: "java", name: "Java", command: "supercov", setup: "Install Supercov as https://supercov.com/docs/java says if needed." },
+      { id: "kotlin", name: "Kotlin", command: "supercov", setup: "Install Supercov as https://supercov.com/docs/kotlin says if needed." },
+      { id: "php", name: "PHP", command: "vendor/bin/supercov", setup: "Add Supercov with composer require --dev supercorp-ai/supercov if needed." },
+      { id: "csharp", name: "C#", command: "supercov", setup: "Install Supercov with dotnet tool install --global supercov if needed." },
+      { id: "dart", name: "Dart", command: "dart run supercov", setup: "Add Supercov with dart pub add --dev supercov if needed." },
+      { id: "cpp", name: "C and C++", command: "supercov", setup: "Install Supercov as https://supercov.com/docs/cpp says if needed." },
+      { id: "swift", name: "Swift", command: "supercov", setup: "Install Supercov as https://supercov.com/docs/swift says if needed." }
     ];
     function detectPromptLanguage(run, quality) {
       const command = (run?.command || []).map(value => value.replace(/\\/g, "/").split("/").pop().replace(/\.exe$/i, "")).join(" ");
@@ -2766,7 +2770,11 @@
       if (/(?:^| )(cargo|rustc|nextest)(?: |$)/.test(command)) return "rust";
       if (/(?:^| )go (test|run)(?: |$)/.test(command)) return "go";
       if (/(?:^| )(dart|flutter|melos)(?: |$)/.test(command)) return "dart";
-      const extensions = { js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript", py: "python", rb: "ruby", rs: "rust", go: "go", java: "java", kt: "kotlin", kts: "kotlin", dart: "dart" };
+      if (/(?:^| )(php[\d.]*|phpunit|pest|paratest|composer)(?: |$)/.test(command)) return "php";
+      if (/(?:^| )dotnet(?: |$)/.test(command)) return "csharp";
+      if (/(?:^| )(swift|xcodebuild)(?: |$)/.test(command)) return "swift";
+      if (/(?:^| )(ctest|cmake|meson)(?: |$)/.test(command)) return "cpp";
+      const extensions = { js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript", py: "python", rb: "ruby", rs: "rust", go: "go", java: "java", kt: "kotlin", kts: "kotlin", dart: "dart", php: "php", cs: "csharp", swift: "swift", c: "cpp", h: "cpp", cc: "cpp", cpp: "cpp", cxx: "cpp", hh: "cpp", hpp: "cpp", hxx: "cpp" };
       const counts = {};
       for (const file of run?.files?.length ? run.files : quality?.files || []) {
         const language = extensions[(file.file || file.path || "").split(".").pop()];

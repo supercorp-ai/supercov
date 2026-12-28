@@ -30,6 +30,11 @@
     "java",
     "kotlin",
     "ruby",
+    "php",
+    "csharp",
+    "dart",
+    "cpp",
+    "swift",
     "code-quality",
     "security"
   ],
