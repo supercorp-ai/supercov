@@ -79,6 +79,11 @@ pub struct StatementPlan {
     /// Where the statement starts, in line and byte column: the runtime puts
     /// the statement's probe before the node that starts here.
     pub start: [usize; 2],
+    /// For one that does nothing itself before the first statement of its
+    /// body runs, a `try` and a `while True`: that statement, whose probe
+    /// stands for this one too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +158,9 @@ pub struct DecisionPlan {
     /// For an `if`, `elif` or `while`: the first statement that executes in
     /// the branch each outcome takes, when that branch starts with one. It
     /// runs if and only if the test just took that outcome, so its probe
-    /// stands for a one-condition test's vector as well.
+    /// stands for a one-condition test's vector as well. A false `if` with
+    /// no `else` leads to the statement after it, when its branches all end
+    /// by going elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_true: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -377,6 +384,11 @@ pub(crate) fn is_unobservable_statement(statement: &Stmt, first_in_body: bool) -
         || (first_in_body && is_docstring_stmt(statement))
 }
 
+fn is_true(test: &Expr) -> bool {
+    test.as_boolean_literal_expr()
+        .is_some_and(|literal| literal.value)
+}
+
 /// A BoolOp that belongs to a decision's tree: the decision ID and the leaf
 /// indexes contributed by each operand.
 type DecisionBoolOp = (String, Vec<Vec<usize>>);
@@ -411,6 +423,8 @@ struct PythonObligationCollector<'a> {
     /// decision used as a value: the decision, the leaf indexes of each of
     /// those operands, and the span the runtime regroups them under.
     regrouped: BTreeMap<(usize, usize), RegroupedBoolOp>,
+    /// The statements after the one being visited, in its body.
+    following: &'a [Stmt],
     error: Option<PythonInstrumenterError>,
 }
 
@@ -436,6 +450,7 @@ impl<'a> PythonObligationCollector<'a> {
             branch_ids: BTreeSet::new(),
             decision_boolops: BTreeMap::new(),
             regrouped: BTreeMap::new(),
+            following: &[],
             error: None,
         }
     }
@@ -490,9 +505,17 @@ impl<'a> PythonObligationCollector<'a> {
         let Some(span) = self.span(range) else {
             return;
         };
+        let into = match statement {
+            Stmt::Try(statement) => self.first_statement(&statement.body),
+            Stmt::While(statement) if is_true(&statement.test) => {
+                self.first_statement(&statement.body)
+            }
+            _ => None,
+        };
         self.plan.statements.push(StatementPlan {
             id,
             start: span.start,
+            into,
         });
     }
 
@@ -1007,11 +1030,37 @@ impl<'a> PythonObligationCollector<'a> {
     /// Where a false test's branch starts: the next clause, whose first
     /// statement is a head when it is an `else`; an `elif` starts with its
     /// test, which is no statement.
-    fn else_head(&self, clauses: &[ruff_python_ast::ElifElseClause]) -> Option<String> {
-        clauses
-            .first()
-            .filter(|clause| clause.test.is_none())
-            .and_then(|clause| self.first_statement(&clause.body))
+    fn else_head(
+        &self,
+        clauses: &[ruff_python_ast::ElifElseClause],
+        after: &Option<String>,
+    ) -> Option<String> {
+        let Some(clause) = clauses.first() else {
+            return after.clone();
+        };
+        self.first_statement(&clause.body)
+            .filter(|_| clause.test.is_none())
+    }
+
+    /// What stands for no branch of `statement` having been taken where it
+    /// has no `else`: the statement after it, when each branch ends by going
+    /// elsewhere, so that only a false test leads there.
+    fn after_branches(&self, statement: &ruff_python_ast::StmtIf) -> Option<String> {
+        let clauses = statement.elif_else_clauses.iter();
+        let leave = clauses
+            .map(|clause| &clause.body)
+            .chain([&statement.body])
+            .all(|body| {
+                matches!(
+                    body.last(),
+                    Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_))
+                )
+            });
+        let mut following = self.following.iter();
+        following
+            .find(|statement| !is_unobservable_statement(statement, false))
+            .filter(|_| leave)
+            .map(|statement| stable_id(self.file, "statement", statement.range(), ""))
     }
 
     fn visit_body_statements(&mut self, body: &'a [Stmt]) {
@@ -1021,6 +1070,7 @@ impl<'a> PythonObligationCollector<'a> {
                 // walking (docstrings, names), so skip entirely.
                 continue;
             }
+            self.following = &body[index + 1..];
             self.visit_stmt(statement);
         }
     }
@@ -1039,16 +1089,17 @@ impl<'a> Visitor<'a> for PythonObligationCollector<'a> {
                 self.function(function.range, &function.name, first);
             }
             Stmt::If(statement) => {
+                let after = self.after_branches(statement);
                 let heads = (
                     self.first_statement(&statement.body),
-                    self.else_head(&statement.elif_else_clauses),
+                    self.else_head(&statement.elif_else_clauses, &after),
                 );
                 self.decision_with_heads(&statement.test, "if", heads);
                 for (index, clause) in statement.elif_else_clauses.iter().enumerate() {
                     if let Some(test) = &clause.test {
                         let heads = (
                             self.first_statement(&clause.body),
-                            self.else_head(&statement.elif_else_clauses[index + 1..]),
+                            self.else_head(&statement.elif_else_clauses[index + 1..], &after),
                         );
                         self.decision_with_heads(test, "elif", heads);
                     }
@@ -1544,6 +1595,47 @@ mod tests {
             (statement_on(18), None)
         );
         assert_eq!(obligations.plan.loops[0].first, statement_on(16));
+    }
+
+    #[test]
+    fn the_statement_after_branches_that_all_leave_stands_for_a_false_test() {
+        let false_of = |source: &str| {
+            let plan = build_python_obligations("m.py", source).unwrap().plan;
+            let last = plan.decisions.last().unwrap().when_false.clone();
+            last.map(|id| {
+                let named = |statement: &&StatementPlan| statement.id == id;
+                plan.statements.iter().find(named).unwrap().start[0]
+            })
+        };
+        let after = |branches: &str| {
+            false_of(&format!(
+                "def f(a):\n  for b in a:\n    {branches}\n    global G\n    x = 1\n"
+            ))
+        };
+        for leaves in ["return", "raise a", "break", "continue"] {
+            assert_eq!(after(&format!("if a: {leaves}")), Some(5));
+        }
+        assert_eq!(after("if a: x = 1"), None);
+        assert_eq!(after("if a: return\n    elif b: return"), Some(6));
+        assert_eq!(after("if a: x = 1\n    elif b: return"), None);
+        assert_eq!(after("if a: return\n    else: return"), Some(4));
+        // Nothing comes after, in its own body.
+        assert_eq!(false_of("def f(a):\n  if a: return\nx = 1\n"), None);
+    }
+
+    #[test]
+    fn a_statement_that_only_leads_into_its_body_names_what_runs_there() {
+        let source = "while True:\n  global G\n  try:\n    x = 1\n  finally: pass\nwhile x:\n  break\nwhile False:\n  break\ntry:\n  global G\nfinally: pass\n";
+        let plan = build_python_obligations("m.py", source).unwrap().plan;
+        let line = |id: &String| {
+            let named = |statement: &&StatementPlan| statement.id == *id;
+            plan.statements.iter().find(named).unwrap().start[0]
+        };
+        let into = plan
+            .statements
+            .iter()
+            .filter_map(|statement| Some((statement.start[0], line(statement.into.as_ref()?))));
+        assert_eq!(into.collect::<Vec<_>>(), [(1, 3), (3, 4)]);
     }
 
     #[test]

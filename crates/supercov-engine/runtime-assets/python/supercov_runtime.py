@@ -80,7 +80,6 @@ TRANSPORT_INITIAL_CAPACITY = 1024 * 1024
 TRANSPORT_MAP_AFTER_BYTES = 64 * 1024
 TRANSPORT_MAX_CAPACITY = 512 * 1024 * 1024
 TRANSPORT_MAX_RECORD_SIZE = 4 * 1024 * 1024
-MAX_OPEN_EVALUATIONS = 64
 # The slot layout every process of a run shares, written once beside the
 # evidence. A slot file names the layout in its header; a zeroed name marks
 # a slot its process closed, whose bytes the reader must not count.
@@ -382,6 +381,15 @@ def _same(a, b) -> bool:
     return False
 
 
+class _Operand:
+    """What a standalone BoolOp's right operand gave."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
 class _Hits(mmap.mmap):
     """A slot: one small file mapped for the probes, handed to one context
     at a time.
@@ -524,7 +532,6 @@ class Runtime:
         self.probe_ids = index.ids
         self.probe_decisions = index.decisions
         self.loaded_decisions: dict[int, _Decision] = {}
-        self.probe_boolops = index.boolop_groups
         self.regions = index.regions
         self.slot_header = supercov_probes.SLOT_HEADER
         self.slot_bytes = index.slot_bytes
@@ -539,10 +546,6 @@ class Runtime:
         # list holds: taken through the same code, so it is right whatever
         # the interpreter counts along the way.
         self.free_refs = self._holders([object()], 0)
-        # Open evaluations of standalone BoolOps by (context, group): stacks,
-        # because an operand can re-enter its own group through a recursive
-        # call before the outer evaluation has finished.
-        self.probe_open_boolops: dict = {}
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -885,8 +888,7 @@ class Runtime:
     # -- observation --------------------------------------------------------
 
     def _hit(self, context: int, obligation: str) -> None:
-        """A hit a probe cannot store: a standalone BoolOp's operands, and
-        what a wide decision's vector implies. Written at once, so it is
+        """A hit a probe cannot store: what a wide decision's vector implies. Written at once, so it is
         exactly as durable as a slot byte."""
         key = (context, obligation)
         if key in self.seen_hits:
@@ -1490,27 +1492,21 @@ class Runtime:
         self._decision_probe(d, value)
         return value
 
-    def _operand_probe(self, g: int, index: int, value):
-        """A standalone BoolOp's right operand was evaluated."""
-        key = (self.context.get(), g)
-        stack = self.probe_open_boolops.get(key)
-        if stack is None:
-            stack = self.probe_open_boolops[key] = []
-        if not stack or index <= stack[-1][-1]:
-            if len(stack) >= MAX_OPEN_EVALUATIONS:
-                del stack[0]
-            stack.append([0])
-        stack[-1].append(index)
-        return value
+    def _operand_probe(self, value):
+        """A right operand of a standalone BoolOp was evaluated: its value,
+        marked. The operator hands it on as it is, to `_boolop_probe`."""
+        return _Operand(value)
 
-    def _boolop_probe(self, g: int, value):
-        """A standalone BoolOp finished: operands not evaluated short-circuited."""
-        context = self.context.get()
-        stack = self.probe_open_boolops.get((context, g))
-        evaluated = set(stack.pop()) if stack else {0}
-        for logical in self.probe_boolops[g]:
-            operand = logical["operand"]
-            self._hit(context, logical["evaluated"] if operand in evaluated else logical["shortCircuit"])
+    def _boolop_probe(self, operands: tuple, value):
+        """A standalone BoolOp finished: a right operand whose mark did not
+        come out was short-circuited, and so were those after it."""
+        hits = self.hits_var.get()
+        for evaluated, short_circuited in operands:
+            if type(value) is _Operand:
+                value = value.value
+                hits[evaluated] = 1
+            else:
+                hits[short_circuited] = 1
         return value
 
     def _iter_probe(self, entered: int, zero: int, iterable):

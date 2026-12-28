@@ -1,1 +1,1 @@
-- Python tests take less time under Supercov: what each test ran is stored in less than a third of the time.
+- Python tests take less time under Supercov: what each test ran is stored in less than a third of the time, a `try`, a `while True` and an `if` that returns take one store less, and an `and` or `or` used as a value stores a byte rather than a record.

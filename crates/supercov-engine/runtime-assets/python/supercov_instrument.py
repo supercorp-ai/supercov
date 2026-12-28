@@ -258,12 +258,17 @@ class _Inserter(ast.NodeTransformer):
         node = self._regroup(node)
         if g is None:
             return node
-        for index in range(1, len(node.values)):
-            operand = node.values[index]
-            node.values[index] = self._call(
-                "operand_probe", [ast.Constant(value=g), ast.Constant(value=index), operand], operand
-            )
-        return self._call("boolop_probe", [ast.Constant(value=g), node], node)
+        # `a or b or c` as `a or (b or c)`, the same truths read once each: what
+        # each right side gives is marked, so what comes out tells how far the
+        # evaluation went.
+        right = node.values.pop()
+        while node.values:
+            left = node.values.pop()
+            both = ast.BoolOp(op=node.op, values=[left, self._call("operand_probe", [right], right)])
+            both.lineno, both.col_offset = left.lineno, left.col_offset
+            both.end_lineno, both.end_col_offset = node.end_lineno, node.end_col_offset
+            right = both
+        return self._call("boolop_probe", [ast.Constant(value=g), right], node)
 
     def _regroup(self, node: ast.BoolOp) -> ast.BoolOp:
         """`a or b or c` whose `a or b` is a decision used as a value: the
@@ -304,7 +309,7 @@ class _Inserter(ast.NodeTransformer):
         out: list[ast.stmt] = []
         for statement in statements:
             k = self.probes.statements.get(_key(statement))
-            probe = None if k is None else self._hit(k, statement.lineno, statement.col_offset)
+            probe = None if k is None or k in self.probes.led_into else self._hit(k, statement.lineno, statement.col_offset)
             # Nothing may precede a `from __future__` import, so its probe
             # follows it; if the import raises, the module never runs at all.
             if probe is not None and not _is_future_import(statement):
@@ -317,6 +322,10 @@ class _Inserter(ast.NodeTransformer):
             if probe is not None and _is_future_import(statement):
                 out.append(probe)
         return out
+
+    def _heads(self, first: ast.AST, head) -> bool:
+        """Whether `first` is the probe of `head`, or of what that leads into."""
+        return head is not None and (head in self.probes.led_into or getattr(first, "_scv_k", None) == head)
 
     # -- branches ------------------------------------------------------------
 
@@ -345,10 +354,11 @@ class _Inserter(ast.NodeTransformer):
         # that probe alone: the layout says the head implies it.
         when_true, when_false = self.probes.single_heads.get(self._span(test), (None, None))
         first = node.body[0]  # type: ignore[attr-defined]
-        if when_true is None or getattr(first, "_scv_k", None) != when_true:
+        if not self._heads(first, when_true):
             node.body.insert(0, self._hit(slot + 1, first.lineno, first.col_offset))  # type: ignore[attr-defined]
+        # Without an `else` it is the probe of the statement after this one.
         orelse = node.orelse  # type: ignore[attr-defined]
-        if when_false is None or not orelse or getattr(orelse[0], "_scv_k", None) != when_false:
+        if when_false is None or (orelse and not self._heads(orelse[0], when_false)):
             orelse.insert(0, self._hit(slot, test.lineno, test.col_offset))
         return node
 
@@ -593,7 +603,7 @@ class _Inserter(ast.NodeTransformer):
             anchor = body[position] if position < len(body) else first
             # The first statement's probe, right here, stands for the entry.
             head = self.probes.entry_heads.get(k)
-            if head is None or getattr(anchor, "_scv_k", None) != head:
+            if not self._heads(anchor, head):
                 body.insert(position, self._hit(k, anchor.lineno, anchor.col_offset))
         return node
 

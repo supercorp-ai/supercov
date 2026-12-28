@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as temporary:
     original = probes.index_plan
     probes.index_plan = lambda plan: (_ for _ in ()).throw(AssertionError('warm startup indexed the plan'))
     _, warm = probes.load_plan(str(path), 1)
-    assert not warm.files.loaded and not warm.ids.loaded and not warm.decisions.loaded and not warm.boolop_groups.loaded
+    assert not warm.files.loaded and not warm.ids.loaded and not warm.decisions.loaded
     assert 'a.py' in warm.files and not warm.files.loaded
     assert warm.files['b.py'].__dict__ == cold.files['b.py'].__dict__
     assert set(warm.files.loaded) == {'b.py'}
@@ -481,4 +481,67 @@ for value, allow, expected, observed in [
     assert namespace['choose'](value, allow) == expected
     actual = {name for i,name in enumerate(index.ids) if hits[probes.SLOT_HEADER+i]}
     assert actual == observed, (value, allow, actual, observed)
+`));
+
+test('an operator tells how far it went, and what runs next stands for what led to it', { skip }, () => run(fixture + `
+import ast, builtins, types
+import supercov_runtime as rt
+source = '''def pick(a, b, c):
+    while True:
+        try:
+            value = a() or b() or c()
+            if value is None:
+                return value
+            return pick(lambda: 0, b, c) or value
+        finally:
+            done = 1
+'''
+def logical(operand, line, start, end):
+    name = f"{line}:{operand}"
+    return {"id": name, "evaluated": name + ":evaluated", "shortCircuit": name + ":short", "operand": operand,
+            "boolop": [[line, start], [line, end]], "decision": None}
+plan = {"statements": [{"id": "s2", "start": [2, 4], "into": "s3"}, {"id": "s3", "start": [3, 8], "into": "s4"}]
+                      + [{"id": f"s{n}", "start": [n, column]} for n, column in [(4, 12), (5, 12), (6, 16), (7, 12), (9, 12)]],
+        "functions": [{"id": "f", "name": "pick", "span": [[1, 0], [9, 20]], "first": "s2"}],
+        "decisions": [{"id": "d", "span": [[5, 15], [5, 28]], "outcomeTrue": "d:t", "outcomeFalse": "d:f",
+                       "whenTrue": "s6", "whenFalse": "s7", "conditions": [{"span": [[5, 15], [5, 28]], "not": 0}]}],
+        "logical": [logical(1, 4, 20, 37), logical(2, 4, 20, 37), logical(1, 7, 19, 56)]}
+index = probes.index_plan({"files": {"m.py": plan}})
+names = {probes.SLOT_HEADER + n: name for n, name in enumerate(index.ids)}
+region = index.regions[0]
+names.update({region: "false", region + 1: "true"})
+stores = []
+class Slot:
+    def __setitem__(self, k, value): stores.append(names[k])
+slot = Slot()
+stub = types.SimpleNamespace(hits_var=types.SimpleNamespace(get=lambda: slot))
+builtins.__supercov_probes__ = types.SimpleNamespace(**{name: None for name in probes.PROBE_NAMES})
+builtins.__supercov_probes__.__dict__.update(
+    hits_get=lambda: slot,
+    operand_probe=lambda value: rt.Runtime._operand_probe(stub, value),
+    boolop_probe=lambda operands, value: rt.Runtime._boolop_probe(stub, operands, value))
+tree = probes.instrument(ast.parse(source), index.files["m.py"])
+space = {}; exec(compile(tree, "m.py", "exec"), space)
+def ran(*operands):
+    del stores[:]
+    try: given = space["pick"](*operands)
+    except ZeroDivisionError: given = "raised"
+    return given, list(stores)
+nothing, end = lambda: None, ["s9"]
+# One store each: s4 stands for the function, the loop and the try, and s6 and
+# s7 for the test.
+assert ran(nothing, nothing, nothing) == (None, ["s4", "4:1:evaluated", "4:2:evaluated", "s5", "s6", "s9"]), stores
+implied = dict(index.implied)
+number = {name: k for k, name in names.items()}
+assert sorted(names[k] for k in implied[number["s4"]]) == ["f", "s2", "s3"], implied
+assert [names[k] for k in implied[number["s6"]]] == ["true"] and [names[k] for k in implied[number["s7"]]] == ["false"]
+# One that raises finished nothing.
+assert ran(nothing, lambda: 1 / 0, nothing) == ("raised", ["s4", "s9"]), stores
+# An operand that comes back to its own operator, and the operand itself.
+kept = []
+given, seen = ran(nothing, nothing, iter([kept, None]).__next__)
+assert given is kept
+given, seen = ran(lambda: 1, nothing, nothing)
+assert given == 1
+assert seen == ["s4", "4:1:short", "4:2:short", "s5", "s7", "s4", "4:1:evaluated", "4:2:evaluated", "s5", "s6", "s9", "7:1:evaluated", "s9"], seen
 `));
