@@ -164,9 +164,10 @@ if anything is missing.
 - for Ruby, Ruby 3.3 or newer with RSpec, Minitest, test-unit or Cucumber;
 - for PHP, PHP 7.4 or newer with PHPUnit or Pest;
 - for C#, the .NET 8 SDK or newer, with xUnit, NUnit or MSTest;
-- for C and C++, Linux or macOS with GCC 9, Clang 14 or Apple Clang 16, or
-  newer, and CMake or a makefile;
-- for Swift, Swift 6.2 or newer on Linux or macOS, for the tests of a package.
+- for C and C++, GCC 9, Clang 14, Apple Clang 16 or Visual Studio 2019, or
+  newer, and CMake, Meson or a makefile;
+- for Swift, Swift 6.2 or newer on Linux or macOS for the tests of a package,
+  and Xcode 26.3 or newer for those of an Xcode project.
 
 The CLI is a native binary. `npx supercov` picks the build for your operating
 system and architecture, and nothing is compiled on install; the same binary is
@@ -184,14 +185,43 @@ one first. Go runs it the way Go runs any tool, and without touching your
 go run github.com/supercorp-ai/supercov/cmd/supercov@latest -- go test ./...
 ```
 
-Homebrew installs the same binary for everything else, a JVM project included:
+PHP takes it from Packagist:
+
+```sh
+composer require --dev supercorp-ai/supercov
+vendor/bin/supercov -- vendor/bin/phpunit
+```
+
+.NET from NuGet, for you or, with a tool manifest, for the repository:
+
+```sh
+dotnet tool install --global supercov
+supercov -- dotnet test
+```
+
+Dart and Flutter from pub.dev (`flutter pub add` for an app):
+
+```sh
+dart pub add --dev supercov
+dart run supercov -- dart test
+```
+
+Maven runs its plugin from Maven Central, with nothing in the POM:
+
+```sh
+mvn com.supercov:supercov-maven-plugin:test
+```
+
+Gradle takes one line in `settings.gradle.kts`, and then has
+`./gradlew supercovTest`:
+[Gradle and Maven plugins](supported-suites.md#gradle-and-maven-plugins).
+
+Homebrew installs the same binary for everything else, C, C++ and Swift
+included:
 
 ```sh
 brew install supercorp-ai/tap/supercov
 ```
-
-A Gradle or Maven build can take it as a plugin, one line in the build file:
-[Gradle and Maven plugins](supported-suites.md#gradle-and-maven-plugins).
 
 ## Files and cleanup
 

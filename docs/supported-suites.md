@@ -985,9 +985,6 @@ npx supercov -- ./mvnw verify
 
 ### Gradle and Maven plugins
 
-> The plugins are not on the Gradle Plugin Portal and Maven Central yet. Until
-> they are, the commands above do the same.
-
 One line adds Supercov to a build, and nothing else has to be installed. The
 first task that needs the binary downloads it, checks it against the SHA-256
 the plugin carries, and keeps it for every later build on the machine. The
