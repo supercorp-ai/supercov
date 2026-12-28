@@ -7,6 +7,7 @@
 //! path: this program, which readies the package that is about to be built or
 //! tested and then has Swift do what it was asked (`crate::swift_build`).
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -323,25 +324,15 @@ fn interfaces_in(host: &Path) -> std::io::Result<Vec<(OsString, OsString)>> {
     Ok(found)
 }
 
-/// An interface that the compiler reads in half the time. It is not to
-/// optimize what it makes of it, and a node of the syntax does not say what
-/// unexpected text was at each place in it, which the rewriter never asks. A
-/// library built for it is one that has more in it, as a newer version has.
+/// An interface that the compiler reads in two thirds of the time: it is not
+/// to optimize what it makes of it.
 fn lighter(interface: &str) -> String {
-    let mut lighter = String::with_capacity(interface.len());
-    let mut left_out = false;
-    for line in interface.split_inclusive('\n') {
-        if left_out {
-            left_out = line.trim_end() != "  }";
-        } else if line.starts_with("// swift-module-flags:") {
-            lighter.push_str(&line.replace(" -O ", " -Onone "));
-        } else if line.starts_with("  public var unexpected") && line.trim_end().ends_with('{') {
-            left_out = true;
-        } else {
-            lighter.push_str(line);
-        }
-    }
-    lighter
+    let lines = interface.split_inclusive('\n');
+    let lines = lines.map(|line| match line.starts_with("// swift-module-flags:") {
+        true => Cow::Owned(line.replace(" -O ", " -Onone ")),
+        false => Cow::Borrowed(line),
+    });
+    lines.collect()
 }
 
 /// The first two numbers of `Apple Swift version 6.4.4 (…)`.
@@ -456,10 +447,10 @@ mod tests {
 
     #[test]
     fn an_interface_is_made_lighter() {
-        let interface = "// swift-module-flags: -target x -O -module-name A\npublic struct Call {\n  public var unexpectedBeforeCallee: Swift.Int? {\n    get\n    set(value)\n  }\n  public var callee: Swift.Int {\n    get\n  }\n  public var unexpectedNothing: Swift.Int\n}\n";
+        let interface = "// a -O b\n// swift-module-flags: -target x -O -module-name A\npublic struct Call {\n}\n";
         assert_eq!(
             lighter(interface),
-            "// swift-module-flags: -target x -Onone -module-name A\npublic struct Call {\n  public var callee: Swift.Int {\n    get\n  }\n  public var unexpectedNothing: Swift.Int\n}\n"
+            "// a -O b\n// swift-module-flags: -target x -Onone -module-name A\npublic struct Call {\n}\n"
         );
     }
 
