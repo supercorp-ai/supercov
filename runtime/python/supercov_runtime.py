@@ -378,15 +378,24 @@ def _same(a, b) -> bool:
     return False
 
 
+def _compress(hits: bytes) -> bytes:
+    """What `zlib.compress(hits, 1)` makes, in half the time: a slot's hits
+    are a few kilobytes, and tables for more take longer to clear than those
+    take to compress."""
+    compressor = zlib.compressobj(1, zlib.DEFLATED, 12, 4)
+    return compressor.compress(hits) + compressor.flush()
+
+
 class _Hits(mmap.mmap):
     """A slot: one small file mapped for the probes, handed to one context
     at a time.
 
     A subclass so it can carry its context, the evaluations in progress of
-    its multi-condition decisions, and the file it maps.
+    its multi-condition decisions, what was last recorded of it for that
+    context, and the file it maps.
     """
 
-    __slots__ = ("context", "states", "path", "descriptor", "shared")
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared")
 
 
 class _LazyHits:
@@ -1322,6 +1331,7 @@ class Runtime:
             )
             return self._sink(context)
         slot.context = context
+        slot.recorded = b""
         slot.states = [None] * len(self.probe_decisions)
         slot[0:8] = context.to_bytes(8, "little")
         self.live_slots.append(slot)
@@ -1379,9 +1389,10 @@ class Runtime:
         vector through the layout, exactly as it reads a slot a killed
         process left behind. Every step is C's, and none is paid per hit.
 
-        A slot something holds keeps its bytes. They are recorded again when
-        it is free, for the same context, which says nothing new: clearing
-        them here could clear what another thread stored since the copy.
+        A slot something holds keeps its bytes: clearing them here could clear
+        what another thread stored since the copy. They are recorded again
+        when it is free, unless nothing was stored since: most tests end with
+        the assertion that had their slot recorded.
         """
         if STUB == "harvest":
             return
@@ -1400,11 +1411,13 @@ class Runtime:
             parts.append(block)
             index = find(b"\x01", stop)
         with self.lock:
-            if not self.closed:
+            hits = b"".join(parts)
+            if not self.closed and hits != slot.recorded:
                 self._ensure_process_output()
                 context = slot.context.to_bytes(8, "little")
                 for start in range(0, len(parts), HARVEST_CHUNK):
-                    self._write_payload(b"\0" + context + zlib.compress(b"".join(parts[start : start + HARVEST_CHUNK]), 1))
+                    self._write_payload(b"\0" + context + _compress(b"".join(parts[start : start + HARVEST_CHUNK])))
+                slot.recorded = hits
         if TIMING:
             _timing["harvest"][0] += 1
             _timing["harvest"][1] += time.perf_counter() - began

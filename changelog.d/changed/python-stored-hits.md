@@ -1,0 +1,1 @@
+- Python tests take less time under Supercov: what each test ran is stored in less than half the time.

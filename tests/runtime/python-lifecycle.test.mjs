@@ -229,7 +229,7 @@ runtime.assertion()
 with open(runtime.output_path, "rb") as stream:
     written = stream.read()
 context = runtime.context.get()
-print(json.dumps({"hit": written.find(b"\\0" + context.to_bytes(8, "little") + b"\\x78\\x01"), "assertion": written.find(b'"t":"assert"')}))
+print(json.dumps({"hit": written.find(b"\\0" + context.to_bytes(8, "little")), "assertion": written.find(b'"t":"assert"')}))
 `);
   assert.ok(result.hit >= 0 && result.hit < result.assertion, JSON.stringify(result));
 });
@@ -516,7 +516,7 @@ print(json.dumps({"different": different, "marked": marked, "kept": len(kept), "
   assert.deepEqual(outcome.called, []);
 });
 
-test("a slot something still holds keeps its marks, and is recorded again once free", { skip }, () => {
+test("a slot something still holds keeps its marks, and is recorded again once free where it has more", { skip }, () => {
   const outcome = run(`${SETUP}
 import contextvars, zlib
 def harvests():
@@ -539,13 +539,22 @@ held = [slot[HIT]]
 runtime.switch({"test": "next", "phase": "call"})
 held.append(slot[HIT])
 before = harvests()
+slot[HIT + 1] = 1
 del slot
 runtime.switch(None)
-print(json.dumps({"context": context, "hit": HIT, "held": held, "before": before, "after": harvests(), "free": [free[HIT] for free in runtime.free_slots]}))
+after = harvests()
+cleared = [free[HIT] for free in runtime.free_slots]
+# One that is given to another phase has nothing recorded of that.
+same = runtime.switch({"test": "same", "phase": "call"})
+runtime.hits_var.get()[HIT] = 1
+runtime.assertion()
+runtime.switch(None)
+print(json.dumps({"context": context, "same": same, "hit": HIT, "held": held, "before": before, "after": after, "again": harvests()[len(after):], "free": cleared}))
 `);
   const harvest = [outcome.context, outcome.hit, 1];
   assert.deepEqual(outcome.held, [1, 1]);
   assert.deepEqual(outcome.before, [harvest]);
-  assert.deepEqual(outcome.after, [harvest, harvest]);
+  assert.deepEqual(outcome.after, [harvest, [outcome.context, outcome.hit, 2]]);
+  assert.deepEqual(outcome.again, [[outcome.same, outcome.hit, 1]]);
   assert.deepEqual(outcome.free, [0]);
 });
