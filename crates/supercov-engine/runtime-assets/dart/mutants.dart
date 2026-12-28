@@ -2,11 +2,12 @@
 /// holds all of them.
 library;
 
-import 'dart:core' as core;
-import 'dart:core';
 import 'dart:io';
 
-const identical = core.identical;
+/// Which mutant is on is asked in every loop: the one of `dart:core`, had under
+/// this name, is a call that Dart never leaves out.
+@pragma('vm:prefer-inline')
+bool identical(int one, int other) => one == other;
 
 /// Whether this isolate runs tests for the pass, which then says which mutant
 /// is on. In one that the code under test starts, the whole process is for one
