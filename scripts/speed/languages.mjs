@@ -653,19 +653,21 @@ another('csharp-mediatr', 'microsoft', microsoft(projects['csharp-mediatr']));
 another('csharp-fluentvalidation', 'microsoft', microsoft(projects['csharp-fluentvalidation']));
 // The code that has its source here, and not the tests: what coverlet
 // measures. It reports to a file beside the test project.
-const altcover = ({ test }) => {
+const altcover = ({ test }, { version = '9.1.2', key } = {}) => {
   const [, , tests] = test.split(' ');
   const report = 'altcover-report.xml';
   return {
     covered: /<Summary [^>]*visitedSequencePoints="[1-9]/,
-    native: `find . -name '${report.replace('.xml', '*.xml')}' -delete && ${test} -p:AltCover=true -p:AltCoverForce=true -p:AltCoverLocalSource=true "-p:AltCoverAssemblyExcludeFilter=Tests?$" -p:AltCoverReport="$PWD/${report}" && cat altcover-report*.xml | grep -om1 '<Summary [^>]*>'`,
-    nativeSetup: `dotnet add ${tests} package AltCover --version 9.1.2`,
+    native: `find . -name '${report.replace('.xml', '*.xml')}' -delete && ${test} -p:AltCover=true -p:AltCoverForce=true -p:AltCoverLocalSource=true "-p:AltCoverAssemblyExcludeFilter=Tests?$" -p:AltCoverReport="$PWD/${report}"${key ? ` -p:AltCoverStrongNameKey="$PWD/${key}"` : ''} && cat altcover-report*.xml | grep -om1 '<Summary [^>]*>'`,
+    nativeSetup: `dotnet add ${tests} package AltCover --version ${version}`,
   };
 };
 another('csharp-guardclauses', 'altcover', altcover(projects['csharp-guardclauses']));
-another('csharp-mediatr', 'altcover', altcover(projects['csharp-mediatr']));
+// Signed, and the tests see its internals by that key.
+another('csharp-mediatr', 'altcover', altcover(projects['csharp-mediatr'], { key: 'MediatR.snk' }));
 another('csharp-fluentvalidation', 'altcover', altcover(projects['csharp-fluentvalidation']));
-another('csharp-morelinq', 'altcover', altcover(projects['csharp-morelinq']));
+// Its global.json asks for .NET 9's SDK, which AltCover 9 does not run on.
+another('csharp-morelinq', 'altcover', altcover(projects['csharp-morelinq'], { version: '8.9.3' }));
 // OpenClover rewrites the sources before they are compiled, and reports after
 // the tests, both in the one command.
 const openclover = ({ test, directory = '' }) => {
