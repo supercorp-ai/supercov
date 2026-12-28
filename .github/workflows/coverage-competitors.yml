@@ -138,7 +138,7 @@ jobs:
       - if: startsWith(matrix.project, 'ruby-')
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.3"
+          ruby-version: "3.4"
       - if: startsWith(matrix.project, 'php-')
         uses: shivammathur/setup-php@v2
         with:
