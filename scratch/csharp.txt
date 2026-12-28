@@ -1,0 +1,7 @@
+scrutor|khellang/Scrutor||dotnet restore|dotnet test
+yamldotnet|aaubry/YamlDotNet||dotnet restore|dotnet test YamlDotNet.Test
+csvhelper|JoshClose/CsvHelper||dotnet restore|dotnet test tests/CsvHelper.Tests
+autofac|autofac/Autofac||dotnet restore|dotnet test test/Autofac.Test
+spectre|spectreconsole/spectre.console||dotnet restore src/Spectre.Console.Tests|dotnet test src/Spectre.Console.Tests
+shouldly|shouldly/shouldly||dotnet restore src/Shouldly.Tests|dotnet test src/Shouldly.Tests
+morelinq|morelinq/MoreLINQ||dotnet tool restore; dotnet restore MoreLinq.Test|dotnet test MoreLinq.Test

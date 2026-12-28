@@ -1,0 +1,7 @@
+yams|jpsim/Yams||swift package resolve|swift test
+case-paths|pointfreeco/swift-case-paths||swift package resolve|swift test
+parsing|pointfreeco/swift-parsing||swift package resolve|swift test
+swiftsoup|scinfu/SwiftSoup||swift package resolve|swift test
+zipfoundation|weichsel/ZIPFoundation||swift package resolve|swift test
+markdown|swiftlang/swift-markdown||swift package resolve|swift test
+rainbow|onevcat/Rainbow||swift package resolve|swift test

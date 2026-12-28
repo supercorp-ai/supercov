@@ -1,0 +1,8 @@
+fmt|fmtlib/fmt||cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug|sh -c "cmake --build build -j4 && ctest --test-dir build"
+tinyxml2|leethomason/tinyxml2||true|make test
+yaml-cpp|jbeder/yaml-cpp||cmake -S . -B build -DYAML_CPP_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
+zlib|madler/zlib||./configure|make test
+lz4|lz4/lz4||true|make -C tests test-lz4-basic
+argparse|p-ranav/argparse||cmake -S . -B build -DARGPARSE_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
+spdlog|gabime/spdlog||cmake -S . -B build -DSPDLOG_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
+inih|benhoyt/inih||true|bash -c "cd tests && ./unittest.sh"

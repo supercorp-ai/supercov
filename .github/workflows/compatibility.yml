@@ -1,21 +1,32 @@
 name: Compatibility
 on:
   push:
-    branches: [scratch/dart-hang]
+    branches: [scratch/field]
 jobs:
-  dotnet:
+  field:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [php, csharp, dart, cpp, swift]
     runs-on: ubuntu-latest
+    timeout-minutes: 150
+    container: ${{ matrix.language == 'swift' && 'swift:6.4.3' || '' }}
     steps:
-      - uses: actions/setup-dotnet@v5
-        with: { dotnet-version: "10.0.x" }
-      - run: |
-          for i in $(seq 1 40); do curl -sf https://api.nuget.org/v3-flatcontainer/supercov/index.json && break; sleep 30; done
-          mkdir app && cd app && git init -q .
-          dotnet new classlib -o Lib && dotnet new xunit -o Lib.Tests && dotnet add Lib.Tests reference Lib
-          echo 'namespace Lib; public static class Calc { public static int Add(int a, int b) => a + b; public static int Sub(int a, int b) => a - b; }' > Lib/Class1.cs
-          echo 'using Xunit; public class CalcTests { [Fact] public void Adds() => Assert.Equal(3, Lib.Calc.Add(1, 2)); }' > Lib.Tests/UnitTest1.cs
-          dotnet new sln -n App && dotnet sln add Lib Lib.Tests
-          dotnet tool install --global supercov
-          export PATH="$PATH:$HOME/.dotnet/tools"
-          supercov -- dotnet test
-          dotnet new tool-manifest && dotnet tool install supercov && dotnet supercov --version
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - if: matrix.language == 'php'
+        uses: shivammathur/setup-php@v2
+        with: { php-version: "8.4", coverage: none }
+      - if: matrix.language == 'csharp'
+        uses: actions/setup-dotnet@v5
+        with: { dotnet-version: "8.0.x\n9.0.x\n10.0.x" }
+      - if: matrix.language == 'dart'
+        uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - if: matrix.language == 'swift'
+        run: apt-get update -q && apt-get install -yq libsqlite3-dev zlib1g-dev
+      - run: bash scratch/field.sh scratch/${{ matrix.language }}.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "field-${{ matrix.language }}", path: field-out }
