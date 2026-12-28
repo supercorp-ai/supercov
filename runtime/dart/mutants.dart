@@ -60,4 +60,11 @@ bool w() {
   return true;
 }
 
+/// The same for what `of` says, where there is anything to ask.
+@pragma('vm:prefer-inline')
+T g<T>(T of) {
+  if (of != null) collected = true;
+  return of;
+}
+
 Never get n => throw StateError('supercov: not reached');

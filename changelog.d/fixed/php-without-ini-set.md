@@ -1,0 +1,1 @@
+- **PHP programs that run with `ini_set` disabled end as they do without Supercov.**

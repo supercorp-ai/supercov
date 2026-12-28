@@ -22,6 +22,7 @@ use crate::dart_project::{resolve, text_of};
 use crate::dart_runners::{Ended, Jobs, Outcome, Row, Runners, Size};
 use crate::dart_strong::{PlanMutant, PlanTest, Program, Results, verdict};
 use crate::fault_fs as fs;
+use crate::source_manifest::names_word;
 use crate::strong_plan::Verdict;
 
 /// What is to be judged, and by what.
@@ -275,8 +276,8 @@ fn cores() -> usize {
 /// Whether `source`, the file at `path`, or one of the package that it names
 /// by its path, mentions the garbage collector's work.
 fn collects(root: &Path, path: &str, source: &str, seen: &mut BTreeSet<String>) -> bool {
-    let words = ["WeakReference", "Finalizer", "forceGC"];
-    if words.iter().any(|word| source.contains(word)) {
+    let words = ["WeakReference", "Finalizer", "NativeFinalizer", "forceGC"];
+    if words.iter().any(|word| names_word(source, word)) {
         return true;
     }
     let directory = path.rsplit_once('/').map_or("", |(outer, _)| outer);
@@ -1078,6 +1079,13 @@ impl<'a> Judge<'a> {
                 }
             });
         };
+        let record = |case: &Case| {
+            // Tests of another package may catch it yet.
+            if case.caught.is_some() || !self.trial.shared.contains(&case.number) {
+                let results = self.trial.results;
+                results.record(&case.mutant.id, &self.verdict(case));
+            }
+        };
         let files = (0..self.files.len()).collect::<Vec<_>>();
         std::thread::scope(|scope| {
             let first = crate::threads::spawn_scoped(scope, || {
@@ -1090,10 +1098,8 @@ impl<'a> Judge<'a> {
                 self.decide(case)?;
                 // What is in doubt is known at the end.
                 let doubtful = case.caught.as_ref().is_some_and(|caught| caught.doubtful);
-                let open = case.caught.is_none() && self.trial.shared.contains(&case.number);
-                if !doubtful && !open && !self.shaky(case) {
-                    let results = self.trial.results;
-                    results.record(&case.mutant.id, &self.verdict(case));
+                if !doubtful && !self.shaky(case) {
+                    record(case);
                 }
                 Ok(())
             });
@@ -1114,7 +1120,9 @@ impl<'a> Judge<'a> {
         all(&unsettled, &|case| {
             let caught = case.caught.as_mut();
             caught.expect("it is not settled").confirmed = false;
-            self.settle(case)
+            self.settle(case)?;
+            record(case);
+            Ok(())
         });
         self.count(|counts| {
             counts.mutants_ms = (decided - begun).as_millis() as u64;
@@ -1960,7 +1968,8 @@ mod tests {
         });
         assert_eq!(said.verdicts, ["1 killed by a/y: no"]);
         assert_eq!((said.counts.confirmed, said.counts.taken_back), (1, 0));
-        assert_eq!(said.early.len(), 1);
+        // The last word on it is the last that is written.
+        assert_eq!(said.early, ["m1", "m1"]);
     }
 
     /// Where the first catch does not hold, another test may catch it.
@@ -2002,7 +2011,7 @@ mod tests {
         // It has to hold in new processes.
         let said = judged(of(Some(0)));
         assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
-        assert!(said.early.is_empty());
+        assert_eq!(said.early, ["m1"]);
         assert!(said.counts.in_new_processes > 0);
         // It does not, and nothing else catches it.
         let mut not = of(None);
@@ -2045,9 +2054,10 @@ mod tests {
             let mut world = world(|ask| (ask.mutant == 1).then(|| Ok(failed(0))));
             world.files[0].1 = source;
             world.others = others.to_vec();
-            judged(world).early.is_empty()
+            judged(world).counts.in_new_processes > 0
         };
         assert!(collects(&[], "WeakReference(a);"));
+        assert!(!collects(&[], "a(useWeakReference: true);"));
         let imports = "import 'b.dart';\nimport broken;\nimport 'c\nimport 'package:a/a.dart';\nexport \"c.txt\";\nvoid f() {}\n";
         assert!(!collects(
             &[("test/b.dart", "part 'a_test.dart';\n")],

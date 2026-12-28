@@ -19,6 +19,7 @@ use crate::dart_instrumenter::{
     part_of, range, unparenthesized, within,
 };
 use crate::mutant_list::{CandidateMutant, ListedMutants, MutantOperator, MutantsFile};
+use crate::source_manifest::names_word;
 
 /// Dart's name in a mutant list.
 pub const DART: &str = "dart";
@@ -47,7 +48,8 @@ const LOGGERS: &[&str] = &["log", "logger", "_log", "_logger", "Logger"];
 const LABELS: &[&str] = &["debugLabel", "debugName", "debugOwner"];
 /// What is told of the garbage collector's work, so that a test of it can
 /// come out either way.
-const COLLECTED: &[&str] = &["WeakReference", "Finalizer", "NativeFinalizer"];
+const FINALIZERS: &[&str] = &["Finalizer", "NativeFinalizer"];
+const WEAK: &str = "WeakReference";
 
 /// One change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,13 +74,37 @@ pub(crate) struct DartMutant {
     pub own: bool,
 }
 
+/// What is written for the runtime, at a place or around a range.
+#[derive(Debug)]
+struct Note {
+    at: usize,
+    /// Where the other end is of what is around a range.
+    other: usize,
+    /// Whether it comes before what else begins there.
+    closes: bool,
+    text: &'static str,
+}
+
+impl Note {
+    fn range(&self) -> Range {
+        (self.at.min(self.other), self.at.max(self.other))
+    }
+
+    /// Whether it is written with what is inside of `outer`, and not around it.
+    fn inside(&self, outer: Range) -> bool {
+        let (from, to) = self.range();
+        if from == to {
+            return outer.0 < from && to < outer.1;
+        }
+        outer.0 <= from && to <= outer.1 && outer != (from, to)
+    }
+}
+
 /// A file's mutants, and what writing them into it needs.
 #[derive(Debug, Default)]
 pub(crate) struct DartFileMutants {
     pub mutants: Vec<DartMutant>,
-    /// What is written for the runtime: where, whether it closes something
-    /// that ends there, and the text.
-    notes: Vec<(usize, bool, &'static str)>,
+    notes: Vec<Note>,
     import: Option<usize>,
     pub part: bool,
 }
@@ -132,7 +158,10 @@ pub(crate) fn find(source: &str) -> Result<DartFileMutants, String> {
     found
         .mutants
         .sort_by_key(|mutant| (mutant.range.0, std::cmp::Reverse(mutant.range.1)));
-    found.notes.sort_by_key(|(at, closes, _)| (*at, !*closes));
+    // The outer ones open first, and close last.
+    found
+        .notes
+        .sort_by_key(|note| (note.at, !note.closes, std::cmp::Reverse(note.other)));
     Ok(found)
 }
 
@@ -673,35 +702,109 @@ impl<'s> Finder<'s> {
     /// by its count, which no busy machine changes.
     fn count(&mut self, condition: Option<Node>, body: Option<Node>) {
         let literal = |node: &Node| matches!(unparenthesized(*node).kind(), "true" | "false");
-        let notes = &mut self.found.notes;
         if let Some(condition) = condition.filter(|condition| !literal(condition)) {
-            notes.push((condition.start_byte(), false, "(_$s.t()?("));
-            notes.push((condition.end_byte(), true, "):_$s.n)"));
+            self.around(condition, "(_$s.t()?(", "):_$s.n)");
         } else if let Some(body) = body {
             if body.kind() == "block" {
-                notes.push((body.start_byte() + 1, true, "_$s.t();"));
+                self.first_in(body, "_$s.t();");
             } else {
-                notes.push((body.start_byte(), false, "{_$s.t();"));
-                notes.push((body.end_byte(), true, "}"));
+                self.around(body, "{_$s.t();", "}");
             }
         }
     }
 
-    /// Notes where a function asks what the garbage collector did.
+    /// Notes what is written before and after a node.
+    fn around(&mut self, node: Node, before: &'static str, after: &'static str) {
+        let (from, to) = range(node);
+        self.found.notes.push(Note {
+            at: from,
+            other: to,
+            closes: false,
+            text: before,
+        });
+        self.found.notes.push(Note {
+            at: to,
+            other: from,
+            closes: true,
+            text: after,
+        });
+    }
+
+    /// Notes what a block begins with.
+    fn first_in(&mut self, block: Node, text: &'static str) {
+        let at = block.start_byte() + 1;
+        self.found.notes.push(Note {
+            at,
+            other: at,
+            closes: true,
+            text,
+        });
+    }
+
+    /// Notes where a function asks what the garbage collector did: where it
+    /// does, as a function that every test runs may only do so for a few, or
+    /// else at its start.
     fn note_collected(&mut self, body: Node, block: bool) {
         let text = self.text(body);
-        let asks = COLLECTED.iter().any(|name| text.contains(name))
-            || text.contains(".target") && self.source.contains(COLLECTED[0]);
-        if !asks {
+        let made = names_word(text, WEAK);
+        let asks = made || text.contains(".target") && names_word(self.source, WEAK);
+        let finalizes = FINALIZERS.iter().any(|name| names_word(text, name));
+        if !asks && !finalizes {
             return;
         }
-        let notes = &mut self.found.notes;
-        if block {
-            notes.push((body.start_byte() + 1, true, "_$s.w();"));
-        } else {
-            notes.push((body.start_byte(), false, "(_$s.w()?("));
-            notes.push((body.end_byte(), true, "):_$s.n)"));
+        match self.asked(body, made).filter(|_| !finalizes) {
+            Some((asked, made)) => {
+                asked
+                    .into_iter()
+                    .for_each(|of| self.around(of, "_$s.g(", ")"));
+                made.into_iter()
+                    .for_each(|statement| self.around(statement, "{_$s.w();", "}"));
+            }
+            None if block => self.first_in(body, "_$s.w();"),
+            None => self.around(body, "(_$s.w()?(", "):_$s.n)"),
         }
+    }
+
+    /// Of what a function's own code asks for a `target`, and the statements
+    /// that make weak references, if it has any. None where one is anything
+    /// else.
+    fn asked<'t>(&self, body: Node<'t>, makes: bool) -> Option<(Vec<Node<'t>>, Vec<Node<'t>>)> {
+        let own = |node: &Node| {
+            // Each of those has its own notes.
+            !matches!(node.kind(), "function_body" | "function_expression_body")
+        };
+        let mut asked = Vec::new();
+        let mut made = Vec::<Node>::new();
+        for node in within(body, own).filter(|node| children(*node).is_empty()) {
+            match self.text(node) {
+                // A variable of that name, unless a pattern makes it.
+                "target" if !makes && !self.source[..node.start_byte()].ends_with('.') => {}
+                "target" => {
+                    let member = node.parent()?;
+                    let of = field(member, "object").filter(|of| *of != node)?;
+                    // What a `?.` before it leaves out, it leaves out with all
+                    // that follows, and a type or a library is no value.
+                    let said = self.text(of);
+                    let last = said.rsplit('.').next().unwrap_or(said);
+                    let named = last.trim_start_matches('_').starts_with(char::is_uppercase)
+                        || self.source.contains(&format!(" as {said}"));
+                    if said.contains('?') || said == "super" || named {
+                        return None;
+                    }
+                    asked.push(of);
+                }
+                WEAK => {
+                    let mut above = std::iter::successors(Some(node), |node| node.parent())
+                        .take_while(|above| *above != body);
+                    let statement = above.find(|above| above.kind() == "expression_statement")?;
+                    if !made.contains(&statement) {
+                        made.push(statement);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some((asked, made))
     }
 
     fn replace(
@@ -965,7 +1068,7 @@ const CLOSE: char = '\u{FDD2}';
 
 struct Writer<'a> {
     source: &'a str,
-    notes: &'a [(usize, bool, &'static str)],
+    notes: &'a [Note],
     sites: Vec<Placed<'a>>,
     next: usize,
     own: Option<usize>,
@@ -977,25 +1080,24 @@ impl Writer<'_> {
     fn slice(&self, (from, to): Range, edits: &[(Range, String)], whole: bool) -> String {
         let mut written = String::with_capacity((to - from) * 2);
         let mut at = from;
+        let first = self.notes.partition_point(|note| note.at < from);
+        let last = self.notes.partition_point(|note| note.at <= to);
+        let all = edits;
+        let ours = |note: &&Note| {
+            let before = all.partition_point(|((start, _), _)| *start <= note.range().0);
+            let edit = before.checked_sub(1).map(|edit| all[edit].0);
+            (whole || note.inside((from, to))) && !edit.is_some_and(|edit| note.inside(edit))
+        };
+        let mut notes = self.notes[first..last].iter().filter(ours).peekable();
         let mut edits = edits.iter().peekable();
-        let first = self
-            .notes
-            .partition_point(|(place, _, _)| if whole { *place < from } else { *place <= from });
-        let last = self
-            .notes
-            .partition_point(|(place, _, _)| if whole { *place <= to } else { *place < to });
-        let mut notes = self.notes[first..last.max(first)].iter().peekable();
         loop {
             let edit = edits.peek().map(|((start, _), _)| *start);
             match (notes.peek(), edit) {
-                (Some((place, _, text)), edit) if edit.is_none_or(|edit| *place <= edit) => {
+                (Some(note), edit) if edit.is_none_or(|edit| note.at <= edit) => {
+                    written.push_str(&self.source[at..note.at]);
+                    written.push_str(note.text);
+                    at = note.at;
                     notes.next();
-                    // Inside a range that was replaced.
-                    if *place >= at {
-                        written.push_str(&self.source[at..*place]);
-                        written.push_str(text);
-                        at = *place;
-                    }
                 }
                 (_, Some(_)) => {
                     // Edits never overlap: one inside another is in its text.
@@ -1446,11 +1548,46 @@ mod tests {
             ),
             (
                 "WeakReference? r; f() { r.target; }",
-                "WeakReference? r; f() {_$s.w(); r.target; }",
+                "WeakReference? r; f() { _$s.g(r).target; }",
             ),
             ("f() => r.target;", "f() => r.target;"),
+            ("f() => useWeakReference;", "f() => useWeakReference;"),
+            // Only where it does, which few tests may come to.
+            (
+                "WeakReference? r; get a => r != null && r!.target != null ? r!.target : target;",
+                "WeakReference? r; get a => (1?((r == null)):(r != null)) && (2?((r!.target == null)):(_$s.g(r!).target != null)) ? _$s.g(r!).target : target;",
+            ),
+            (
+                "WeakReference? r; f() { if (a) r = WeakReference(b.c()); g(() => r.target.d); }",
+                "WeakReference? r; f() { if ((1?((!(a))):(a))) {_$s.w();r = WeakReference(b.c());} if(!(2)){g(() => _$s.g(r).target.d);} }",
+            ),
+            // At the start where that cannot be written.
+            (
+                "WeakReference? r; f() { r?.a.target; }",
+                "WeakReference? r; f() {_$s.w(); r?.a.target; }",
+            ),
+            (
+                "WeakReference? r; f() { Target.target; }",
+                "WeakReference? r; f() {_$s.w(); Target.target; }",
+            ),
+            (
+                "import 'a' as a; WeakReference? r; f() => a.target;",
+                "import 'a' as a; WeakReference? r; f() => (_$s.w()?(a.target):_$s.n);",
+            ),
+            (
+                "f(a) { if (a case WeakReference(:final target)) b; }",
+                "f(a) {_$s.w(); if (a case WeakReference(:final target)) b; }",
+            ),
+            (
+                "f() { WeakReference? a = b; }",
+                "f() {_$s.w(); WeakReference? a = b; }",
+            ),
         ] {
-            assert_eq!(counted(source), noted);
+            let written = (1..3).fold(counted(source), |text, number| {
+                let on = format!("_$s.identical(_$s.m,{number})&&_$s.r()");
+                text.replace(&on, &number.to_string())
+            });
+            assert_eq!(written, noted);
         }
         // A constant is one no more where a part of it changes.
         assert_eq!(

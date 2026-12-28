@@ -308,7 +308,15 @@ impl Mutated {
                 return blamed;
             }
         }
-        let there = placed.iter().filter(stands);
+        // A statement of several lines may be refused below the switch that
+        // changed what its first ones are of: `(a ?? b)\n.map(…)\n.toSet()`.
+        let begins = |placed: &&Placed| line_of(placed.mutant.range.0);
+        let standing = placed
+            .iter()
+            .filter(|placed| matches!(placed.place, Place::Here | Place::Body));
+        let nearest = standing.clone().map(|placed| begins(&placed));
+        let nearest = nearest.filter(|begins| *begins <= line).max();
+        let there = standing.filter(|placed| Some(begins(placed)) == nearest);
         there.map(|placed| (placed.number, true)).collect()
     }
 }
@@ -1305,6 +1313,18 @@ mod tests {
         let mut above = self::mutated("final a = !b;\nf() {\n  return [!c];\n}\n");
         let moved = [(Place::Own, 0), (Place::Here, 0)];
         assert_eq!(refused(&mut above, "final a"), moved);
+        // Nor of one above it that is followed by others: `(a ?? b)` is the
+        // start of what the compiler refuses two lines below.
+        let mut of_lines = self::mutated(
+            "final a = !b;\nfinal c = (d ?? e)\n    .map(f)\n    .toSet();\nfinal g = !h;\n",
+        );
+        let moved = refused(&mut of_lines, ".toSet()");
+        assert_eq!(moved.first(), Some(&(Place::Here, 0)));
+        assert_eq!(moved.last(), Some(&(Place::Here, 0)));
+        assert!(
+            moved[1..moved.len() - 1].iter().all(|at| *at == (own, 0)),
+            "{moved:?}"
+        );
         // A file with no mutants says nothing.
         let problem = Problem {
             file: "b.dart".into(),
