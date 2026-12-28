@@ -10,7 +10,11 @@ jobs:
         with: { dotnet-version: "10.0.x" }
       - run: |
           for i in $(seq 1 40); do curl -sf https://api.nuget.org/v3-flatcontainer/supercov/index.json && break; sleep 30; done
-          mkdir app && cd app && git init -q . && dotnet new xunit
+          mkdir app && cd app && git init -q .
+          dotnet new classlib -o Lib && dotnet new xunit -o Lib.Tests && dotnet add Lib.Tests reference Lib
+          echo 'namespace Lib; public static class Calc { public static int Add(int a, int b) => a + b; public static int Sub(int a, int b) => a - b; }' > Lib/Class1.cs
+          echo 'using Xunit; public class CalcTests { [Fact] public void Adds() => Assert.Equal(3, Lib.Calc.Add(1, 2)); }' > Lib.Tests/UnitTest1.cs
+          dotnet new sln -n App && dotnet sln add Lib Lib.Tests
           dotnet tool install --global supercov
           export PATH="$PATH:$HOME/.dotnet/tools"
           supercov -- dotnet test
