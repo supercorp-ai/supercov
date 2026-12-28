@@ -341,6 +341,8 @@ const projects = {
     setup: 'npm install --no-audit --no-fund && sudo sysctl -q -w net.ipv4.tcp_max_tw_buckets=0',
     test: 'npm test',
   },
+  // What a JVM project's setup downloads and compiles is there for every first
+  // run; what it compiled is cleaned away, since Supercov's copy has none of it.
   'jvm-gson': {
     edit: 'gson/src/main/java/com/google/gson/internal/Primitives.java',
     // Surefire's `argLine` in its POM replaces the one JaCoCo sets, so its
@@ -349,7 +351,7 @@ const projects = {
     nativeReport: 'gson/target/site/jacoco/jacoco.csv',
     native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.16:report -pl gson',
     repo: 'https://github.com/google/gson', ref: 'gson-parent-2.11.0',
-    setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson',
+    setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson && mvn -q -B clean -pl gson',
     test: 'mvn -q -B test -pl gson',
   },
   'jvm-commons-cli': {
@@ -357,7 +359,7 @@ const projects = {
     // Its parent POM runs JaCoCo in the test phase: plain skips it.
     native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Dcommons.jacoco.version=0.8.16 test org.jacoco:jacoco-maven-plugin:0.8.16:report',
     repo: 'https://github.com/apache/commons-cli', ref: 'rel/commons-cli-1.9.0',
-    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install',
+    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install && mvn -q -B clean',
     test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
   },
 
@@ -567,14 +569,14 @@ const projects = {
     nativeSetup: "sed -i 's|<argLine>-Xss640k</argLine>|<argLine>@{argLine} -Xss640k</argLine>|' pom.xml && grep -q '@{argLine}' pom.xml",
     native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.16:report',
     repo: 'https://github.com/jhy/jsoup', ref: 'jsoup-1.18.3',
-    setup: 'mvn -q -B test',
+    setup: 'mvn -q -B test && mvn -q -B clean',
     test: 'mvn -q -B test',
   },
   'jvm-commons-csv': {
     edit: 'src/main/java/org/apache/commons/csv/Constants.java',
     native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Dcommons.jacoco.version=0.8.16 test org.jacoco:jacoco-maven-plugin:0.8.16:report',
     repo: 'https://github.com/apache/commons-csv', ref: 'rel/commons-csv-1.12.0',
-    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip -Dmaven.javadoc.skip install',
+    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip -Dmaven.javadoc.skip install && mvn -q -B clean',
     test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
   },
   // Kotlin, built by Gradle, which runs no unchanged test unless its results
@@ -584,7 +586,7 @@ const projects = {
     native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'jacoco-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:jacocoTestReport`,
     nativeReport: 'kotlinpoet/build/reports/jacoco/test/jacocoTestReport.csv',
     repo: 'https://github.com/square/kotlinpoet', ref: '1.14.2',
-    setup: './gradlew -q :kotlinpoet:test',
+    setup: './gradlew -q :kotlinpoet:test && ./gradlew -q clean',
     test: './gradlew -q :kotlinpoet:cleanTest :kotlinpoet:test',
   },
 };
