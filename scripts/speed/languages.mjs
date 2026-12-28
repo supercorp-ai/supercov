@@ -632,9 +632,9 @@ another('js-ufo', 'istanbul', {
 });
 another('js-commander-jest', 'v8', { native: 'npx jest --coverage --coverageProvider=v8 --coverageReporters=text' });
 // SimpleCov as it is without being asked for branches.
-const lines = { nativeSetup: simplecov.replace(' { enable_coverage :branch }', '') };
-another('ruby-rack', 'lines', lines);
-another('ruby-liquid', 'lines', lines);
+const linesOnly = { nativeSetup: simplecov.replace(' { enable_coverage :branch }', '') };
+another('ruby-rack', 'lines', linesOnly);
+another('ruby-liquid', 'lines', linesOnly);
 
 // The workflow asks which projects there are.
 if (process.argv[2] === '--projects') {
