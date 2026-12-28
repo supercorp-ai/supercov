@@ -11,13 +11,12 @@ jobs:
       matrix:
         p:
           - LuckyPennySoftware/MediatR|v15.0.0|test/MediatR.Tests/MediatR.Tests.csproj|net10.0|src/MediatR/Mediator.cs
-          - morelinq/MoreLINQ|v4.4.0|MoreLinq.Test/MoreLinq.Test.csproj|net9.0|MoreLinq/MoreEnumerable.cs
-          - FluentValidation/FluentValidation|12.2.0|src/FluentValidation.Tests/FluentValidation.Tests.csproj|net9.0|src/FluentValidation/Internal/MessageFormatter.cs
+          - ardalis/GuardClauses|v6.0.0|test/GuardClauses.UnitTests/GuardClauses.UnitTests.csproj|net10.0|src/GuardClauses/Guard.cs
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with: { node-version: 24 }
       - uses: actions/setup-dotnet@v5
         with: { dotnet-version: "8.0.x\n9.0.x\n10.0.x" }
-      - run: npm i -g supercov@5.3.0
+      - run: npm i -g supercov@5.4.0
       - run: bash scratch/csharp-time.sh '${{ matrix.p }}'
