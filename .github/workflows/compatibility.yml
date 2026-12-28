@@ -10,9 +10,9 @@ jobs:
       fail-fast: false
       matrix:
         p:
-          - LuckyPennySoftware/MediatR|v15.0.0|test/MediatR.Tests/MediatR.Tests.csproj|net10.0
-          - morelinq/MoreLINQ|v4.4.0|MoreLinq.Test/MoreLinq.Test.csproj|net9.0
-          - FluentValidation/FluentValidation|12.2.0|src/FluentValidation.Tests/FluentValidation.Tests.csproj|net9.0
+          - LuckyPennySoftware/MediatR|v15.0.0|test/MediatR.Tests/MediatR.Tests.csproj|net10.0|src/MediatR/Mediator.cs
+          - morelinq/MoreLINQ|v4.4.0|MoreLinq.Test/MoreLinq.Test.csproj|net9.0|MoreLinq/MoreEnumerable.cs
+          - FluentValidation/FluentValidation|12.2.0|src/FluentValidation.Tests/FluentValidation.Tests.csproj|net9.0|src/FluentValidation/Internal/MessageFormatter.cs
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5

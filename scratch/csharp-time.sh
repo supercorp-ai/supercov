@@ -15,8 +15,11 @@ lap noreuse-norestore env MSBUILDDISABLENODEREUSE=1 dotnet build $p -f $fw --no-
 lap m1-norestore env MSBUILDDISABLENODEREUSE=1 dotnet build $p -f $fw -m:1 --no-restore
 done
 IN
-dotnet test $p -f $fw > /dev/null 2>&1; supercov -- dotnet test $p -f $fw > /dev/null 2>&1
-echo "== plain"; bash "$work/laps.sh" $p $fw | grep LAP | sort -k2,2 -s
-echo "== supercov"; supercov -- bash "$work/laps.sh" $p $fw 2>&1 | grep LAP | sort -k2,2 -s
-echo "== nodes"; supercov -- bash -c "MSBUILDDISABLENODEREUSE=1 dotnet build $p -f $fw -v:n -clp:PerformanceSummary" 2>&1 | tail -60
-nproc
+r() { local l=$1; shift; echo "// $RANDOM$RANDOM" >> $edit; local s=$(date +%s%N); "$@" > /dev/null 2>&1; echo "LAP $l $(( ($(date +%s%N)-s)/1000000 )) exit $?"; }
+u() { local l=$1; shift; local s=$(date +%s%N); "$@" > /dev/null 2>&1; echo "LAP $l $(( ($(date +%s%N)-s)/1000000 )) exit $?"; }
+c="dotnet test $p -f $fw"; one="$c -m:1 --no-restore"
+$c > /dev/null 2>&1; supercov -- $c > /dev/null 2>&1; supercov -- $one > /dev/null 2>&1
+for i in 1 2 3 4 5; do
+r edited-plain $c; r edited-supercov supercov -- $c; r edited-supercov-m1 supercov -- $c -m:1; r edited-supercov-m1-norestore supercov -- $one
+u warm-plain $c; supercov -- $c > /dev/null 2>&1; u warm-supercov supercov -- $c; u warm-supercov-m1 supercov -- $c -m:1; u warm-supercov-m1-norestore supercov -- $one
+done | sort -k2,2 -s
