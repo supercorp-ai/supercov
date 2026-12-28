@@ -369,17 +369,19 @@ impl<'s> Finder<'s> {
             return Vec::new();
         };
         let header = child(class, "const").is_some();
+        // An enum's constructors are constant whether they say so or not.
+        let enumerated = class.kind() == "enum_declaration";
         let constructs = |member: Node<'t>| {
-            child(member, "declaration")
-                .is_some_and(|said| child(said, "constant_constructor_signature").is_some())
+            child(member, "declaration").is_some_and(|said| {
+                child(said, "constant_constructor_signature").is_some()
+                    || enumerated && child(said, "constructor_signature").is_some()
+            })
         };
         let members = children(body)
             .into_iter()
             .filter(|member| member.kind() == "member_declaration")
             .collect::<Vec<_>>();
-        let constant = header
-            || class.kind() == "enum_declaration"
-            || members.iter().any(|member| constructs(*member));
+        let constant = header || enumerated || members.iter().any(|member| constructs(*member));
         members
             .into_iter()
             .map(|member| {
@@ -1233,6 +1235,13 @@ mod tests {
             (
                 "enum E { a(1 + 1); const E(this.v); final int v; } const k = 1 + 1; f() { assert(a > 1, 'x'); print(1); log('a'); }",
                 &[],
+            ),
+            (
+                "enum E { a(1); E(this.v) : w = v * 2; final int v, w; }",
+                &[
+                    "ArithmeticOperator `v * 2` > v / 2 or v ~/ 2 (own)",
+                    "NumberLiteral `2` > 3 (own)",
+                ],
             ),
             (
                 "class A { final int y = 3 * 2; const A(); } f({int b = 1 + 2, c = const [1]}) {}",
