@@ -239,7 +239,7 @@ const projects = {
     edit: 'lib/liquid/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake base_test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
+    repo: 'https://github.com/Shopify/liquid', ref: 'v5.6.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
   },
@@ -554,7 +554,7 @@ const projects = {
     edit: 'lib/i18n/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.14.6',
+    repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.15.2',
     // Its last test changes an array that is a hash's key, and fails in one
     // plain run of 200.
     setup: "sed -i '/^class I18nCustomInterpolationPatternTest/,$d' test/i18n/interpolate_test.rb && bundle config set --local path vendor/bundle && bundle install --quiet",
