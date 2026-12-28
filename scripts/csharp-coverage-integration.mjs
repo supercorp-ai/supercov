@@ -16,7 +16,7 @@
 import assert from 'node:assert/strict';
 import { cpSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const repository = resolve(import.meta.dirname, '..');
@@ -283,6 +283,9 @@ try {
   const [copy] = globSync('.supercov/workspaces/*/sample', { cwd: project }).map((path) => resolve(project, path));
   const built = written(copy);
   assert.notDeepEqual(Object.keys(built), []);
+  // Beside each build of the library's is Supercov's, though one did not find
+  // it by itself (Lib.csproj).
+  for (const library of Object.keys(built).filter((file) => basename(file) === 'Lib.dll')) assert.ok(join(dirname(library), 'Supercov.Runtime.dll') in built, library);
   assert.deepEqual(ended(measured(project, ['dotnet', 'test']).stdout), plain);
   assert.deepEqual(written(copy), built);
   assert.deepEqual(written(project), own);

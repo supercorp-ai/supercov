@@ -20,6 +20,27 @@
     <Exec Command="&quot;$(SUPERCOV_CSHARP_CLIENT)&quot; __csharp-library" EnvironmentVariables="SUPERCOV_CSHARP_ROSLYN=$([MSBuild]::Escape($(RoslynTargetsPath)))" />
   </Target>
 
+  <!--
+    Its place among the references is the last, whether the build found it itself or not: a build that finds them in another
+    order compiles again. It does not find one that another program holds open, as a scanner on Windows holds a file that was
+    just written. The project then had no library beside it, and was compiled again by the next run. The compiler waits until
+    it can be read, and so does what copies it.
+  -->
+  <Target Name="_SupercovReference" AfterTargets="ResolveAssemblyReferences" Condition="'$(_Supercov)' == 'true'">
+    <ItemGroup>
+      <_SupercovReference Include="@(ReferencePath)" Condition="'%(Filename)' == 'Supercov.Runtime'" />
+      <_SupercovCopied Include="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)' == 'Supercov.Runtime'" />
+    </ItemGroup>
+    <ItemGroup Condition="'@(_SupercovReference)' == ''">
+      <_SupercovReference Include="$(MSBuildThisFileDirectory)Supercov.Runtime.dll" CopyLocal="true" ReferenceSourceTarget="ResolveAssemblyReference" OriginalItemSpec="Supercov.Runtime" FusionName="Supercov.Runtime, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null" />
+      <ReferenceCopyLocalPaths Include="@(_SupercovReference)" Condition="'@(_SupercovCopied)' == ''" />
+    </ItemGroup>
+    <ItemGroup>
+      <ReferencePath Remove="@(_SupercovReference)" />
+      <ReferencePath Include="@(_SupercovReference)" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="_SupercovBeforeCompile" BeforeTargets="CoreCompile" Condition="'$(_Supercov)' == 'true'">
     <PropertyGroup>
       <_SupercovMap>$([MSBuild]::NormalizePath($(MSBuildProjectDirectory), $(IntermediateOutputPath), 'supercov.json'))</_SupercovMap>

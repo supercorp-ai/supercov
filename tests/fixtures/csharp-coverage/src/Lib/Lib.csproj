@@ -9,4 +9,11 @@
     <Compile Remove="Fourteen.cs" Condition="'$(TargetFramework)' != 'net10.0' and '$(TargetFramework)' != 'net11.0'" />
     <Compile Remove="Fifteen.cs" Condition="'$(TargetFramework)' != 'net11.0'" />
   </ItemGroup>
+  <!-- As a build that found Supercov's library held open by another program, and so did not find it. -->
+  <Target Name="HeldOpen" AfterTargets="ResolveAssemblyReferences" BeforeTargets="_SupercovReference" Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <ItemGroup>
+      <ReferencePath Remove="@(ReferencePath)" Condition="'%(Filename)' == 'Supercov.Runtime'" />
+      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)' == 'Supercov.Runtime'" />
+    </ItemGroup>
+  </Target>
 </Project>
