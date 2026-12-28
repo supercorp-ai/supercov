@@ -1917,8 +1917,6 @@ mod tests {
         }
     }
 
-    /// Only a manifest is one, whatever is beside it.
-    #[cfg(unix)]
     #[test]
     fn a_manifest_of_tools_version_4_can_be_given_settings() {
         let own = |language: &str| {
@@ -1962,6 +1960,8 @@ mod tests {
         }
     }
 
+    /// Only a manifest is one, whatever is beside it.
+    #[cfg(unix)]
     #[test]
     fn manifests_are_found_by_their_names() {
         let work = Work::new("manifests", "echo '{}'", "");
