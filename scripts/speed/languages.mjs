@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 
 // What shows that a native tool measured the run: covered code, in a report
 // the run wrote (`file`, removed before it) or in what it printed. A project
@@ -91,12 +91,16 @@ const cmake = ({ options = '', source, programs, ...rest }) => {
     gcc: {
       ...rest, test,
       setup: both(gcc, ''),
+      configure: `rm -r build && ${both(gcc, '')}`,
+      nativeConfigure: `rm -r build && ${both(gcc, '--coverage')}`,
       nativeSetup: `python3 -m venv .venv && .venv/bin/pip install -q gcovr==8.9 && rm -r build && ${both(gcc, '--coverage')}`,
       native: `find build -name '*.gcda' -delete && ${test} && .venv/bin/gcovr -r . --gcov-executable gcov-13 -j 4 --merge-mode-functions=separate ${filters} build`,
     },
     clang: {
       ...rest, test,
       setup: both(clang, ''),
+      configure: `rm -r build && ${both(clang, '')}`,
+      nativeConfigure: `rm -r build && ${both(clang, '-fprofile-instr-generate -fcoverage-mapping')}`,
       nativeSetup: `rm -r build && ${both(clang, '-fprofile-instr-generate -fcoverage-mapping')}`,
       native: `rm -rf profiles && LLVM_PROFILE_FILE="$PWD/profiles/%p-%m.profraw" ${test} && llvm-profdata-18 merge -sparse -o all.profdata profiles/*.profraw && llvm-cov-18 report -instr-profile=all.profdata $(find build -type f -executable -name '${programs}' -printf '-object %p ')`,
     },
@@ -747,20 +751,27 @@ const native = process.env.SPEED_NATIVE === '1' && project.native ? clone('nativ
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
+// A first run configures the build where one has to be configured: Supercov
+// does it for its own copy, inside its run, so the others' is timed too.
+const configured = (kind, dir, command) =>
+  kind === 'cold' && command ? shell(dir, command, `cold-configure-${basename(dir)}`).seconds : 0;
+
 function measure(variant, round, kind) {
   if (variant === 'plain') {
+    const before = configured(kind, plainDir, project.configure);
     const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
-    record({ project: name, variant, round, kind, seconds, status });
+    record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
   if (variant === 'native') {
     const report = reports[name.split('-')[0]];
     const file = report.file && join(native, project.nativeReport ?? report.file);
     if (file) rmSync(file, { force: true });
+    const before = configured(kind, native, project.nativeConfigure);
     const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
     const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
     assert.match(written, project.covered ?? report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
-    record({ project: name, variant, round, kind, seconds, status });
+    record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
   const binary = binaries.find(({ label }) => label === variant);
