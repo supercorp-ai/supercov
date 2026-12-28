@@ -1,5 +1,38 @@
 # Changelog
 
+## 5.4.0
+
+**Added**
+
+- **C#, Dart, C, C++ and Swift: assertion coverage.** `supercov runs latest assertions assess` now works in every language Supercov measures. It asks of each statement your tests ran whether one of them would fail if it were changed. How often the answers are right has not been measured for these languages yet.
+- **Install from your language's own registry:** `dotnet tool install --global supercov`, `dart pub add --dev supercov` and `mvn com.supercov:supercov-maven-plugin:test`.
+
+**Changed**
+
+- **Swift: runs start sooner.** `swift test` builds an edit and runs the tests in one go, SwiftPM no longer reads the package again on every run, and the part of Supercov that is compiled with your Swift takes about 2 seconds to build instead of 8 to 15.
+- **Swift on a Mac: the first run takes less time.** The tests no longer wait for XCTest and all of AppKit to compile, where the project itself does not use them: swift-log builds in 9.4 seconds instead of 13.8.
+- **Python: suites that run much code or many short tests take less time.** Conditions of several parts in an `if` or `while` are recorded without a call, and what a test ran is collected 3 to 5 times faster. Click's suite takes 1.24 seconds instead of 1.47, and Jinja's 2.28 instead of 2.51.
+- **Python: the first run of a file takes less time.** Adding the probes to it is about 1.5 times faster, and it is done again only when the file changes.
+- **C and C++: Supercov's own work around a run takes less time.** What there is to measure in a file is worked out again only if the file, or a macro of the project, changed, and recording what each test reached takes less.
+- **C#: runs of small projects take less time.** From the second run on, `dotnet test` of up to four projects, one of them tests, builds in one process, where MSBuild would start one for each core only for that run. After an edit of MoreLINQ a run takes 6.2 seconds instead of 8.0.
+- **Mutation testing of Dart and Flutter is much faster where tests are busy.** On args, whose tests time its parser, the whole pass takes 28 seconds instead of 171.
+- **PHP mutants that never end are given up sooner.** A test now has a time limit, ten seconds more than 20 times what it takes without the mutant, beside the limit on how often a loop may turn.
+- **The HTML report knows every language.** What it hands to a coding agent names the right command for PHP, C#, C, C++ and Swift projects, where it said `npx supercov`.
+- JavaScript: suites of many short tests take a little less time under Supercov.
+
+**Fixed**
+
+- **Rust: a module of a feature that is off (`#[cfg(feature = "extra")] mod extra;`) no longer keeps `supercov runs latest check` from judging a run.** Its code is out of the count, as a function of such a feature already was, and `supercov runs latest line` says that the build did not compile it.
+- **Rust: a module that only a test compiles, through `#[path = "../src/extra.rs"]`, is measured.** Its lines read as not covered although the tests ran them.
+- **Rust: the count of `vec![x; n]` is measured.** An `if` or another decision in it was left unmeasured, so `supercov runs latest check` could not judge such a run.
+- **Dart: an enum whose constructor is written without `const` compiles under Supercov.** Every test that imported one failed to load.
+- **Dart: one mutant that changes a type the compiler infers no longer keeps the others from being run.** On riverpod it kept all 1,386.
+- **Mutation testing of Dart ends where the code under test holds weak references.** On get_it the pass did not end within seven minutes, and now takes under two.
+- **Swift: packages with `swift-tools-version` 4.0 to 4.2 can be measured.** Their manifest was refused before.
+- **PHP programs that run with `ini_set` disabled end as they do without Supercov.**
+- C# on Windows: the first run of a project no longer fails where a virus scanner holds what Supercov has just written.
+- `quality`, `security` and `assertions` ask Jev again when a connection to it is lost, instead of leaving that file without a verdict, and name what went wrong when the second is lost too.
+
 ## 5.3.0
 
 **Added**

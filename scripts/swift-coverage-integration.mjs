@@ -244,6 +244,15 @@ try {
   assert.deepEqual(ended(mended), plain);
   assert.deepEqual(found(project), EXPECTED);
 
+  // An edit is built by the command itself, as without Supercov, where the
+  // compiler refused nothing of its file.
+  const program = resolve(project, 'Sources/shopctl/main.swift');
+  writeFileSync(program, `${readFileSync(program, 'utf8')}// Edited.\n`);
+  const edited = measured(project, ['swift', 'test']);
+  assert.doesNotMatch(edited.stderr, /building the copy/u);
+  assert.deepEqual(ended(edited), plain);
+  assert.deepEqual(found(project), EXPECTED);
+
   // A run that cannot be moved into the store says so, and none is published.
   const unpublished = run(binary, ['--', 'swift', 'test'], project, { SUPERCOV_TEST_FAULT: 'fs.rename#lifecycle.publish-run-with-fault.rename' });
   assert.notEqual(unpublished.status, 0, unpublished.stderr);

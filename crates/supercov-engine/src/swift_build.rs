@@ -12,8 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::{IsTerminal as _, PipeReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -415,6 +417,8 @@ pub(crate) struct Build<'a> {
     branches: bool,
     /// Whether to put the mutants in, and no probes.
     mutants: bool,
+    /// Whether the command may build what was edited.
+    leaves: bool,
 }
 
 /// A package that was built, for whoever runs its tests.
@@ -427,9 +431,30 @@ pub(crate) struct Built {
     /// Where the package is kept.
     pub(crate) place: PathBuf,
     pub(crate) package: Package,
+    /// Whether the command is to build it.
+    left: bool,
 }
 
 impl Package {
+    /// What a build now would be of.
+    fn state(&self) -> String {
+        let mut state = Sha256::new();
+        state.update(&self.described);
+        state.update(&self.around);
+        for source in self.files.values() {
+            state.update(&source.of);
+        }
+        for cases in self.cases.values() {
+            state.update(&cases.of);
+        }
+        short(state)
+    }
+
+    fn save(&self, place: &Path) -> Result<(), String> {
+        let state = serde_json::to_vec(self).expect("plain data serializes");
+        write(&place.join("state.json"), &state)
+    }
+
     /// What the compiler said of a mutant that it refused.
     pub(crate) fn said_of(&self, file: &str, mutant: &Mutant) -> Option<&str> {
         let refused = self.refused.get(file);
@@ -815,6 +840,11 @@ impl Build<'_> {
                 files.push((path.clone(), from, of));
             }
         }
+        // Where the compiler refused edits of a file before, it may again.
+        self.leaves &= !files.iter().any(|(path, ..)| {
+            let refused = self.package.refused.get(path);
+            refused.is_some_and(|refused| !refused.edits.is_empty())
+        });
         // Files that have gone, or are no longer measured.
         self.package.files.retain(|path, _| kept.contains(path));
         self.package.refused.retain(|path, _| kept.contains(path));
@@ -953,20 +983,6 @@ package.targets += [
             self.package.written.insert(manifest, written);
         }
         Ok(())
-    }
-
-    /// What a build now would be of.
-    fn state(&self) -> String {
-        let mut state = Sha256::new();
-        state.update(&self.package.described);
-        state.update(&self.package.around);
-        for source in self.package.files.values() {
-            state.update(&source.of);
-        }
-        for cases in self.package.cases.values() {
-            state.update(&cases.of);
-        }
-        short(state)
     }
 
     /// The command that builds all that the user's own is about to.
@@ -1132,8 +1148,11 @@ package.targets += [
         self.rewrite(&rewriter)?;
         self.furnish()?;
         // Where nothing is new, the command's own build has nothing to refuse.
-        let is_built = self.state() == self.package.built;
-        let built = if is_built {
+        let is_built = self.package.state() == self.package.built;
+        // Little of an edit is ever refused, and the command builds what it
+        // tests in the time that a build of its own takes to start.
+        let left = !is_built && self.leaves && !self.package.built.is_empty();
+        let built = if is_built || left {
             Ok(Vec::new())
         } else {
             let what = if self.mutants {
@@ -1145,15 +1164,11 @@ package.targets += [
             self.build(&rewriter)?
         };
         self.package.built = match built {
-            Ok(_) => self.state(),
-            Err(_) => String::new(),
+            Ok(_) if !left => self.package.state(),
+            _ => String::new(),
         };
-        Ok((is_built, built))
-    }
-
-    fn save(&self) -> Result<(), String> {
-        let state = serde_json::to_vec(&self.package).expect("plain data serializes");
-        write(&self.place.join("state.json"), &state)
+        self.leaves = left;
+        Ok((is_built || left, built))
     }
 }
 
@@ -1289,7 +1304,15 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
             from: &from,
             environment: &environment,
             mutants: pass.is_some(),
+            // A build's progress is drawn on a terminal as it goes.
+            leaves: pass.is_none()
+                && ![
+                    std::io::stdout().is_terminal(),
+                    std::io::stderr().is_terminal(),
+                ]
+                .contains(&true),
         };
+        let given = arguments.clone();
         let ready = |arguments: &mut Vec<OsString>| {
             #[cfg(target_os = "macos")]
             if program == XCODE {
@@ -1303,6 +1326,9 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
             Ok(Some(Ok(built))) => {
                 if let Some(results) = pass.filter(|_| built.launch.tests) {
                     return crate::swift_judge::judge(built, &results, &arguments);
+                }
+                if built.left {
+                    return run.left(built, &arguments, &given);
                 }
             }
             Ok(Some(Err(said))) => {
@@ -1319,13 +1345,129 @@ pub fn stand_in(arguments: &[OsString]) -> i32 {
             }
         }
     }
-    let program = found(&environment, &program);
+    let (program, command) = command_of(&environment, &program, &arguments);
+    instead(command, &program)
+}
+
+/// The toolchain's own `program`, and how it is started.
+fn command_of(
+    environment: &[(OsString, OsString)],
+    program: &str,
+    arguments: &[OsString],
+) -> (PathBuf, Command) {
+    let program = found(environment, program);
     let mut command = Command::new(&program);
     command
-        .args(&arguments)
+        .args(arguments)
         .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)));
-    instead(command, &program)
+    (program, command)
+}
+
+/// What a command says, kept until it may be said: each part with whether it
+/// is of its errors.
+struct Held {
+    kept: Option<Vec<(bool, Vec<u8>)>>,
+    opens: Box<dyn Fn() -> bool + Send>,
+}
+
+impl Held {
+    fn pass(&mut self) {
+        for (errors, text) in self.kept.take().into_iter().flatten() {
+            Self::say(errors, &text);
+        }
+    }
+
+    fn passes(&mut self) -> bool {
+        if self.kept.is_some() && (self.opens)() {
+            self.pass();
+        }
+        self.kept.is_none()
+    }
+
+    fn hear(&mut self, errors: bool, text: &[u8]) {
+        match &mut self.kept {
+            Some(kept) => kept.push((errors, text.to_vec())),
+            None => Self::say(errors, text),
+        }
+        self.passes();
+    }
+
+    fn say(errors: bool, text: &[u8]) {
+        use std::io::Write as _;
+        let _ = match errors {
+            true => std::io::stderr().write_all(text),
+            false => {
+                let mut stdout = std::io::stdout();
+                stdout.write_all(text).and_then(|()| stdout.flush())
+            }
+        };
+    }
+}
+
+/// Whether what this process says and its errors go to one place, where lines
+/// are to keep their order.
+fn is_one_place() -> bool {
+    use crate::process_supervision::{one_place, own_handle};
+    let handles = own_handle(&std::io::stdout()).zip(own_handle(&std::io::stderr()));
+    handles.is_some_and(|(stdout, stderr)| one_place(&stdout, &stderr))
+}
+
+/// Has `command` say all it says into pipes, one if `together`: each with
+/// whether it is of its errors.
+fn piped(command: &mut Command, together: bool) -> std::io::Result<Vec<(bool, PipeReader)>> {
+    let pipe = || crate::fault::io("swift-build-pipe", std::io::ErrorKind::Other, std::io::pipe);
+    pipe().and_then(|(errors, to)| {
+        let mut heard = vec![(true, errors)];
+        let stdout = if together {
+            to.try_clone()
+        } else {
+            pipe().map(|(said, to)| {
+                heard.push((false, said));
+                to
+            })
+        };
+        stdout.map(|stdout| {
+            command.stdout(stdout).stderr(to);
+            heard
+        })
+    })
+}
+
+/// Starts `command`, waits for it, and says what it says from when `opens`
+/// says so. Without pipes it says all of it itself.
+fn held(
+    mut command: Command,
+    program: &Path,
+    together: bool,
+    opens: impl Fn() -> bool + Send + 'static,
+) -> (i32, Arc<Mutex<Held>>) {
+    let held = Arc::new(Mutex::new(Held {
+        kept: Some(Vec::new()),
+        opens: Box::new(opens),
+    }));
+    let pipes = piped(&mut command, together).unwrap_or_default();
+    let heard = pipes.into_iter().map(|(errors, mut from)| {
+        let (held, (done, ended)) = (held.clone(), std::sync::mpsc::channel());
+        crate::threads::background(move || {
+            use std::io::Read as _;
+            let mut text = vec![0; 1 << 16];
+            while let Ok(count @ 1..) = from.read(&mut text) {
+                let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+                held.hear(errors, &text[..count]);
+            }
+            let _ = done.send(());
+        });
+        ended
+    });
+    let heard = heard.collect::<Vec<_>>();
+    let code = waited(command, program);
+    // A process that the tests left behind may hold a pipe open.
+    let grace = crate::process_supervision::RELAY_GRACE;
+    for ended in heard {
+        let _ = ended.recv_timeout(grace);
+    }
+    (code, held)
 }
 
 /// Says what a build said, where its program would have.
@@ -1350,7 +1492,13 @@ fn instead(mut command: Command, program: &Path) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn instead(mut command: Command, program: &Path) -> i32 {
+fn instead(command: Command, program: &Path) -> i32 {
+    waited(command, program)
+}
+
+/// Starts `command` and waits for it.
+fn waited(mut command: Command, program: &Path) -> i32 {
+    // fault-site: swift-build.waited
     match command.launch_status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
@@ -1367,6 +1515,8 @@ pub(crate) struct Run<'a> {
     pub(crate) from: &'a Path,
     environment: &'a [(OsString, OsString)],
     mutants: bool,
+    /// Whether the command may build what was edited.
+    leaves: bool,
 }
 
 /// `None` where a command is about nothing that is measured, and what the
@@ -1396,12 +1546,16 @@ impl Run<'_> {
         let place = place_of(self.copy, &local);
         let output = launch.scratch_in(&directory, self.from);
         let events = launch.events.clone();
-        let (is_built, built) = match self.build(launch, place, directory, output)? {
+        let skips = words.iter().any(|word| word == "--skip-build");
+        let run = Run {
+            leaves: self.leaves && launch.tests && !skips,
+            ..*self
+        };
+        let (is_built, built) = match run.build(launch, place, directory, output)? {
             Ok(built) => built,
             Err(said) => return Ok(Some(Err(said))),
         };
         if built.launch.tests {
-            let skips = words.iter().any(|word| word == "--skip-build");
             if !is_built && !skips {
                 arguments.insert(1, "--skip-build".into());
             }
@@ -1428,6 +1582,60 @@ impl Run<'_> {
         Ok(Some(Ok(built)))
     }
 
+    /// Has the command, `swift` with `ready`, build the package that was left
+    /// to it, and run its tests. Where the compiler refuses an edit, the
+    /// package is built without it and the command, which was given
+    /// `arguments`, is run again. Returns what it exits with.
+    fn left(&self, mut built: Built, ready: &[OsString], arguments: &[OsString]) -> i32 {
+        let evidence = evidence_in(&built.place);
+        let recorded = move || {
+            let mut count = 0;
+            files_below(&evidence, &mut |file| {
+                count += usize::from(file.extension().is_some_and(|ending| ending == "hits"));
+            });
+            count
+        };
+        let before = recorded();
+        let (program, command) = command_of(self.environment, "swift", ready);
+        // What the compiler says of the copy's code is not of the project's.
+        let (code, said) = held(command, &program, is_one_place(), move || {
+            recorded() > before
+        });
+        let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+        // Tests that ran were built.
+        if said.passes() {
+            built.package.built = built.package.state();
+            // What is not noted is built again.
+            let _ = built.package.save(&built.place);
+            return code;
+        }
+        // It was asked for something else than tests.
+        if code == 0 {
+            said.pass();
+            return code;
+        }
+        let run = Run {
+            leaves: false,
+            ..*self
+        };
+        let mut again = arguments.to_vec();
+        match run.ready(&mut again) {
+            Ok(Some(Ok(_))) => {
+                let (program, command) = command_of(self.environment, "swift", &again);
+                waited(command, &program)
+            }
+            // What the compiler says of the project's own code, if that is it.
+            why => {
+                let why = why.map(|built| built.and_then(Result::err).unwrap_or_default());
+                say(
+                    "swift",
+                    &why.unwrap_or_else(|why| format!("[supercov] {why}\n").into_bytes()),
+                );
+                code
+            }
+        }
+    }
+
     /// Readies what `launch` is about, kept in `place`, and builds it: whether
     /// it was built already.
     pub(crate) fn build(
@@ -1452,10 +1660,13 @@ impl Run<'_> {
             directory,
             branches: std::env::var_os(LINES_VARIABLE).is_none(),
             mutants: self.mutants,
+            leaves: self.leaves,
         };
         #[cfg(target_os = "macos")]
         {
             build.package.is_project = launch.project.is_some();
+            // Only `swift test` builds an edit itself (`left`).
+            build.leaves &= launch.project.is_none();
         }
         build.package.directory = build.local(&build.directory).unwrap_or_default();
         if self.mutants {
@@ -1471,10 +1682,11 @@ impl Run<'_> {
             .map_err(|error| failed(&build.place, error))?;
         let done = build.all().and_then(|done| {
             build.package.took += started.elapsed().as_millis() as u64;
-            build.save().map(|()| done)
+            build.package.save(&build.place).map(|()| done)
         });
         let program = build.build_command().0;
         let (is_built, said) = done.inspect_err(|_| build.undo())?;
+        let left = build.leaves;
         let Build { place, package, .. } = build;
         Ok(said.map(|said| {
             say(program, &said);
@@ -1485,6 +1697,7 @@ impl Run<'_> {
                 from: self.from.to_owned(),
                 place,
                 package,
+                left,
             };
             (is_built, built)
         }))
@@ -1721,6 +1934,7 @@ mod tests {
             package,
             branches: true,
             mutants: false,
+            leaves: false,
         };
         let mut errors = BTreeMap::new();
         let mut blamed = |places: &[(usize, usize)]| {
@@ -1864,6 +2078,7 @@ mod tests {
                 package,
                 branches: true,
                 mutants: false,
+                leaves: false,
             }
         }
     }
@@ -2206,6 +2421,7 @@ mod tests {
                 from,
                 environment: &environment,
                 mutants: false,
+                leaves: false,
             };
             let ready = run.ready(&mut words);
             ready.map(|built| (built.is_some(), words))
@@ -2234,5 +2450,120 @@ mod tests {
         fs::remove_dir_all(&evidence).unwrap();
         fs::write(&evidence, "").unwrap();
         assert!(readied(&inside, "test").is_err());
+    }
+
+    /// After an edit the command builds the package itself, and is told not to
+    /// where it did not get to its tests.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_is_built_by_the_command_itself() {
+        let work = Work::new(
+            "edit",
+            "case \"$1\" in package) echo '{}'; exit;; esac\ncase \"$*\" in *--skip-build*) skips=' built';; esac\necho \"$1$skips\" >> \"$HERE/did\"\n[ \"$1\" = test ] || exec test ! -e \"$HERE/refused\"\n[ -z \"$skips\" ] || exit 4\n[ ! -e \"$HERE/spoiled\" ] || { at=$(cat \"$HERE/spoiled\"); rm -r \"$at\"; touch \"$at\"; }\n[ ! -e \"$HERE/runs\" ] || touch \"$(cat \"$HERE/runs\")/$$.hits\"\nexit $(cat \"$HERE/ends\")",
+            "echo '{}'",
+        );
+        let here = &work.root;
+        let mut environment = work.toolchain.environment.clone();
+        environment.push(("HERE".into(), here.into()));
+        write(&here.join("Package.swift"), b"").unwrap();
+        let place = place_of(here, "");
+        let run = Run {
+            home: here,
+            copy: here,
+            from: here,
+            environment: &environment,
+            mutants: false,
+            leaves: true,
+        };
+        let did = || fs::read_to_string(here.join("did")).unwrap();
+        // What was edited, how the command ends, and with what the tests left.
+        let edited = |name: &str, ends: &str| {
+            write(&here.join(name), b"").unwrap();
+            fs::write(here.join("ends"), ends).unwrap();
+            let _ = fs::remove_file(here.join("did"));
+            let given = [OsString::from("test")];
+            let mut ready = given.to_vec();
+            let built = run.ready(&mut ready).unwrap().unwrap().unwrap();
+            built.left.then(|| run.left(built, &ready, &given))
+        };
+        let built = || {
+            let state = fs::read(place.join("state.json")).unwrap();
+            let state = serde_json::from_slice::<Package>(&state).unwrap();
+            !state.built.is_empty()
+        };
+        // Never built, it is built first.
+        assert_eq!(edited("Sources/a.swift", "0"), None);
+        assert_eq!(did(), "build\n");
+        fs::write(here.join("runs"), evidence_in(&place).display().to_string()).unwrap();
+        for ends in ["0", "3"] {
+            let name = format!("Sources/b{ends}.swift");
+            assert_eq!(edited(&name, ends), Some(ends.parse().unwrap()));
+            assert_eq!(did(), "test\n");
+            assert!(built());
+        }
+        // Nothing ran: it was not asked for tests, or was not built.
+        fs::remove_file(here.join("runs")).unwrap();
+        assert_eq!(edited("Sources/c.swift", "0"), Some(0));
+        assert!(!built());
+        assert_eq!(edited("Sources/d.swift", "0"), None);
+        assert!(built());
+        assert_eq!(edited("Sources/e.swift", "5"), Some(4));
+        assert_eq!(did(), "test\nbuild\ntest built\n");
+        assert!(built());
+        fs::write(here.join("refused"), "").unwrap();
+        assert_eq!(edited("Sources/f.swift", "5"), Some(5));
+        assert!(!built());
+        // Nor can it be readied again where nothing is to be recorded in.
+        fs::remove_file(here.join("refused")).unwrap();
+        assert_eq!(edited("Sources/g.swift", "0"), None);
+        let evidence = evidence_in(&place).display().to_string();
+        fs::write(here.join("spoiled"), evidence).unwrap();
+        assert_eq!(edited("Sources/h.swift", "5"), Some(5));
+        assert_eq!(did(), "test\n");
+    }
+
+    /// What a command says is kept, in its order, until it may be said.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_says_is_held_until_it_may_be_said() {
+        let program = Path::new("sh");
+        let kept = |together, opens| {
+            let mut command = Command::new(program);
+            command.args(["-c", "echo one; echo two >&2; exit 3"]);
+            let (code, held) = held(command, program, together, move || opens);
+            assert_eq!(code, 3);
+            let mut kept = held.lock().unwrap().kept.take()?;
+            kept.sort();
+            let texts = kept.iter().map(|(errors, text)| (*errors, &**text));
+            let texts = texts.map(|(errors, text)| (errors, String::from_utf8_lossy(text)));
+            Some(
+                texts
+                    .map(|(errors, text)| format!("{errors} {text}"))
+                    .collect::<String>(),
+            )
+        };
+        let apart = "false one\ntrue two\n";
+        assert_eq!(kept(false, false).as_deref(), Some(apart));
+        let one = kept(true, false).unwrap().replace("true ", "");
+        assert_eq!(one, "one\ntwo\n");
+        assert_eq!(kept(false, true), None);
+        // Without a pipe nothing is held.
+        let fault = "swift-build-pipe";
+        let none = crate::fault::during(fault, || kept(false, false));
+        assert_eq!(none.as_deref(), Some(""));
+    }
+
+    /// One that a signal ends, and one that is not there.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_waited_for_says_what_it_exits_with() {
+        let program = Path::new("sh");
+        for (does, code) in [("exit 3", 3), ("kill -9 $$", 1)] {
+            let mut command = Command::new(program);
+            command.args(["-c", does]);
+            assert_eq!(waited(command, program), code);
+        }
+        let program = Path::new("/nowhere/swift");
+        assert_eq!(waited(Command::new(program), program), 127);
     }
 }

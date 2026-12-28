@@ -1,1 +1,0 @@
-- **The HTML report knows every language.** What it hands to a coding agent names the right command for PHP, C#, C, C++ and Swift projects too, where it said `npx supercov`, and the mutation page calls these languages by their names.

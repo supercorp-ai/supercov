@@ -266,12 +266,17 @@ fn planned(
             },
         }
     });
+    let test = if crate::csharp_mutants::was_small(copy) {
+        crate::csharp_command::in_one_process(root, &request.command)
+    } else {
+        request.command.clone()
+    };
     ExecutionPlan {
         preparation: preparation.collect(),
         test: ExecutionPhase {
             name: "test".into(),
             kind: PhaseKind::Test,
-            command: command(&request.command),
+            command: command(&test),
         },
     }
 }

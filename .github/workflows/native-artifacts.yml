@@ -51,6 +51,7 @@ permissions:
 # (the cancelled job kept no log) and the job's limit ended it; a restore
 # that stalls retries for up to ten minutes a segment by default.
 env:
+  CARGO_NET_RETRY: "10"
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
@@ -58,7 +59,8 @@ jobs:
     if: inputs.build-targets
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # An Intel Mac takes 30 minutes, and a slow one was stopped at 45.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(inputs.matrix-json) }}
