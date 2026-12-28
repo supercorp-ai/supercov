@@ -19,7 +19,5 @@ jobs:
           chmod +x bin/supercov; nproc; swift --version
           git clone -q --depth 1 -b 1.18.0 https://github.com/apple/swift-log a
           (cd a && swift package resolve)
-          for i in 1 2; do
-            cp -R a p$i; echo "== native $i"; python3 scripts/scratch/psb.py p$i swift test --enable-code-coverage
-            cp -R a s$i; echo "== supercov $i"; python3 scripts/scratch/psb.py s$i $PWD/bin/supercov -- swift test
-          done
+          cp -R a s1; (cd s1; $PWD/../bin/supercov -- swift test | tail -2)
+          bash scripts/scratch/variants.sh
