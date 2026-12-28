@@ -95,6 +95,32 @@ pub fn cpp_coverage_model() -> CoverageModelDeclaration {
     }
 }
 
+/// The numbers that were reached. A process writes them in order, a list for
+/// each test, so they stay lists, and what is put to one is sorted into it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Reached(Vec<u32>);
+
+impl Reached {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, u32> {
+        self.0.iter()
+    }
+}
+
+impl Extend<u32> for Reached {
+    fn extend<I: IntoIterator<Item = u32>>(&mut self, more: I) {
+        let before = self.0.len();
+        self.0.extend(more);
+        if self.0.len() > before && !self.0.is_sorted_by(|one, next| one < next) {
+            self.0.sort_unstable();
+            self.0.dedup();
+        }
+    }
+}
+
 /// A test a framework told of.
 #[derive(Debug, Default)]
 struct Test {
@@ -104,7 +130,7 @@ struct Test {
     status: String,
     began: u64,
     ended: u64,
-    reached: BTreeSet<u32>,
+    reached: Reached,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -130,7 +156,7 @@ pub(crate) struct Process {
     exit: Option<i32>,
     framework: usize,
     tests: Vec<Test>,
-    rest: BTreeSet<u32>,
+    rest: Reached,
     /// The file its `main` is in.
     file: Option<String>,
     /// What it takes to run it again, where the run says so: its environment,
@@ -329,8 +355,8 @@ pub(crate) fn read_processes(directory: &Path) -> Result<Vec<Process>, String> {
 /// Every number any of `processes` wrote.
 pub(crate) fn everything(processes: &[Process]) -> BTreeSet<u32> {
     let tests = processes.iter().flat_map(|process| &process.tests);
-    let tests = tests.flat_map(|test| &test.reached);
-    let rest = processes.iter().flat_map(|process| &process.rest);
+    let tests = tests.flat_map(|test| test.reached.iter());
+    let rest = processes.iter().flat_map(|process| process.rest.iter());
     // Most tests reach much of what others do, so each number is marked first.
     let mut pages = BTreeMap::<u32, Vec<bool>>::new();
     // What follows a number is most often in the same page.
@@ -581,13 +607,13 @@ struct Entry {
     setup: bool,
     status: String,
     milliseconds: Option<u64>,
-    reached: BTreeSet<u32>,
+    reached: Reached,
 }
 
 impl Entry {
     /// Another time it ran, or another process of it.
     fn again(&mut self, other: Self) {
-        self.reached.extend(other.reached);
+        self.reached.extend(other.reached.0);
         if ended(&other.status) > ended(&self.status) {
             self.status = other.status;
         }
@@ -801,8 +827,8 @@ pub(crate) fn credit(
             continue;
         };
         let child = std::mem::take(&mut processes[index]);
-        let reached = child.tests.into_iter().flat_map(|test| test.reached);
-        let reached = reached.chain(child.rest);
+        let reached = child.tests.into_iter().flat_map(|test| test.reached.0);
+        let reached = reached.chain(child.rest.0);
         let parent = &mut processes[parent];
         let mut tests = parent.tests.iter_mut();
         let during = tests.find(|test| test.began <= child.began && child.began <= test.ended);
@@ -1017,7 +1043,10 @@ fn written(
     let proven = reached
         .clone()
         .filter_map(|number| measured.proven.get(number));
-    let probes = proven.flatten().map(|probe| (*probe, ARM_TAKEN)).collect();
+    // A map is made fastest of what is in order.
+    let mut proven = proven.flatten().copied().collect::<Vec<_>>();
+    proven.sort_unstable();
+    let probes = proven.into_iter().map(|probe| (probe, ARM_TAKEN)).collect();
     let ways = reached.filter_map(|number| measured.ways.get(number));
     let vectors = ways.map(|&(decision, key)| PackedVector { decision, key });
     let vectors = vectors.collect();
@@ -1056,6 +1085,16 @@ pub(crate) fn name_kinds(results: &mut [RawTestResult]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_reached_twice_or_out_of_order_is_kept_once_in_order() {
+        let mut reached = Reached::default();
+        reached.extend([2, 5]);
+        reached.extend([5, 9]);
+        reached.extend([1, 9]);
+        reached.extend([]);
+        assert_eq!(reached, Reached(vec![1, 2, 5, 9]));
+    }
 
     fn record(kind: u32, framework: u32, at: u64, name: &str, numbers: &[u32]) -> Vec<u8> {
         let mut head = vec![kind, name.len() as u32, numbers.len() as u32, framework];
@@ -1416,7 +1455,7 @@ mod tests {
         assert_eq!(read.ancestors[0].words, ["sh", "x"]);
         assert_eq!(read.ancestors[0].directory, Path::new("/w"));
         assert_eq!(read.environment, ["A=b"]);
-        assert_eq!(read.tests[0].reached, BTreeSet::from([4]));
+        assert_eq!(read.tests[0].reached, Reached(vec![4]));
         name_kinds(&mut []);
         assert_eq!(changes(&[], &[]), Vec::<String>::new());
     }
@@ -1641,12 +1680,12 @@ mod tests {
     #[test]
     fn every_number_of_every_test_and_of_none_is_there_once() {
         let test = |reached: &[u32]| Test {
-            reached: reached.iter().copied().collect(),
+            reached: Reached(reached.to_vec()),
             ..Test::default()
         };
         let process = |tests: Vec<Test>, rest: &[u32]| Process {
             tests,
-            rest: rest.iter().copied().collect(),
+            rest: Reached(rest.to_vec()),
             ..Process::default()
         };
         let processes = [
