@@ -115,6 +115,10 @@ def _exits(body: list, make_hit, k: int) -> None:
     walk(body, 0)
 
 
+# What gives a function's own locals, or runs code that sees them.
+_LOCALS = frozenset(("locals", "vars", "dir", "eval", "exec"))
+
+
 class _Inserter(ast.NodeTransformer):
     """Insert probes into every statement list of a tree.
 
@@ -133,6 +137,10 @@ class _Inserter(ast.NodeTransformer):
         # Tests of `if` and `while` statements whose outcome their branches
         # record: the expression is left as the program wrote it.
         self.branch_tests: set[int] = set()
+        # Decisions whose vector the function being visited keeps in a local:
+        # its name, by the decision. `None` outside a function, where a local
+        # would be a name of the module's or the class's.
+        self.vectors: dict[int, str] | None = None
         # (limitation id, reason, obligation id): what this file's probes
         # cannot observe, for the runtime to declare.
         self.limitations: list = []
@@ -167,6 +175,8 @@ class _Inserter(ast.NodeTransformer):
         leaf = self.probes.leaves.get(span)
         if leaf is not None:
             d, index, inverted = leaf
+            if self.vectors and d in self.vectors:
+                return self._condition(node, d, index, inverted)
             # A decision used as a value hands back its operands, so its
             # probes return what they were given rather than its truth.
             probe = "condition_value_probe" if d in self._values else "condition_probe"
@@ -176,7 +186,7 @@ class _Inserter(ast.NodeTransformer):
                 node,
             )
         d = self.probes.decisions.get(span)
-        if d is not None:
+        if d is not None and not (self.vectors and d in self.vectors):
             probe = "decision_value_probe" if d in self._values else "decision_probe"
             node = self._call(probe, [ast.Constant(value=d), node], node)
         slot = None if branch_test else self.probes.singles.get(span)
@@ -184,6 +194,26 @@ class _Inserter(ast.NodeTransformer):
             # `d1(slot, test)`: the truth as written is the whole vector.
             node = self._call("single_probe", [ast.Constant(value=slot), node], node)
         return node
+
+    def _condition(self, node: ast.expr, d: int, index: int, inverted: bool) -> ast.expr:
+        """One condition of a decision kept in a local, which holds the byte
+        of what was evaluated so far: `(m := m + T) if node else not (m := m + F)`,
+        true where `node` is. The local is never 0: a region has bytes before it.
+        The first condition starts it again, whatever left the last evaluation."""
+        name = self.vectors[d]  # type: ignore[index]
+
+        def seen(truth: bool) -> ast.expr:
+            digit = 2 if truth != inverted else 1
+            value: ast.expr = ast.Constant(value=2 * digit * 3**index)
+            if index == 0:
+                value = ast.Constant(value=self.probes.regions[d] + value.value)  # type: ignore[attr-defined]
+            else:
+                value = ast.BinOp(left=ast.Name(id=name, ctx=ast.Load()), op=ast.Add(), right=value)
+            kept = ast.NamedExpr(target=ast.Name(id=name, ctx=ast.Store()), value=value)
+            return _at(kept if truth else ast.UnaryOp(op=ast.Not(), operand=kept), node.lineno, node.col_offset)
+
+        self.inserted += 1
+        return ast.copy_location(ast.IfExp(test=node, body=seen(True), orelse=seen(False)), node)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
         # A BoolOp inside a decision's tree is observed through its leaves;
@@ -272,7 +302,7 @@ class _Inserter(ast.NodeTransformer):
         test = node.test  # type: ignore[attr-defined]
         slot = self.probes.singles.get(self._span(test))
         if slot is None:
-            return self.generic_visit(node)
+            return self._vector_branches(node)
         self.branch_tests.add(id(test))
         try:
             node = self.generic_visit(node)
@@ -289,6 +319,33 @@ class _Inserter(ast.NodeTransformer):
         orelse = node.orelse  # type: ignore[attr-defined]
         if when_false is None or not orelse or getattr(orelse[0], "_scv_k", None) != when_false:
             orelse.insert(0, self._hit(slot, test.lineno, test.col_offset))
+        return node
+
+    def _vector_branches(self, node: ast.AST) -> ast.AST:
+        """An `if` or `while` of several conditions, in a function: each adds
+        its digit to a local, and the branch taken stores the vector's byte.
+        The bytes are those of the calls that record a decision elsewhere."""
+        test = node.test  # type: ignore[attr-defined]
+        d = self.probes.decisions.get(self._span(test))
+        start = self.probes.regions.get(d)  # type: ignore[arg-type]
+        # A mutant's probe takes the span of what it wraps.
+        if self.vectors is None or start is None or self.probes.mutant_probes:
+            return self.generic_visit(node)
+        name = self.vectors[d] = f"{self.hits}_m{start}"  # type: ignore[index]
+        node = self.generic_visit(node)
+        del self.vectors[d]  # type: ignore[arg-type]
+
+        def store(outcome: int, anchor: ast.AST) -> ast.stmt:
+            hit = self._hit(outcome, anchor.lineno, anchor.col_offset)  # type: ignore[attr-defined]
+            del hit._scv_k  # type: ignore[attr-defined]
+            index: ast.expr = ast.Name(id=name, ctx=ast.Load())
+            if outcome:
+                index = ast.BinOp(left=index, op=ast.Add(), right=ast.Constant(value=1))
+            hit.targets[0].slice = index  # type: ignore[attr-defined]
+            return _at(hit, anchor.lineno, anchor.col_offset)  # type: ignore[attr-defined]
+
+        node.body.insert(0, store(1, node.body[0]))  # type: ignore[attr-defined]
+        node.orelse.insert(0, store(0, test))  # type: ignore[attr-defined]
         return node
 
     visit_If = _branches
@@ -487,7 +544,12 @@ class _Inserter(ast.NodeTransformer):
 
     def _function(self, node: ast.AST) -> ast.AST:
         k = self.probes.functions.get(_key(node))  # type: ignore[arg-type]
+        outer = self.vectors
+        # One that looks at its own locals is to find the program's alone.
+        looks = any(isinstance(inner, ast.Name) and inner.id in _LOCALS for inner in ast.walk(node))
+        self.vectors = None if looks else {}
         node = self.generic_visit(node)
+        self.vectors = outer
         if k is not None:
             body = node.body  # type: ignore[attr-defined]
             first = body[0]
@@ -499,6 +561,12 @@ class _Inserter(ast.NodeTransformer):
             head = self.probes.entry_heads.get(k)
             if head is None or getattr(anchor, "_scv_k", None) != head:
                 body.insert(position, self._hit(k, anchor.lineno, anchor.col_offset))
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        outer, self.vectors = self.vectors, None
+        node = self.generic_visit(node)  # type: ignore[assignment]
+        self.vectors = outer
         return node
 
     visit_FunctionDef = _function

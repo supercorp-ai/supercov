@@ -1665,6 +1665,8 @@ impl Run<'_> {
         #[cfg(target_os = "macos")]
         {
             build.package.is_project = launch.project.is_some();
+            // Only `swift test` builds an edit itself (`left`).
+            build.leaves &= launch.project.is_none();
         }
         build.package.directory = build.local(&build.directory).unwrap_or_default();
         if self.mutants {

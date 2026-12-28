@@ -10,6 +10,7 @@
 **Changed**
 
 - **Swift: runs start sooner.** `swift test` builds an edit and runs the tests in one go, SwiftPM no longer reads the package again on every run, and the part of Supercov that is compiled with your Swift takes about 2 seconds to build instead of 8 to 15.
+- **Python: suites that run much code or many short tests take less time.** Conditions of several parts in an `if` or `while` are recorded without a call, and what a test ran is collected 3 to 5 times faster. Click's suite takes 1.24 seconds instead of 1.47, and Jinja's 2.28 instead of 2.51.
 - **C and C++: Supercov's own work around a run takes less time.** What there is to measure in a file is worked out again only if the file, or a macro of the project, changed, and recording what each test reached takes less.
 - **C#: runs of small projects take less time.** From the second run on, `dotnet test` of up to four projects, one of them tests, builds in one process, where MSBuild would start one for each core only for that run. After an edit of MoreLINQ a run takes 6.2 seconds instead of 8.0.
 - **Mutation testing of Dart and Flutter is much faster where tests are busy.** On args, whose tests time its parser, the whole pass takes 28 seconds instead of 171.
@@ -20,6 +21,7 @@
 **Fixed**
 
 - **Rust: a module of a feature that is off (`#[cfg(feature = "extra")] mod extra;`) no longer keeps `supercov runs latest check` from judging a run.** Its code is out of the count, as a function of such a feature already was, and `supercov runs latest line` says that the build did not compile it.
+- **Rust: a module that only a test compiles, through `#[path = "../src/extra.rs"]`, is measured.** Its lines read as not covered although the tests ran them.
 - **Rust: the count of `vec![x; n]` is measured.** An `if` or another decision in it was left unmeasured, so `supercov runs latest check` could not judge such a run.
 - **Dart: an enum whose constructor is written without `const` compiles under Supercov.** Every test that imported one failed to load.
 - **Dart: one mutant that changes a type the compiler infers no longer keeps the others from being run.** On riverpod it kept all 1,386.
