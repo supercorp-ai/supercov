@@ -110,6 +110,97 @@ pub(crate) fn write_runtime(directory: &Path) -> Result<(), String> {
         })
 }
 
+/// What the last run's interpreters made of the runtime and the plan --
+/// bytecode and an index -- for the next one, which makes them again only
+/// where those changed. A run has its own links to these files: one beside
+/// it that keeps others takes nothing from it. Python and the index name
+/// what they were made of by its size and the time it was written, which a
+/// link keeps, so files of two runs that end together are not mixed up.
+struct Kept(PathBuf);
+
+impl Kept {
+    fn of(root: &Path) -> Self {
+        Self(root.join(".supercov/cache/python/last-run"))
+    }
+
+    /// `contents` at `path`: the last run's file where it is the same.
+    fn place(&self, name: &str, path: &Path, contents: &[u8]) -> Result<bool, String> {
+        let linked = fs::hard_link(self.0.join(name), path).is_ok();
+        if linked && fs::read(path).is_ok_and(|kept| kept == contents) {
+            return Ok(true);
+        }
+        if linked {
+            // Written in place it would change the last run's file.
+            fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        // fault-site: python-run.kept.place.write
+        fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(false)
+    }
+
+    /// The runtime, and whether it is the last run's.
+    fn place_runtime(&self, directory: &Path) -> Result<bool, String> {
+        // fault-site: python-run.kept.place-runtime.create-dir-all
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        let mut files = embedded_runtime_files().into_iter();
+        let same = files.try_fold(true, |same, (name, contents)| {
+            let kept = self.place(&format!("runtime/{name}"), &directory.join(name), contents);
+            kept.map(|kept| same & kept)
+        })?;
+        if same {
+            link_made(&self.0.join(BYTECODE), &directory.join("__pycache__"));
+        }
+        Ok(same)
+    }
+
+    /// The plan, and whether it is the last run's.
+    fn place_plan(&self, directory: &Path, plan: &[u8]) -> Result<bool, String> {
+        let same = self.place(PLAN, &directory.join(PLAN), plan)?;
+        if same {
+            link_made(&self.0, directory);
+        }
+        Ok(same)
+    }
+
+    /// Keeps what this run's interpreters made, in place of what is there
+    /// unless that is of the `same` runtime and plan.
+    fn keep(&self, directory: &Path, same: bool) {
+        if !same {
+            let _ = fs::remove_dir_all(&self.0);
+            let runtime = embedded_runtime_files().map(|(name, _)| format!("runtime/{name}"));
+            let _ = fs::create_dir_all(self.0.join("runtime"));
+            for name in runtime.iter().map(String::as_str).chain([PLAN]) {
+                let _ = fs::hard_link(directory.join(name), self.0.join(name));
+            }
+        }
+        link_made(directory, &self.0);
+        link_made(&directory.join(BYTECODE), &self.0.join(BYTECODE));
+    }
+}
+
+const PLAN: &str = "plan.json";
+const BYTECODE: &str = "runtime/__pycache__";
+
+/// Links the bytecode and the plan's indexes in one directory into another.
+/// One written halfway, or there already, stays where it is: whoever misses
+/// it makes it again.
+fn link_made(from: &Path, to: &Path) {
+    let names = fs::read_dir(from).into_iter().flatten().flatten();
+    let names = names.map(|entry| entry.file_name());
+    let made = names.filter(|name| {
+        let name = name.to_string_lossy();
+        name.ends_with(".pyc") || name.starts_with("plan.json.") && !name.ends_with(".tmp")
+    });
+    let made = made.collect::<Vec<_>>();
+    if !made.is_empty() {
+        let _ = fs::create_dir_all(to);
+    }
+    for name in made {
+        let _ = fs::hard_link(from.join(&name), to.join(&name));
+    }
+}
+
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
     // fault-site: python-run.copy-tree.read-dir
     for entry in fs::read_dir(source).map_err(|error| format!("{}: {error}", source.display()))? {
@@ -246,25 +337,24 @@ pub fn current_python_integrity(
 /// such a line marks where its test's assertion phase begins. Sorted and
 /// deduplicated: a line with two assertions is one line to arm.
 fn assertion_sites(files: &crate::source_manifest::Files) -> BTreeMap<String, Vec<usize>> {
-    let mut sites = BTreeMap::<String, Vec<usize>>::new();
-    files
-        .iter()
-        .filter(|(file, _)| file.ends_with(".py"))
-        .for_each(|(file, text)| {
-            let Ok(starts) = assertion_starts(text) else {
-                return;
-            };
-            let lines = sites.entry(file.clone()).or_default();
-            lines.extend(
-                starts
-                    .into_iter()
-                    .map(|start| text[..start].bytes().filter(|b| *b == b'\n').count() + 1),
-            );
-            lines.sort_unstable();
-            lines.dedup();
+    let files = files.iter().filter(|(file, _)| file.ends_with(".py"));
+    let files = files.collect::<Vec<_>>();
+    let sites = crate::threads::parallel_deep(&files, |(file, text)| {
+        let mut starts = assertion_starts(text).unwrap_or_default();
+        starts.sort_unstable();
+        let (mut line, mut counted) = (1, 0);
+        let lines = starts.into_iter().map(|start| {
+            let between = &text.as_bytes()[counted..start];
+            line += between.iter().filter(|byte| **byte == b'\n').count();
+            counted = start;
+            line
         });
-    sites.retain(|_, lines| !lines.is_empty());
-    sites
+        let mut lines = lines.collect::<Vec<_>>();
+        lines.dedup();
+        ((*file).clone(), lines)
+    });
+    let sites = sites.into_iter();
+    sites.filter(|(_, lines)| !lines.is_empty()).collect()
 }
 
 /// The byte offset of every `assert` statement and `assert*` method call.
@@ -332,7 +422,7 @@ fn list_probed_mutants(
     plan: &mut crate::python_instrumenter::PythonProbePlan,
 ) -> crate::mutant_list::MutantsFile {
     let files = plan.files.keys().cloned().collect::<Vec<_>>();
-    let probed = crate::threads::parallel_map(&files, |file| {
+    let probed = crate::threads::parallel_deep(&files, |file| {
         let source = std::fs::read_to_string(root.join(file)).ok()?;
         crate::python_mutants::probed(file, &source).ok()
     });
@@ -401,8 +491,9 @@ fn run_direct_python_in(
         let python_directory = work_directory.join("python");
         let runtime_directory = python_directory.join("runtime");
         let evidence_directory = python_directory.join("evidence");
-        let plan_path = python_directory.join("plan.json");
-        write_runtime(&runtime_directory)?;
+        let plan_path = python_directory.join(PLAN);
+        let kept = Kept::of(&root);
+        let same_runtime = kept.place_runtime(&runtime_directory)?;
         let command = CommandSpec {
             program: request.command[0].clone().into(),
             arguments: request.command[1..].iter().map(OsString::from).collect(),
@@ -451,12 +542,8 @@ fn run_direct_python_in(
             .is_some_and(|value| matches!(value.trim(), "1" | "true"))
             .then(|| list_probed_mutants(&root, &mut plan));
         let plan = plan.for_measured_kinds(mutants.is_some());
-        // fault-site: python-run.run-direct-python-in.write
-        fs::write(
-            &plan_path,
-            serde_json::to_vec(&plan).expect("plain data serializes"),
-        )
-        .map_err(|error| format!("{}: {error}", plan_path.display()))?;
+        let plan = serde_json::to_vec(&plan).expect("plain data serializes");
+        let same_plan = kept.place_plan(&python_directory, &plan)?;
         let _ = writeln!(
             diagnostics,
             "[supercov] detected Python; measuring {} source file(s) in place through probes compiled at import",
@@ -567,6 +654,8 @@ fn run_direct_python_in(
             fs::create_dir_all(&debug_directory).map_err(|error| error.to_string())?;
             copy_tree(&python_directory, &debug_directory)?;
         }
+        kept.keep(&python_directory, same_runtime && same_plan);
+        // fault-site: python-run.run-direct-python-in.work-cleared
         remove_scratch_tree_deferred(&root, &python_directory)
             .map_err(|error| error.to_string())?;
         crate::lifecycle::sweep_trash_in_background(&root);
@@ -946,6 +1035,79 @@ pub(crate) fn uninterrupted(
 
 #[cfg(test)]
 mod tests {
+
+    /// A run takes what the last one's interpreters made of the same runtime
+    /// and plan, and nothing of others; what it is given is its own, so
+    /// neither run can change or remove the other's.
+    #[test]
+    fn a_run_takes_what_the_last_one_made_of_the_same_runtime_and_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let kept = Kept::of(root.path());
+        let run = |name: &str, plan: &[u8]| {
+            let directory = root.path().join(name);
+            let runtime = kept.place_runtime(&directory.join("runtime")).unwrap();
+            let plan = kept.place_plan(&directory, plan).unwrap();
+            (directory, runtime, plan)
+        };
+        let made = |directory: &Path| {
+            let bytecode = fs::read(directory.join(BYTECODE).join("a.pyc")).ok();
+            (bytecode, fs::read(directory.join("plan.json.index")).ok())
+        };
+        let (first, runtime, plan) = run("first", b"one");
+        assert_eq!((runtime, plan), (false, false));
+        assert_eq!(made(&first), (None, None));
+        fs::create_dir_all(first.join(BYTECODE)).unwrap();
+        for name in ["runtime/__pycache__/a.pyc", "runtime/__pycache__/b.pyc.1"] {
+            fs::write(first.join(name), "code").unwrap();
+        }
+        for name in ["plan.json.index", "plan.json.index.1-2.tmp"] {
+            fs::write(first.join(name), "index").unwrap();
+        }
+        kept.keep(&first, false);
+        fs::remove_dir_all(&first).unwrap();
+        let both = (Some(b"code".to_vec()), Some(b"index".to_vec()));
+
+        let (second, runtime, plan) = run("second", b"one");
+        assert_eq!((runtime, plan, made(&second)), (true, true, both.clone()));
+        assert!(!second.join("plan.json.index.1-2.tmp").exists());
+        assert!(!second.join(BYTECODE).join("b.pyc.1").exists());
+        kept.keep(&second, true);
+
+        // Another plan: the bytecode is taken, the index is not, and the
+        // last run's plan is as it was until this one ends.
+        let (third, runtime, plan) = run("third", b"two");
+        assert_eq!((runtime, plan), (true, false));
+        assert_eq!(made(&third), (both.0.clone(), None));
+        assert_eq!(fs::read(kept.0.join(PLAN)).unwrap(), b"one");
+        kept.keep(&third, false);
+        assert_eq!(fs::read(kept.0.join(PLAN)).unwrap(), b"two");
+        assert_eq!(made(&kept.0), (both.0, None));
+        assert_eq!(made(&second).1, both.1, "a run beside it keeps its own");
+
+        // A damaged file is written again, and never through the link.
+        let damaged = kept.0.join("runtime/supercov_probes.py");
+        fs::write(&damaged, "damaged").unwrap();
+        let (fourth, runtime, _) = run("fourth", b"two");
+        assert!(!runtime);
+        let written = fs::read(fourth.join("runtime/supercov_probes.py")).unwrap();
+        assert_ne!(written, b"damaged");
+        assert_eq!(fs::read(&damaged).unwrap(), b"damaged");
+        let refused = crate::fault::during("fs.remove_file", || {
+            kept.place_runtime(&root.path().join("fifth"))
+        });
+        assert!(refused.unwrap_err().contains("supercov_probes.py: "));
+        let refused = crate::fault::during("fs.create_dir_all", || {
+            kept.place_runtime(&root.path().join("sixth"))
+        });
+        assert!(refused.unwrap_err().contains("sixth: "));
+
+        // Where nothing can be kept, a run has what it writes itself.
+        fs::remove_dir_all(&kept.0).unwrap();
+        fs::write(&kept.0, "a file").unwrap();
+        kept.keep(&fourth, false);
+        assert_eq!(fs::read(&kept.0).unwrap(), b"a file");
+        assert!(!run("seventh", b"two").1);
+    }
 
     // The plan names each test file's assertion lines, so the runtime can
     // mark where a test's assertion phase begins from the line event that runs

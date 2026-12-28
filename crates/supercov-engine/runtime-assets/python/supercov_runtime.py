@@ -80,7 +80,6 @@ TRANSPORT_INITIAL_CAPACITY = 1024 * 1024
 TRANSPORT_MAP_AFTER_BYTES = 64 * 1024
 TRANSPORT_MAX_CAPACITY = 512 * 1024 * 1024
 TRANSPORT_MAX_RECORD_SIZE = 4 * 1024 * 1024
-MAX_OPEN_EVALUATIONS = 64
 # The slot layout every process of a run shares, written once beside the
 # evidence. A slot file names the layout in its header; a zeroed name marks
 # a slot its process closed, whose bytes the reader must not count.
@@ -100,6 +99,15 @@ _posixshmem = None if sys.platform == "darwin" else False
 # places and blocks to a record: under the transport's bound uncompressed.
 HARVEST_BLOCK = 1024
 HARVEST_CHUNK = 4096
+# A process's hits are written as they are until it has written this much:
+# compressing those of one test takes five times as long as all else that is
+# done to record them. The rest are compressed.
+HARVEST_PLAIN_BYTES = 32 * 1024 * 1024
+# What follows a slot this small's first set byte is recorded whole: one copy
+# is less work than finding the blocks that have some and copying each.
+HARVEST_WHOLE_BYTES = 16 * 1024
+# What aligns a transport's next frame, by how many bytes that takes.
+_PADDING = tuple(bytes(count) for count in range(8))
 
 _monitoring = getattr(sys, "monitoring", None)  # 3.12+: only the unprobed-module detector uses it
 
@@ -378,15 +386,25 @@ def _same(a, b) -> bool:
     return False
 
 
+class _Operand:
+    """What a standalone BoolOp's right operand gave."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
 class _Hits(mmap.mmap):
     """A slot: one small file mapped for the probes, handed to one context
     at a time.
 
     A subclass so it can carry its context, the evaluations in progress of
-    its multi-condition decisions, and the file it maps.
+    its multi-condition decisions, what was last recorded of it for that
+    context, and the file it maps.
     """
 
-    __slots__ = ("context", "states", "path", "descriptor", "shared")
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared")
 
 
 class _LazyHits:
@@ -487,6 +505,10 @@ class Runtime:
         # (context, site, outcome) a mutant's value probe recorded.
         self.seen_vectors: set = set()
         self._id_json: dict = {}
+        # What the records of one attempt's phases share, spelled once for the
+        # last attempt seen: whose it is, and the text.
+        self._phase_shared: tuple = (None, b"")
+        self._outcome_shared: tuple = (None, b"", b"")
         self.pytest_active = False
         self.reported_limitations: set = set()
         self.output_path = None
@@ -519,12 +541,11 @@ class Runtime:
         self.probe_ids = index.ids
         self.probe_decisions = index.decisions
         self.loaded_decisions: dict[int, _Decision] = {}
-        self.probe_boolops = index.boolop_groups
         self.regions = index.regions
         self.slot_header = supercov_probes.SLOT_HEADER
         self.slot_bytes = index.slot_bytes
-        # What a harvest stores over a block of a free slot.
-        self.slot_zeros = memoryview(bytes(HARVEST_BLOCK))
+        # What a harvest stores over what it copied of a free slot.
+        self.slot_zeros = memoryview(bytes(HARVEST_BLOCK if self.slot_bytes > HARVEST_WHOLE_BYTES else self.slot_bytes))
         self.slot_tag = bytes.fromhex(index.digest[:16])
         self.pow3 = [3**i for i in range(index.max_width + 1)]
         self.live_slots: list = []
@@ -534,10 +555,6 @@ class Runtime:
         # list holds: taken through the same code, so it is right whatever
         # the interpreter counts along the way.
         self.free_refs = self._holders([object()], 0)
-        # Open evaluations of standalone BoolOps by (context, group): stacks,
-        # because an operand can re-enter its own group through a recursive
-        # call before the outer evaluation has finished.
-        self.probe_open_boolops: dict = {}
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -677,43 +694,40 @@ class Runtime:
         )
 
     def _write_payload(self, payload: bytes) -> None:
-        if self.output is None:
+        output = self.output
+        if output is None:
             raise RuntimeError("Python evidence transport is not open")
-        if len(payload) > TRANSPORT_MAX_RECORD_SIZE:
-            self._drop_record()
-            return
-        end = self.output_cursor + TRANSPORT_RECORD_HEADER_SIZE + len(payload)
+        length = len(payload)
+        cursor = self.output_cursor
+        end = cursor + TRANSPORT_RECORD_HEADER_SIZE + length
         next_cursor = (end + 7) & ~7
-        if next_cursor > self.output_capacity and not self._grow_output(next_cursor):
+        if length > TRANSPORT_MAX_RECORD_SIZE or (
+            next_cursor > self.output_capacity and not self._grow_output(next_cursor)
+        ):
             self._drop_record()
             return
         output = self.output
-        if isinstance(output, _FileOutput) and not output.map_failed and next_cursor > TRANSPORT_MAP_AFTER_BYTES:
-            try:
-                self.output = mmap.mmap(self.output_descriptor, self.output_capacity, access=mmap.ACCESS_WRITE)
-                output = self.output
-            except (OSError, ValueError):
-                # Mapping is optional: keep writing valid evidence if the
-                # process cannot reserve another contiguous address range.
-                output.map_failed = True
-        cursor = self.output_cursor
-        if isinstance(output, _FileOutput):
-            frame = (
-                bytes(4) + len(payload).to_bytes(4, "little") + self._checksum(payload).to_bytes(4, "little") + bytes(4) + payload
-            )
-            output.write_at(cursor, frame + b"\0" * (next_cursor - end))
-            # Commit only after every byte was accepted by the kernel. A
-            # short write is retried; an interrupted frame remains uncommitted.
-            output.write_at(cursor, b"\x01")
-        else:
-            output[cursor + TRANSPORT_RECORD_HEADER_SIZE : end] = payload
-            if next_cursor > end:
-                output[end:next_cursor] = b"\0" * (next_cursor - end)
-            output[cursor + 4 : cursor + 12] = len(payload).to_bytes(4, "little") + self._checksum(payload).to_bytes(4, "little")
-            # The single-byte commit is deliberately last. A killed process can
-            # leave bytes in an uncommitted frame, which the Rust reader ignores;
-            # it cannot expose a committed record with a missing payload.
+        # All of the frame but its first byte, in one piece: its length and
+        # checksum, four bytes of nothing, the payload and what aligns the next.
+        frame = (length | self._checksum(payload) << 32).to_bytes(12, "little") + payload + _PADDING[next_cursor - end]
+        # The first byte commits it, and is deliberately last. A killed process
+        # can leave bytes in an uncommitted frame, which the Rust reader
+        # ignores; it cannot expose a committed record with a missing payload.
+        if type(output) is not _FileOutput:
+            output[cursor + 4 : next_cursor] = frame
             output[cursor] = 1
+        else:
+            if next_cursor > TRANSPORT_MAP_AFTER_BYTES and not output.map_failed:
+                try:
+                    self.output = mmap.mmap(self.output_descriptor, self.output_capacity, access=mmap.ACCESS_WRITE)
+                except (OSError, ValueError):
+                    # Mapping is optional: keep writing valid evidence if the
+                    # process cannot reserve another contiguous address range.
+                    output.map_failed = True
+            # Commit only after every byte was accepted by the kernel. A short
+            # write is retried; an interrupted frame remains uncommitted.
+            output.write_at(cursor, bytes(4) + frame)
+            output.write_at(cursor, b"\x01")
         self.output_cursor = next_cursor
 
     def _drop_record(self) -> None:
@@ -801,16 +815,19 @@ class Runtime:
                 }
                 self.identities[context] = stored
                 text = self._json_id
-                self._record_payload(
-                    b'{"at":%d,"ctx":%d,"phase":%s,"retry":%d,"t":"phase","test":%s,"worker":%s}'
-                    % (_now_ms(), context, text(stored["phase"]), stored["retry"], text(stored["test"]), text(stored["worker"]))
-                )
+                attempt = (stored["retry"], stored["test"], stored["worker"])
+                known, shared = self._phase_shared
+                if attempt != known:
+                    shared = b',"retry":%d,"t":"phase","test":%s,"worker":%s}' % (attempt[0], text(attempt[1]), text(attempt[2]))
+                    self._phase_shared = (attempt, shared)
+                self._record_payload(b'{"at":%d,"ctx":%d,"phase":%s%s' % (_now_ms(), context, text(stored["phase"]), shared))
             # Usually the last reference to the slot of the phase it leaves,
             # which is harvested and free again below.
             self.hits_var.set(self._new_hits(context))
             self._reclaim()
             self.context.set(context)
-            self._flush_values()
+            if self.pending_values:
+                self._flush_values()
             self.values.set(_ValueState(context) if context else self.background_values)
         return context
 
@@ -862,26 +879,26 @@ class Runtime:
         report falls back to deriving one from the identity.
         """
         text = self._json_id
-        self._record_payload(
-            b'{%s"outcome":%s,"phase":%s,"retry":%d,"runner":%s,"t":"outcome",%s"test":%s,"worker":%s,"xfail":%s}'
-            % (
-                b'"file":%s,' % text(file) if file else b"",
-                text(outcome),
-                text(phase),
+        attempt = (worker, test, retry, runner, file, tags)
+        known, head, tail = self._outcome_shared
+        if attempt != known:
+            head = b'{"file":%s,"outcome":' % text(file) if file else b'{"outcome":'
+            tail = b',"retry":%d,"runner":%s,"t":"outcome",%s"test":%s,"worker":%s,"xfail":' % (
                 int(retry),
                 text(runner),
                 b'"tags":[%s],' % b",".join(text(tag) for tag in tags) if tags else b"",
                 text(test),
                 text(worker),
-                b"true" if xfail else b"false",
             )
+            self._outcome_shared = (attempt, head, tail)
+        self._record_payload(
+            b"".join((head, text(outcome), b',"phase":', text(phase), tail, b"true}" if xfail else b"false}"))
         )
 
     # -- observation --------------------------------------------------------
 
     def _hit(self, context: int, obligation: str) -> None:
-        """A hit a probe cannot store: a standalone BoolOp's operands, and
-        what a wide decision's vector implies. Written at once, so it is
+        """A hit a probe cannot store: what a wide decision's vector implies. Written at once, so it is
         exactly as durable as a slot byte."""
         key = (context, obligation)
         if key in self.seen_hits:
@@ -1322,6 +1339,7 @@ class Runtime:
             )
             return self._sink(context)
         slot.context = context
+        slot.recorded = b""
         slot.states = [None] * len(self.probe_decisions)
         slot[0:8] = context.to_bytes(8, "little")
         self.live_slots.append(slot)
@@ -1375,13 +1393,14 @@ class Runtime:
         `free`: that nothing else holds, so that nothing stores into it here.
 
         A record is the slot's blocks with a set byte in them, each after its
-        place, compressed; the reader turns each byte into its obligation or
+        place, plain or compressed; the reader turns each byte into its obligation or
         vector through the layout, exactly as it reads a slot a killed
         process left behind. Every step is C's, and none is paid per hit.
 
-        A slot something holds keeps its bytes. They are recorded again when
-        it is free, for the same context, which says nothing new: clearing
-        them here could clear what another thread stored since the copy.
+        A slot something holds keeps its bytes: clearing them here could clear
+        what another thread stored since the copy. They are recorded again
+        when it is free, unless nothing was stored since: most tests end with
+        the assertion that had their slot recorded.
         """
         if STUB == "harvest":
             return
@@ -1389,6 +1408,25 @@ class Runtime:
         find = slot.find
         index = find(b"\x01", self.slot_header)
         if index == -1:
+            return
+        if len(slot) <= HARVEST_WHOLE_BYTES:
+            hits = slot[index:]
+            if free:
+                slot[index:] = self.slot_zeros[index:]
+            if hits != slot.recorded:
+                with self.lock:
+                    if not self.closed:
+                        self._ensure_process_output()
+                        context = slot.context.to_bytes(8, "little")
+                        place = index.to_bytes(4, "little")
+                        if self.output_cursor < HARVEST_PLAIN_BYTES:
+                            self._write_payload(b"\2" + context + place + hits)
+                        else:
+                            self._write_payload(b"\3" + context + zlib.compress(place + hits, 1))
+                        slot.recorded = hits
+            if TIMING:
+                _timing["harvest"][0] += 1
+                _timing["harvest"][1] += time.perf_counter() - began
             return
         parts: list = []
         while index != -1:
@@ -1400,11 +1438,16 @@ class Runtime:
             parts.append(block)
             index = find(b"\x01", stop)
         with self.lock:
-            if not self.closed:
+            hits = b"".join(parts)
+            if not self.closed and hits != slot.recorded:
                 self._ensure_process_output()
                 context = slot.context.to_bytes(8, "little")
-                for start in range(0, len(parts), HARVEST_CHUNK):
-                    self._write_payload(b"\0" + context + zlib.compress(b"".join(parts[start : start + HARVEST_CHUNK]), 1))
+                if self.output_cursor < HARVEST_PLAIN_BYTES and len(parts) <= HARVEST_CHUNK:
+                    self._write_payload(b"\1" + context + hits)
+                else:
+                    for start in range(0, len(parts), HARVEST_CHUNK):
+                        self._write_payload(b"\0" + context + zlib.compress(b"".join(parts[start : start + HARVEST_CHUNK]), 1))
+                slot.recorded = hits
         if TIMING:
             _timing["harvest"][0] += 1
             _timing["harvest"][1] += time.perf_counter() - began
@@ -1478,27 +1521,21 @@ class Runtime:
         self._decision_probe(d, value)
         return value
 
-    def _operand_probe(self, g: int, index: int, value):
-        """A standalone BoolOp's right operand was evaluated."""
-        key = (self.context.get(), g)
-        stack = self.probe_open_boolops.get(key)
-        if stack is None:
-            stack = self.probe_open_boolops[key] = []
-        if not stack or index <= stack[-1][-1]:
-            if len(stack) >= MAX_OPEN_EVALUATIONS:
-                del stack[0]
-            stack.append([0])
-        stack[-1].append(index)
-        return value
+    def _operand_probe(self, value):
+        """A right operand of a standalone BoolOp was evaluated: its value,
+        marked. The operator hands it on as it is, to `_boolop_probe`."""
+        return _Operand(value)
 
-    def _boolop_probe(self, g: int, value):
-        """A standalone BoolOp finished: operands not evaluated short-circuited."""
-        context = self.context.get()
-        stack = self.probe_open_boolops.get((context, g))
-        evaluated = set(stack.pop()) if stack else {0}
-        for logical in self.probe_boolops[g]:
-            operand = logical["operand"]
-            self._hit(context, logical["evaluated"] if operand in evaluated else logical["shortCircuit"])
+    def _boolop_probe(self, operands: tuple, value):
+        """A standalone BoolOp finished: a right operand whose mark did not
+        come out was short-circuited, and so were those after it."""
+        hits = self.hits_var.get()
+        for evaluated, short_circuited in operands:
+            if type(value) is _Operand:
+                value = value.value
+                hits[evaluated] = 1
+            else:
+                hits[short_circuited] = 1
         return value
 
     def _iter_probe(self, entered: int, zero: int, iterable):

@@ -266,15 +266,21 @@ fn prepare(
     };
     let mut plan_files = BTreeMap::<String, PythonFilePlan>::new();
     let mut unparseable = Vec::new();
-    for relative in &files.sources {
+    let sources = files.sources.iter().map(|relative| {
         let path = root.join(relative);
         // fault-site: python-project.prepare
         let source = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let Ok(source) = String::from_utf8(source) else {
-            unparseable.push((relative.clone(), "source is not valid UTF-8".to_owned()));
-            continue;
-        };
-        match build_python_obligations(relative, &source) {
+        Ok((relative, source))
+    });
+    let sources = sources.collect::<Result<Vec<_>, String>>()?;
+    let read = crate::threads::parallel_deep(&sources, |(relative, source)| {
+        let source =
+            std::str::from_utf8(source).map_err(|_| "source is not valid UTF-8".to_owned())?;
+        build_python_obligations(relative, source).map_err(|error| error.to_string())
+    });
+    for ((relative, _), obligations) in sources.iter().zip(read) {
+        let relative = *relative;
+        match obligations {
             Ok(obligations) => {
                 manifest.points.extend(obligations.manifest.points);
                 manifest.decisions.extend(obligations.manifest.decisions);
@@ -287,7 +293,7 @@ fn prepare(
                     .extend(obligations.manifest.limitations);
                 plan_files.insert(relative.clone(), obligations.plan);
             }
-            Err(error) => unparseable.push((relative.clone(), error.to_string())),
+            Err(reason) => unparseable.push((relative.clone(), reason)),
         }
     }
     if let Some((file, reason)) = unparseable.first() {

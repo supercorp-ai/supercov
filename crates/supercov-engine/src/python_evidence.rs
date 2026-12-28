@@ -634,8 +634,10 @@ struct SlotLayout {
     /// the only store its entry, `entered` or outcome gets.
     #[serde(default)]
     implied: Vec<(usize, Vec<usize>)>,
+    /// By byte, one more than the place in `implied` of what it stands for:
+    /// a suite has a lookup for each byte that each of its tests set.
     #[serde(skip)]
-    implied_by: crate::interned::FastMap<usize, Vec<usize>>,
+    implied_at: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -749,13 +751,12 @@ impl SlotLayout {
                 )));
             }
         }
-        layout.implied_by = layout.implied.iter().cloned().collect();
-        if layout
-            .implied_by
-            .values()
-            .flatten()
-            .any(|byte| layout.implied_by.contains_key(byte))
-        {
+        layout.implied_at = vec![0; layout.bytes];
+        for ((head, _), at) in layout.implied.iter().zip(1..) {
+            layout.implied_at[*head] = at;
+        }
+        let mut implied = layout.implied.iter().flat_map(|(_, implied)| implied);
+        if implied.any(|byte| layout.implied_at[*byte] != 0) {
             return Err(invalid("an implied byte implies others".into()));
         }
         Ok(layout)
@@ -799,21 +800,21 @@ impl SlotLayout {
 
     /// A harvest of one context's slot, read as a slot holding those bytes
     /// is: the context, then the slot's blocks with a set byte in them, each
-    /// after its place, compressed.
-    fn harvest(&self, payload: &[u8]) -> Result<Option<Record>, &'static str> {
-        let (context, compressed) = payload
+    /// after its place, or `whole`: all of it from its first set byte on;
+    /// `compressed` or as they are.
+    fn harvest(
+        &self,
+        payload: &[u8],
+        (whole, compressed): (bool, bool),
+    ) -> Result<Option<Record>, &'static str> {
+        let (context, blocks) = payload
             .split_first_chunk::<8>()
             .ok_or("a harvest names no context")?;
-        // No more than every block of the slot with its place, and a byte
-        // to tell when there is.
-        let most = self.bytes + (self.bytes / HARVEST_BLOCK + 1) * 4;
-        let mut blocks = Vec::new();
-        flate2::read::ZlibDecoder::new(compressed)
-            .take(most as u64 + 1)
-            .read_to_end(&mut blocks)
-            .map_err(|_| "a harvest does not decompress")?;
+        let decompressed = compressed.then(|| self.decompressed(blocks)).transpose()?;
+        let blocks = decompressed.as_deref().unwrap_or(blocks);
         let mut decoded = Vec::new();
-        blocks.chunks(4 + HARVEST_BLOCK).try_for_each(|block| {
+        let block = if whole { self.bytes } else { HARVEST_BLOCK };
+        blocks.chunks(4 + block).try_for_each(|block| {
             let (start, bytes) = block
                 .split_first_chunk::<4>()
                 .ok_or("a harvest's block has no place")?;
@@ -824,6 +825,18 @@ impl SlotLayout {
             self.marks(bytes, start, &mut decoded)
         })?;
         Ok(slot_record(u64::from_le_bytes(*context), decoded))
+    }
+
+    fn decompressed(&self, compressed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        // No more than every block of the slot with its place, and a byte
+        // to tell when there is.
+        let most = self.bytes + (self.bytes / HARVEST_BLOCK + 1) * 4;
+        let mut blocks = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed)
+            .take(most as u64 + 1)
+            .read_to_end(&mut blocks)
+            .map_err(|_| "a harvest does not decompress")?;
+        Ok(blocks)
     }
 
     /// What the set bytes of a slot stand for, from `start` on.
@@ -843,7 +856,8 @@ impl SlotLayout {
     /// What one set byte stands for, with what the layout says it implies.
     fn decode(&self, index: usize, into: &mut Vec<u32>) {
         into.push((index - self.header) as u32);
-        if let Some(implied) = self.implied_by.get(&index) {
+        if let Some(at) = self.implied_at[index].checked_sub(1) {
+            let (_, implied) = &self.implied[at as usize];
             into.extend(implied.iter().map(|byte| (byte - self.header) as u32));
         }
     }
@@ -1001,15 +1015,22 @@ fn parse_transport(
         if crc32fast::hash(payload) != *checksum {
             return Err(invalid("payload checksum does not match"));
         }
-        // A record is JSON but for a harvest, which begins with a zero.
-        let Some(harvest) = payload.strip_prefix(b"\0") else {
-            return crate::recorded_json::from_slice(payload)
-                .map(Some)
-                .map_err(|error| invalid(&error.to_string()));
+        // A record is JSON but for a harvest, which begins with how it is
+        // written.
+        let (harvest, written) = match payload {
+            [0, harvest @ ..] => (harvest, (false, true)),
+            [1, harvest @ ..] => (harvest, (false, false)),
+            [2, harvest @ ..] => (harvest, (true, false)),
+            [3, harvest @ ..] => (harvest, (true, true)),
+            _ => {
+                return crate::recorded_json::from_slice(payload)
+                    .map(Some)
+                    .map_err(|error| invalid(&error.to_string()));
+            }
         };
         layout
             .ok_or("a harvest arrived without the run's slot layout")
-            .and_then(|layout| layout.harvest(harvest))
+            .and_then(|layout| layout.harvest(harvest, written))
             .map_err(invalid)
     };
     let mut records = Vec::with_capacity(frames.len());
@@ -1506,6 +1527,22 @@ impl<'a> ManifestIndex<'a> {
     }
 }
 
+/// The run's own copy of a manifest and an index of it: neither waits for
+/// what the tests recorded.
+struct Indexed<'a> {
+    index: ManifestIndex<'a>,
+    manifest: CoverageManifest,
+}
+
+impl<'a> Indexed<'a> {
+    fn new(manifest: &'a CoverageManifest) -> Self {
+        Self {
+            index: ManifestIndex::new(manifest),
+            manifest: manifest.clone(),
+        }
+    }
+}
+
 /// What a slot's bytes stand for, worked out once for the run: every id they
 /// name in order, each once, and which of them each position after the
 /// header is or, for a decision's vector, implies. Phases name the same few
@@ -1841,17 +1878,22 @@ pub fn build_python_frontend_run(
     test_exit_code: i32,
     root: &Path,
 ) -> Result<PythonFrontendRun, PythonEvidenceError> {
-    let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
-    // A server the suite runs in its own process -- a live server a browser
-    // or the test itself calls -- numbers the requests no test named: each
-    // is the suite's test running then in that process, if only one was.
-    let order = crate::served_tests::InProcess::new(&evidence.phase_starts);
-    let by_time = credit_requests_by_time(&mut evidence, |_, transport, _, seq| {
-        order.owner(transport, seq).cloned()
-    });
+    let read = || {
+        let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
+        // A server the suite runs in its own process -- a live server a browser
+        // or the test itself calls -- numbers the requests no test named: each
+        // is the suite's test running then in that process, if only one was.
+        let order = crate::served_tests::InProcess::new(&evidence.phase_starts);
+        let by_time = credit_requests_by_time(&mut evidence, |_, transport, _, seq| {
+            order.owner(transport, seq).cloned()
+        });
+        Ok::<_, PythonEvidenceError>((evidence, by_time))
+    };
+    let (indexed, read) = crate::threads::both(|| Indexed::new(manifest), read);
+    let (evidence, by_time) = read?;
     let mut run = build_from_evidence(
         evidence,
-        manifest,
+        indexed,
         run_id,
         generated_at,
         test_exit_code,
@@ -1901,7 +1943,7 @@ pub fn build_python_server_run(
     });
     let mut run = build_from_evidence(
         evidence,
-        manifest,
+        Indexed::new(manifest),
         run_id,
         generated_at,
         test_exit_code,
@@ -2003,7 +2045,10 @@ fn credit_requests_by_time(
 
 fn build_from_evidence(
     evidence: Evidence,
-    manifest: &CoverageManifest,
+    Indexed {
+        index,
+        mut manifest,
+    }: Indexed<'_>,
     run_id: &str,
     generated_at: &str,
     test_exit_code: i32,
@@ -2028,8 +2073,6 @@ fn build_from_evidence(
         layout,
         ..
     } = evidence;
-    let mut manifest = manifest.clone();
-    let index = ManifestIndex::new(&manifest);
     let slots = SlotIds::new(layout.as_ref(), |id| {
         index.points.contains(id) || index.alternatives.contains(id)
     });
@@ -2873,6 +2916,22 @@ pub(crate) mod tests {
             let said = harvest(&payload).unwrap_err();
             assert!(said.contains(reason), "{reason}: {said}");
         }
+        // One that is not compressed is read the same.
+        assert_eq!(
+            harvest(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 1]),
+            Ok(1)
+        );
+        let said = harvest(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1]).unwrap_err();
+        assert!(said.contains("outside the layout"), "{said}");
+        // So is one of a small slot, which is written whole.
+        let whole = [16, 0, 0, 0, 0, 1];
+        assert_eq!(
+            harvest(&[&[2, 1, 0, 0, 0, 0, 0, 0, 0][..], &whole].concat()),
+            Ok(1)
+        );
+        let mut compressed = harvested(1, &whole);
+        compressed[0] = 3;
+        assert_eq!(harvest(&compressed), Ok(1));
         assert_eq!(harvest(&harvested(1, &[])), Ok(0));
         assert_eq!(harvest(&harvested(1, &[16, 0, 0, 0, 0, 1])), Ok(1));
         fs::remove_dir_all(directory).unwrap();
@@ -3272,6 +3331,46 @@ pub(crate) mod tests {
             "{:?}",
             refused.err()
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_phase_s_slot_and_a_hit_it_reported_by_name_are_read_together() {
+        // `if a` went one way by the slot's byte 17, and the other by name.
+        let source = "def f(a):\n    if a:\n        return 1\n    return 2\n";
+        let obligations = build_python_obligations("m.py", source).unwrap();
+        let alternatives = &obligations.manifest.branches[0].alternatives;
+        let mut both = [alternatives[0].id.clone(), alternatives[1].id.clone()];
+        let directory = temporary("py-slot-and-hit");
+        write_transport(
+            &directory.join("main.1.token.mmap"),
+            &[
+                json!({"t":"process","v":1,"run":"run-1","pid":1,"worker":"main","python":"3.9.21","executable":"python","argv":["pytest"]}),
+                json!({"t":"phase","ctx":1,"at":5,"worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call"}),
+                json!({"harvest":[17, 0, 0, 0, 1]}),
+                json!({"t":"hit","ctx":1,"id":both[1]}),
+                json!({"t":"outcome","worker":"main","test":"tests/test_m.py::test_a","retry":0,"phase":"call","outcome":"passed","xfail":false}),
+            ],
+            0,
+        );
+        let mut layout = slot_layout();
+        layout["ids"] = json!(["s1", both[0]]);
+        let layout = serde_json::to_vec(&layout).unwrap();
+        fs::write(directory.join("layout.json"), layout).unwrap();
+        let run = build_python_frontend_run(
+            &obligations.manifest,
+            &directory,
+            "run-1",
+            "now",
+            0,
+            Path::new(""),
+        )
+        .unwrap();
+        let hits = run.request.raw_results.iter();
+        let hits =
+            hits.flat_map(|raw| raw.runtime.iter().flat_map(|snapshot| snapshot.hits.iter()));
+        both.sort();
+        assert_eq!(hits.collect::<Vec<_>>(), both);
         fs::remove_dir_all(directory).unwrap();
     }
 

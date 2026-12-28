@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 
 from supercov_probes import PROBE_NAMES, FileProbes, SiteProbes
 
@@ -30,6 +31,10 @@ _STORE = ast.Store()
 
 # What gives a function's own locals, or runs code that sees them.
 _LOCALS = frozenset(("locals", "vars", "dir", "eval", "exec"))
+# What a text without any name `_identifiers` looks for does not have. Only an
+# ASCII one tells: elsewhere a name may be spelled in letters that Python
+# reads as these.
+_NAMED = re.compile(rb"_scv_|\b(?:%s)\b" % "|".join(sorted(_LOCALS)).encode("ascii"))
 
 
 def _at(node: ast.AST, line: int, column: int) -> ast.AST:
@@ -64,9 +69,11 @@ def _fields(node: ast.AST) -> list:
     return [(field, values.get(field)) for field in node._fields]
 
 
-def _identifiers(tree: ast.AST) -> set[str]:
+def _identifiers(tree: ast.AST, text: bytes | None) -> set[str]:
     """The file's names that one of the probes' could be, `_scv_...`, and which
     of `_LOCALS` it has. A string constant like one is taken for a name."""
+    if text is not None and text.isascii() and _NAMED.search(text) is None:
+        return set()
     names: set[str] = set()
     nodes = [tree]
     while nodes:
@@ -86,14 +93,16 @@ def _identifiers(tree: ast.AST) -> set[str]:
     return names
 
 
-def choose_alias(tree: ast.AST, stem: str) -> str:
+def choose_alias(tree: ast.AST, stem: str, text: bytes | None = None) -> str:
     """A module-level name the file does not use anywhere.
 
     A single leading underscore: a double one would be mangled inside class
     bodies, and the probes there read the same module global as everywhere.
     """
-    taken = _identifiers(tree)
     candidate = f"_scv_{stem}"
+    if text is not None and text.isascii() and b"_scv_" not in text:
+        return candidate
+    taken = _identifiers(tree, text)
     counter = 0
     while candidate in taken:
         counter += 1
@@ -258,12 +267,17 @@ class _Inserter(ast.NodeTransformer):
         node = self._regroup(node)
         if g is None:
             return node
-        for index in range(1, len(node.values)):
-            operand = node.values[index]
-            node.values[index] = self._call(
-                "operand_probe", [ast.Constant(value=g), ast.Constant(value=index), operand], operand
-            )
-        return self._call("boolop_probe", [ast.Constant(value=g), node], node)
+        # `a or b or c` as `a or (b or c)`, the same truths read once each: what
+        # each right side gives is marked, so what comes out tells how far the
+        # evaluation went.
+        right = node.values.pop()
+        while node.values:
+            left = node.values.pop()
+            both = ast.BoolOp(op=node.op, values=[left, self._call("operand_probe", [right], right)])
+            both.lineno, both.col_offset = left.lineno, left.col_offset
+            both.end_lineno, both.end_col_offset = node.end_lineno, node.end_col_offset
+            right = both
+        return self._call("boolop_probe", [ast.Constant(value=g), right], node)
 
     def _regroup(self, node: ast.BoolOp) -> ast.BoolOp:
         """`a or b or c` whose `a or b` is a decision used as a value: the
@@ -304,7 +318,7 @@ class _Inserter(ast.NodeTransformer):
         out: list[ast.stmt] = []
         for statement in statements:
             k = self.probes.statements.get(_key(statement))
-            probe = None if k is None else self._hit(k, statement.lineno, statement.col_offset)
+            probe = None if k is None or k in self.probes.led_into else self._hit(k, statement.lineno, statement.col_offset)
             # Nothing may precede a `from __future__` import, so its probe
             # follows it; if the import raises, the module never runs at all.
             if probe is not None and not _is_future_import(statement):
@@ -317,6 +331,10 @@ class _Inserter(ast.NodeTransformer):
             if probe is not None and _is_future_import(statement):
                 out.append(probe)
         return out
+
+    def _heads(self, first: ast.AST, head) -> bool:
+        """Whether `first` is the probe of `head`, or of what that leads into."""
+        return head is not None and (head in self.probes.led_into or getattr(first, "_scv_k", None) == head)
 
     # -- branches ------------------------------------------------------------
 
@@ -345,10 +363,11 @@ class _Inserter(ast.NodeTransformer):
         # that probe alone: the layout says the head implies it.
         when_true, when_false = self.probes.single_heads.get(self._span(test), (None, None))
         first = node.body[0]  # type: ignore[attr-defined]
-        if when_true is None or getattr(first, "_scv_k", None) != when_true:
+        if not self._heads(first, when_true):
             node.body.insert(0, self._hit(slot + 1, first.lineno, first.col_offset))  # type: ignore[attr-defined]
+        # Without an `else` it is the probe of the statement after this one.
         orelse = node.orelse  # type: ignore[attr-defined]
-        if when_false is None or not orelse or getattr(orelse[0], "_scv_k", None) != when_false:
+        if when_false is None or (orelse and not self._heads(orelse[0], when_false)):
             orelse.insert(0, self._hit(slot, test.lineno, test.col_offset))
         return node
 
@@ -593,7 +612,7 @@ class _Inserter(ast.NodeTransformer):
             anchor = body[position] if position < len(body) else first
             # The first statement's probe, right here, stands for the entry.
             head = self.probes.entry_heads.get(k)
-            if head is None or getattr(anchor, "_scv_k", None) != head:
+            if not self._heads(anchor, head):
                 body.insert(position, self._hit(k, anchor.lineno, anchor.col_offset))
         return node
 
@@ -799,14 +818,16 @@ class _DecidedNone(ast.NodeTransformer):
         return guarded
 
 
-def instrument(tree: ast.Module, probes, report=None) -> ast.Module:
-    """Insert the plan's probes into a parsed module, in place."""
+def instrument(tree: ast.Module, probes, report=None, text: bytes | None = None) -> ast.Module:
+    """Insert the plan's probes into a parsed module, in place. `text` is what
+    it was parsed from, where that is known: searched for the names a file may
+    not have, it answers for nearly every file without a walk of its tree."""
     if isinstance(probes, SiteProbes):
-        alias = choose_alias(tree, "s")
+        alias = choose_alias(tree, "s", text)
         instrument_sites(tree, probes, alias)
         _import_aliases(tree, {"site_probe": alias})
         return tree
-    taken = _identifiers(tree)
+    taken = _identifiers(tree, text)
     names = {}
     mutant_probes = getattr(probes, "mutant_probes", None)
     for attribute, stem in PROBE_NAMES.items():

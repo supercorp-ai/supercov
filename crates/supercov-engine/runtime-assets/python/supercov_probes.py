@@ -82,7 +82,7 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 13
+PROBE_VERSION = 14
 # A context's hit array is a slot file mapped into memory. Its first bytes
 # name the context for the reader, so obligations are numbered from here.
 SLOT_HEADER = 16
@@ -151,9 +151,10 @@ class FileProbes:
         # indexes are assigned by `index_plan`, which owns the counters.
         self.decisions: dict[tuple[int, int, int, int], int] = {}
         self.leaves: dict[tuple[int, int, int, int], tuple[int, int, bool]] = {}
-        self.boolops: dict[tuple[int, int, int, int], int] = {}
+        # A standalone BoolOp's (evaluated k, short-circuited k) for each right
+        # operand, by its span.
+        self.boolops: dict[tuple[int, int, int, int], tuple] = {}
         self.decision_plans: list = []
-        self.boolop_groups: list = []
         # First region byte of each decision an `if` or `while` can record in
         # its branches.
         self.regions: dict[int, int] = {}
@@ -174,6 +175,13 @@ class FileProbes:
             k = self._number(statement["id"])
             self.statements[(statement["start"][0], statement["start"][1])] = k
             statement_numbers[statement["id"]] = k
+        # A statement that only leads into its body has no probe of its own:
+        # that of the statement that runs there stands for it.
+        self.led_into: dict[int, int] = {
+            statement_numbers[statement["id"]]: statement_numbers[statement["into"]]
+            for statement in file_plan.get("statements", ())
+            if statement.get("into") in statement_numbers
+        }
         for function in file_plan.get("functions", ()):
             (line, column), (end_line, end_column) = function["span"]
             k = self._number(function["id"])
@@ -240,10 +248,10 @@ class FileProbes:
                 (line, column), (end_line, end_column) = condition["span"]
                 self.leaves[(line, column, end_line, end_column)] = (d, index, condition["not"] % 2 == 1)
         for span, plans in standalone.items():
-            g = len(self.boolop_groups)
             plans.sort(key=lambda logical: logical["operand"])
-            self.boolop_groups.append(plans)
-            self.boolops[span] = g
+            self.boolops[span] = tuple(
+                (self._number(logical["evaluated"]), self._number(logical["shortCircuit"])) for logical in plans
+            )
         # A decision with one condition needs no evaluation state: its
         # outcome is its vector. Two bytes of its region, one per truth,
         # that the harvest turns into the vector and the outcome hit. The
@@ -280,6 +288,7 @@ class FileProbes:
                     sorted(self.singles.items()),
                     sorted(self.leaves.items()),
                     sorted(self.boolops.items()),
+                    sorted(self.led_into.items()),
                     sorted(self.entry_heads.items()),
                     sorted(self.loop_heads.items()),
                     sorted(self.single_heads.items()),
@@ -325,10 +334,8 @@ class PlanIndex:
     def __init__(self, plan: dict) -> None:
         self.files: dict[str, FileProbes] = {}
         self.ids: list[str] = []
-        # Run-wide: (decision plan, its logical plans) by decision index, and
-        # a standalone BoolOp's operand plans by group index.
+        # Run-wide: (decision plan, its logical plans) by decision index.
         self.decisions: list = []
-        self.boolop_groups: list = []
         self.sites: dict[str, SiteProbes] = {
             relative: SiteProbes(relative, lines)
             for relative, lines in plan.get("assertionSites", {}).items()
@@ -348,9 +355,6 @@ class PlanIndex:
             # only in the first file with decisions -- elsewhere `a or b or c`
             # handed back True instead of the operand.
             probes.value_decisions = {decision_base + d for d in probes.value_decisions}
-            group_base = len(self.boolop_groups)
-            self.boolop_groups.extend(probes.boolop_groups)
-            probes.boolops = {span: group_base + g for span, g in probes.boolops.items()}
         cursor = SLOT_HEADER + len(self.ids)
         self.regions: list[int] = []
         self.region_table: list[tuple[int, int, int]] = []
@@ -375,18 +379,26 @@ class PlanIndex:
                 for d in probes.decisions.values()
                 if self.regions[d] >= 0 and d not in probes.value_decisions
             }
+
+            def stand(head: int, byte: int) -> None:
+                while head in probes.led_into:
+                    head = probes.led_into[head]
+                implied.setdefault(head, []).append(byte)
+
+            for statement in probes.led_into:
+                stand(statement, statement)
             for entry, head in probes.entry_heads.items():
-                implied.setdefault(head, []).append(entry)
+                stand(head, entry)
             for entered, head in probes.loop_heads.items():
-                implied.setdefault(head, []).append(entered)
+                stand(head, entered)
             for span, (when_true, when_false) in probes.single_heads.items():
                 region = probes.singles[span]
                 if region < 0:
                     continue
                 if when_true is not None:
-                    implied.setdefault(when_true, []).append(region + 1)
+                    stand(when_true, region + 1)
                 if when_false is not None:
-                    implied.setdefault(when_false, []).append(region)
+                    stand(when_false, region)
             probes._finish()
         self.implied = sorted((head, sorted(bytes_)) for head, bytes_ in implied.items())
         self.digest = _sha256(
@@ -498,6 +510,14 @@ def _temporary(path: str):
     return open(name, "wb"), name
 
 
+def _text_of(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as stream:
+            return stream.read()
+    except OSError:
+        return None
+
+
 def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
     """Prepare an immutable run plan once; children load only files they use.
 
@@ -508,7 +528,7 @@ def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
     The filename includes plan identity, interpreter and preparation version.
     """
     stat = os.stat(path)
-    cache = f"{path}.{sys.implementation.cache_tag}-probes{PROBE_VERSION}-index4-{stat.st_mtime_ns}-{stat.st_size}"
+    cache = f"{path}.{sys.implementation.cache_tag}-probes{PROBE_VERSION}-index5-{stat.st_mtime_ns}-{stat.st_size}"
     try:
         with open(cache, "rb") as stream:
             header_offset = int.from_bytes(stream.read(8), "little")
@@ -550,7 +570,7 @@ def load_plan(path: str, version: int) -> tuple[str, PlanIndex]:
                 files[relative] = (start, stream.tell() - start)
             # The region table is read only by the process that writes the
             # slot layout, once per run; every other one skips its bytes.
-            for name, chunk in [("ids", 4096), ("decisions", 64), ("boolop_groups", 64), ("region_table", 1024), ("implied", 1024)]:
+            for name, chunk in [("ids", 4096), ("decisions", 64), ("region_table", 1024), ("implied", 1024)]:
                 values = getattr(index, name)
                 offsets = []
                 for start in range(0, len(values), chunk):
@@ -609,11 +629,11 @@ PROBE_NAMES = {
 }
 
 
-def instrument(tree, probes, report=None):
+def instrument(tree, probes, report=None, text=None):
     """Insert the plan's probes into a parsed module, in place; see `supercov_instrument`."""
     import supercov_instrument
 
-    return supercov_instrument.instrument(tree, probes, report)
+    return supercov_instrument.instrument(tree, probes, report, text)
 
 
 # -- compiling with a cache ---------------------------------------------------
@@ -681,7 +701,7 @@ class Probing:
         optimize = operator.index(optimize)
         if optimize == -1:
             optimize = sys.flags.optimize
-        cached_path = None
+        cached_path = text = None
         if self.cache_directory is not None and isinstance(source, (bytes, str)):
             text = source if isinstance(source, bytes) else source.encode("utf-8")
             # Named for what compiles it -- file, numbering, interpreter,
@@ -722,7 +742,10 @@ class Probing:
             source, filename, "exec", flags | _PyCF_ONLY_AST, True, optimize
         )
         limitations = []
-        instrument(tree, probes, lambda *item: limitations.append(item))
+        if text is None and type(probes) is SiteProbes:
+            # pytest parses a test file itself and hands over its tree.
+            text = _text_of(filename)
+        instrument(tree, probes, lambda *item: limitations.append(item), text)
         # Importers supply their own future flags; never inherit this module's
         # annotations future. The compile wrapper resolves its caller's flags.
         code = _original_compile(tree, filename, "exec", flags, True, optimize)
