@@ -36,10 +36,13 @@ test("a job's log names the tests that failed, as libtest, nextest and a gate sa
     '2026-11-22T16:06:01.4609738Z   TRY 1 FAIL [   0.012s] (───) supercov::cli a_retried_one',
     '2026-11-22T16:06:01.4609738Z      TIMEOUT [ 600.002s] supercov-engine process_supervision::tests::hangs',
     '2026-11-22T16:06:01.4609738Z \u001b[31mnot ok 3 - a gate that failed\u001b[0m',
+    '2026-12-25T15:17:50.1961040Z ✖ a job past its limit runs again (8193.919875ms)',
+    '2026-12-25T15:18:43.7963870Z ✖ failing tests:',
     '2026-11-22T16:06:01.4609738Z test result: FAILED. 0 passed; 1 failed',
   ].join('\n');
   assert.deepEqual(failedInLog(log), [
     'a gate that failed',
+    'a job past its limit runs again',
     'a_playwright_plan_has_spans_and_overlapping_tests_stay_parallel',
     'a_retried_one',
     'mutants_test_narrows_shares_and_gates_what_it_asks_about',
