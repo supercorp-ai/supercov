@@ -101,17 +101,14 @@ fn dart_text(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// How long the `${…}` is that `bytes` begins with.
 fn dart_value(bytes: &[u8]) -> usize {
-    let (mut at, mut depth) = (1, 0);
-    while at < bytes.len() {
+    let (mut at, mut depth) = (2, 1);
+    while depth > 0 && at < bytes.len() {
         if let Some(end) = dart_text(bytes, at) {
             at = end;
             continue;
         }
         depth += i32::from(bytes[at] == b'{') - i32::from(bytes[at] == b'}');
         at += 1;
-        if depth == 0 {
-            break;
-        }
     }
     at
 }
@@ -339,7 +336,7 @@ impl<'a> Code<'a> {
         let arrow =
             matches!(self.language, Language::CSharp | Language::Dart) && before.ends_with(b"=>");
         let end = self.end(at, arrow);
-        let text = self.source.get(at..end)?.to_owned();
+        let text = self.source.get(at..end).unwrap_or_default().to_owned();
         let whole = |change| {
             Some(Asked {
                 change,
@@ -375,7 +372,7 @@ impl<'a> Code<'a> {
                 // What it would become is what it is.
                 "0" => becomes("1"),
                 "0.0" => becomes("1.0"),
-                "\"\"" if text.ends_with(['"', ';']) => becomes("\"a\""),
+                "\"\"" => becomes("\"a\""),
                 _ => whole(change),
             }
         };
@@ -601,7 +598,9 @@ impl<'a> Code<'a> {
                 break;
             }
         }
-        if found.is_none() {
+        let (at, body, types) = if let Some(found) = found {
+            found
+        } else {
             // `` func `adds up`() `` and `[Fact(DisplayName = "adds up")]`.
             let at = if swift {
                 self.source.find(&format!("func `{title}`"))
@@ -620,9 +619,8 @@ impl<'a> Code<'a> {
             }?;
             let open = at + self.plain[at..].iter().position(|byte| *byte == b'{')?;
             let at = if swift { at } else { open };
-            found = Some((at, open..self.closing(open)?, own(at)));
-        }
-        let (at, body, types) = found?;
+            (at, open..self.closing(open)?, own(at))
+        };
         let mut context = Vec::new();
         for (_, head) in &types {
             context.extend(self.lines(head.clone()));
@@ -800,12 +798,11 @@ impl<'a> Code<'a> {
         let named = calls.iter().filter(|call| is(call)).find_map(opens);
         let found = named.or_else(|| calls.iter().filter(by_its_own).find_map(opens))?;
         let mut context = Vec::new();
-        for call in &calls {
-            let sets_up = ["SetUp", "setUp", "setup", "SetUpTestSuite"].contains(&call.word);
-            if sets_up && let Some(range) = opens(call) {
-                context.extend(self.lines(range));
-            }
-        }
+        let set_ups = calls
+            .iter()
+            .filter(|call| ["SetUp", "setUp", "setup", "SetUpTestSuite"].contains(&call.word));
+        let set_ups = set_ups.filter_map(opens);
+        set_ups.for_each(|range| context.extend(self.lines(range)));
         Some(Located {
             context,
             start: self.line(found.start),
@@ -1371,7 +1368,7 @@ impl Files {
             let lines = source.lines().filter_map(|line| {
                 let rest = line.trim_start().strip_prefix('#')?.trim_start();
                 let rest = rest.strip_prefix("include")?.trim_start();
-                Some(rest.strip_prefix('"')?.split('"').next()?.to_owned())
+                Some(rest.strip_prefix('"')?.split_once('"')?.0.to_owned())
             });
             lines.collect()
         };
@@ -1429,6 +1426,7 @@ mod tests {
         int count = 0;
         string name = "";
         bool open = true;
+        double low = 0.0;
         A? none = null;
         _ = Go();
         sum += 1;
@@ -1459,6 +1457,7 @@ mod tests {
                 ("int count", "ValueUndefined -> int count = 1;"),
                 ("string name", "ValueUndefined -> string name = \"a\";"),
                 ("bool open", "Flip"),
+                ("double low", "ValueUndefined -> double low = 1.0;"),
                 ("A? none", "Skip"),
                 ("_ = Go", "Skip"),
                 ("sum += 1", "Skip"),
@@ -1481,18 +1480,18 @@ mod tests {
         let code = Code::read(Language::CSharp, source);
         let text = |line, first| code.asked(line, first, false).unwrap().text;
         assert_eq!(
-            text(19, "try {"),
+            text(20, "try {"),
             "try { Go(); } catch (E e) when (e.A) { } finally { Stop(); }"
         );
-        assert_eq!(text(20, "do {"), "do { a--; } while (a > 0);");
+        assert_eq!(text(21, "do {"), "do { a--; } while (a > 0);");
         assert_eq!(
-            text(26, "return a"),
+            text(27, "return a"),
             "return a == 1 ? \"a;\" : 'b' + @\"c\"\"d;\";"
         );
         // An `else if`, recorded by what it tests; not what another decides.
-        assert!(code.asked(16, "a <= 2", true).is_some());
-        assert_eq!(code.asked(15, "sum > 1", true), None);
-        assert_eq!(code.asked(20, "a > 0", true), None);
+        assert!(code.asked(17, "a <= 2", true).is_some());
+        assert_eq!(code.asked(16, "sum > 1", true), None);
+        assert_eq!(code.asked(21, "a > 0", true), None);
         for (line, first) in [(0, "a"), (99, "a"), (2, "not there"), (2, "")] {
             assert_eq!(code.asked(line, first, false), None, "{line} {first}");
         }
@@ -1501,6 +1500,7 @@ mod tests {
     #[test]
     fn a_statement_of_dart_has_its_change() {
         let source = r#"int twice(int a) => a * 2;
+String none() => '';
 void run(int a) {
   final sum = add('${b('}')} \' ;', r'\');
   late int later;
@@ -1526,6 +1526,7 @@ b""";
             source,
             &[
                 ("a * 2", "ExpressionUndefined"),
+                ("'';\nvoid", "ExpressionUndefined -> \"a\""),
                 ("final sum", "ValueUndefined"),
                 ("late int", "none"),
                 ("items.map", "Skip"),
@@ -1541,13 +1542,21 @@ b""";
         );
         let code = Code::read(Language::Dart, source);
         let text = |line, first| code.asked(line, first, false).unwrap().text;
-        assert_eq!(text(5, "x + 1, 3)"), "x + 1");
-        assert_eq!(text(11, "try {").lines().count(), 5);
-        assert_eq!(text(17, "return \"\"\"a;"), "return \"\"\"a;\nb\"\"\";");
+        assert_eq!(text(6, "x + 1, 3)"), "x + 1");
+        assert_eq!(text(12, "try {").lines().count(), 5);
+        assert_eq!(text(18, "return \"\"\"a;"), "return \"\"\"a;\nb\"\"\";");
         // Texts that do not end.
-        for source in ["'a\nb", "'''a", "'${a", "r", "'\\"] {
+        for source in [
+            "'a\nb", "'''a", "'${a", "'${", "r'${", "r", "'\\", "'", "ér'a'",
+        ] {
             assert_eq!(Code::read(Language::Dart, source).plain.len(), source.len());
         }
+        for language in [Language::Cpp, Language::CSharp] {
+            assert!(Code::read(language, "").plain.is_empty());
+        }
+        assert_eq!(assignment("= a"), None);
+        assert_eq!(assignment("a == b"), None);
+        assert_eq!(assignment("a => b"), None);
     }
 
     #[test]
@@ -1570,6 +1579,9 @@ int run(int a) {
     switch (a) { case 1: break; }
     while (a) a = 2;
     a++;
+    struct Own { int a; };
+    Foo_ kept;
+    ;
     return a <= 1;
 }
 "#;
@@ -1593,6 +1605,9 @@ int run(int a) {
                 ("switch", "Skip"),
                 ("while", "Skip"),
                 ("a++", "Skip"),
+                ("struct Own", "none"),
+                ("Foo_ kept", "none"),
+                (";\n    return", "none"),
                 ("return a", "ReturnUndefined"),
             ],
         );
@@ -1637,6 +1652,11 @@ int run(int a) {
         throw E.a
         return a -
             1
+        let less = a
+            - 1
+        let whole = a
+            as Int
+        go(); stop()
     }
 }
 "##;
@@ -1675,11 +1695,16 @@ int run(int a) {
         assert_eq!(text(23, "repeat"), "repeat { go() } while a > 1");
         assert_eq!(text(25, "do {").lines().count(), 5);
         assert_eq!(text(31, "return a -").lines().count(), 2);
+        assert_eq!(text(33, "let less").lines().count(), 2);
+        assert_eq!(text(35, "let whole").lines().count(), 2);
+        assert_eq!(text(37, "go(); stop()"), "go()");
         assert!(code.asked(16, "a > 2, b", true).is_some());
         assert_eq!(code.asked(13, "let a, a > 1", true), None);
         // A file's last line may not end.
-        let last = Code::read(Language::Swift, "go(a)");
-        assert_eq!(last.asked(1, "go(a)", false).unwrap().text, "go(a)");
+        for last in ["go(a)", "go(a)\n"] {
+            let last = Code::read(Language::Swift, last);
+            assert_eq!(last.asked(1, "go(a)", false).unwrap().text, "go(a)");
+        }
     }
 
     #[test]
@@ -1696,6 +1721,7 @@ int run(int a) {
         assert!(told("guard a else {").contains("its `else` is skipped"));
         assert_eq!(swift_inversions("if a, case .b = c {").len(), 1);
         assert!(told("guard a,").contains("condition `a` is"));
+        assert!(told("if a { b() } else { c() }").contains("condition `a` is"));
         // An `else if` is recorded by what it tests.
         assert!(told("a > 2").contains("condition `a > 2` is"));
     }
@@ -1761,6 +1787,61 @@ int run(int a) {
         assert!(shown("Tests.Plain.Generic").is_some());
         assert_eq!(shown("Tests.Plain.Gone"), None);
         assert_eq!(csharp_name("Big"), ("", "Big"));
+        assert_eq!(csharp_name(""), ("", ""));
+    }
+
+    /// The first and the last line of the test, and how many are before it.
+    #[test]
+    fn a_method_is_found_in_what_is_not_whole_or_has_others_like_it() {
+        use Language::{CSharp, Swift};
+        for (language, source, name, expected) in [
+            (CSharp, "", "A.B", None),
+            // Nothing after its head, and what does not end.
+            (CSharp, "class A { void B()", "A.B", None),
+            (CSharp, "class A { void B(", "A.B", None),
+            (CSharp, "class A { void B() {", "A.B", None),
+            (CSharp, "class A { void B() =>", "A.B", Some((0, 0))),
+            (CSharp, "[Fact(DisplayName = \"b\")]", "b", None),
+            (CSharp, "[Fact(DisplayName = \"b\")] {", "b", None),
+            // One that is only declared, one that is called, one like it.
+            (
+                CSharp,
+                "interface I { void B(); }\nclass C { int D() { return B(1 < 2); } }\nclass A {\n  Task<int> B() { }\n}",
+                "A.B",
+                Some((3, 3)),
+            ),
+            (
+                CSharp,
+                "class A { void B() { } }\nclass C { void B() { } }",
+                "Gone.B",
+                Some((0, 0)),
+            ),
+            // In a type of two words, in one with no name, in none.
+            (
+                CSharp,
+                "record struct A { void B() { } }",
+                "A.B",
+                Some((0, 0)),
+            ),
+            (CSharp, "class { void B() { } }", "A.B", Some((0, 0))),
+            (CSharp, "{ void B() { } }", "A.B", Some((0, 0))),
+            (Swift, "", "T.b()", None),
+            (
+                Swift,
+                "func a() { b() }\nfunc b() { }",
+                "T.b()",
+                Some((1, 1)),
+            ),
+            (Swift, "func `a b`() { }", "T.`a b`()", Some((0, 0))),
+            (Swift, "class A { func `b` { } }", "T.A/`b`", Some((0, 0))),
+        ] {
+            let located = locate(language, source, name, "");
+            let lines = located.map(|located| (located.start, located.end));
+            assert_eq!(lines, expected, "{source}");
+        }
+        let source = "class A {\n  Task InitializeAsync() { }\n  void B() { if (a < b) { } }\n}";
+        let located = locate(CSharp, source, "A.B", "").unwrap();
+        assert_eq!(located.context, [0, 1]);
     }
 
     #[test]
@@ -1804,6 +1885,10 @@ func parses() { }
         assert_eq!((located.start, located.end), (0, 1));
     }
 
+    fn locate_dart(source: &str, name: &str) -> Option<String> {
+        shown(Language::Dart, source, name, "dart-test")
+    }
+
     #[test]
     fn a_test_of_dart_is_the_call_with_its_words() {
         let source = r#"void main() {
@@ -1831,12 +1916,17 @@ func parses() { }
         check('from', () => 8);
         group('', () {});
       });
+      test('$a more', () => 11);
     });
     group('other', () => test('of all', () => 10));
   });
+  test('''of three''', () => 12);
+  test("""of "three\"""", () => 13);
+  test(r'of \d', () => 14);
+  test('all', () => 15);
 }
 "#;
-        let shown = |name| shown(Language::Dart, source, name, "dart-test");
+        let shown = |name| locate_dart(source, name);
         let first = "setUp(() => fill());";
         for (name, expected) in [
             (
@@ -1878,12 +1968,22 @@ func parses() { }
         // test's own name is not known.
         begins("one told that from", "group('told', () {");
         begins("a cart", "group('a cart', () {");
-        assert_eq!(shown("is not there"), None);
+        // What calls it adds nothing to the names of its groups.
+        begins("told of all", "test('of all', () => 6);");
+        begins("told from 1 to 2", "test('from $a to $b', () => 7);");
+        begins("of three", "test('''of three''', () => 12);");
+        begins("of \"three\"", "test(\"\"\"of \"three");
+        begins("of \\d", "test(r'of \\d', () => 14);");
+        for name in ["is not there", "1 more", "isn't empty at all?"] {
+            assert_eq!(shown(name), None, "{name}");
+        }
+        assert!(locate_dart("", "a").is_none());
         for (title, name, expected) in [
             ("$a", "b", false),
             ("a", "a", false),
             ("a $b c", "a c", false),
             ("a $b c", "a 1 c", true),
+            ("a $b$c d", "a 12 d", true),
             ("a $b of $c d", "a 1 of 2 d", true),
             ("a $b of $c d", "a 1 in 2 d", false),
         ] {
@@ -1934,6 +2034,11 @@ MY_TEST(total) { }
                 "TEST_CASE(\"adds up\", \"[a]\") { CHECK(1); }",
             ),
             (
+                "adds up<int>",
+                "doctest",
+                "TEST_CASE(\"adds up\", \"[a]\") { CHECK(1); }",
+            ),
+            (
                 "Scenario: a \"cart\"",
                 "catch2",
                 "SCENARIO(\"a \\\"cart\\\"\") { CHECK(2); }",
@@ -1972,6 +2077,9 @@ MY_TEST(total) { }
         ] {
             assert_eq!(shown(name, runner), None, "{name}");
         }
+        for source in ["", "TEST(A, b)", "TEST(A, b) {"] {
+            assert!(locate(Language::Cpp, source, "A.b", "googletest").is_none());
+        }
         let located = locate(Language::Cpp, source, "Numbers.larger", "googletest").unwrap();
         assert_eq!(located.context, [1]);
     }
@@ -2002,6 +2110,7 @@ MY_TEST(total) { }
             (CSharp, "        cart.Add(1);", None),
             (CSharp, "        Go(1);", None),
             (CSharp, "}", None),
+            (CSharp, "class", None),
             (Dart, "Cart made(int a) => Cart(a);", Some("made")),
             (Dart, "final all = [1];", Some("all")),
             (Dart, "  late List<int> all;", Some("all")),
@@ -2022,6 +2131,7 @@ MY_TEST(total) { }
             (Swift, "    run(func a)", None),
             (Swift, "extension Cart {", Some("Cart")),
             (Swift, "import XCTest", None),
+            (Swift, "    let", None),
         ] {
             assert_eq!(definition(language, line).as_deref(), expected, "{line}");
         }
@@ -2078,6 +2188,7 @@ MY_TEST(total) { }
         write("tests/A/A.csproj", "");
         write("tests/A/Sub/ATests.cs", "class ATests { }");
         write("tests/A/Fakes.cs", "class Fake { }\nclass Other { }");
+        write("tests/A/Usings.cs", "global using Xunit;");
         write("tests/AB/Fakes.cs", "class Fake { }");
         write(
             "Swift/Tests/ShopTests/CartTests.swift",
@@ -2125,10 +2236,13 @@ MY_TEST(total) { }
             helpers(
                 Language::Cpp,
                 "test/a.cpp",
-                "#include \"near.h\"\n#  include \"far.hpp\"\n#include <vector>\n#include \"gone.h\"\nint a;\n"
+                "#include \"near.h\"\n#  include \"far.hpp\"\n#include <vector>\n#include \"gone.h\"\n#include \"near.h\nint a;\n"
             ),
             ["test/near.h", "include/far/far.hpp"]
         );
+        for from in ["tests/A/Sub/ATests.cs", "gone/ATests.cs"] {
+            assert!(helpers(Language::CSharp, from, "").is_empty());
+        }
         // One with no project of its own is built with what is beside it.
         let none = BTreeSet::new();
         assert_eq!(built_with(Language::CSharp, "a/b.cs", &none), "a");
