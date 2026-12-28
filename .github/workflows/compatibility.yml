@@ -6,6 +6,13 @@ jobs:
   time:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        p:
+          - LuckyPennySoftware/MediatR|v15.0.0|test/MediatR.Tests/MediatR.Tests.csproj|net10.0
+          - morelinq/MoreLINQ|v4.4.0|MoreLinq.Test/MoreLinq.Test.csproj|net9.0
+          - FluentValidation/FluentValidation|12.2.0|src/FluentValidation.Tests/FluentValidation.Tests.csproj|net9.0
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -13,4 +20,4 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with: { dotnet-version: "8.0.x\n9.0.x\n10.0.x" }
       - run: npm i -g supercov@5.3.0
-      - run: bash scratch/csharp-time.sh
+      - run: bash scratch/csharp-time.sh '${{ matrix.p }}'
