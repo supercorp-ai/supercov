@@ -212,6 +212,17 @@ Maven runs its plugin from Maven Central, with nothing in the POM:
 mvn com.supercov:supercov-maven-plugin:test
 ```
 
+Gradle takes one line in `settings.gradle.kts`, below `pluginManagement` where
+there is one, and then has a task for it:
+
+```kotlin
+plugins { id("com.supercov") version "5.+" }
+```
+
+```sh
+./gradlew supercovTest
+```
+
 More on it: [Gradle and Maven plugins](supported-suites.md#gradle-and-maven-plugins).
 
 Homebrew installs the same binary for everything else, Gradle builds, C, C++
