@@ -1,0 +1,1 @@
+- **Swift: runs after an edit, and unchanged ones, take less time.** `swift test` now builds an edit and runs the tests in one go, instead of after a build of its own, and SwiftPM no longer reads the package again on every run.

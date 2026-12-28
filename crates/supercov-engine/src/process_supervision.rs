@@ -403,7 +403,7 @@ impl Terminal {
 
 /// Whether two handles are one file, pipe or device.
 #[cfg(unix)]
-fn one_place(left: &std::fs::File, right: &std::fs::File) -> bool {
+pub(crate) fn one_place(left: &std::fs::File, right: &std::fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
     left.metadata()
         .ok()
@@ -412,28 +412,28 @@ fn one_place(left: &std::fs::File, right: &std::fs::File) -> bool {
 }
 
 #[cfg(not(unix))]
-fn one_place(_left: &std::fs::File, _right: &std::fs::File) -> bool {
+pub(crate) fn one_place(_left: &std::fs::File, _right: &std::fs::File) -> bool {
     false
 }
 
 #[cfg(unix)]
-fn own_handle(stream: &impl std::os::fd::AsFd) -> Option<std::fs::File> {
+pub(crate) fn own_handle(stream: &impl std::os::fd::AsFd) -> Option<std::fs::File> {
     stream.as_fd().try_clone_to_owned().ok().map(Into::into)
 }
 
 #[cfg(windows)]
-fn own_handle(stream: &impl std::os::windows::io::AsHandle) -> Option<std::fs::File> {
+pub(crate) fn own_handle(stream: &impl std::os::windows::io::AsHandle) -> Option<std::fs::File> {
     stream.as_handle().try_clone_to_owned().ok().map(Into::into)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn own_handle<T>(_stream: &T) -> Option<std::fs::File> {
+pub(crate) fn own_handle<T>(_stream: &T) -> Option<std::fs::File> {
     None
 }
 
 /// How long a stream is still read after the command has ended. It ends with
 /// the command unless a process the command left behind holds it open.
-const RELAY_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const RELAY_GRACE: Duration = Duration::from_secs(2);
 
 impl Relays {
     /// Ask for a pipe on each stream that is not a terminal and can be
@@ -1995,6 +1995,20 @@ pub(crate) fn supervision_marker() -> String {
     format!("SUPERCOV_SUPERVISED_{}_{next}", std::process::id())
 }
 
+/// The marker of a command that Swift's tools are run by. SwiftPM keeps what
+/// it read of a package for the environment it read it in, and reads all of it
+/// again where one variable is another: so it is that of the copy, which one
+/// command at a time runs in.
+#[cfg(unix)]
+fn steady_marker(spec: &CommandSpec) -> Option<String> {
+    let copy = spec.cwd.as_os_str();
+    let environment = spec.environment.iter().flatten();
+    let mut copies = environment.filter(|(name, _)| name == crate::swift_tools::COPY_VARIABLE);
+    copies.find(|(_, of)| of == copy)?;
+    let of = crate::swift_build::digest(copy.as_encoded_bytes());
+    Some(format!("SUPERCOV_SUPERVISED_{of}"))
+}
+
 /// The live processes started with `marker` in their environment (a
 /// zombie has ended: only its parent's wait is left of it), with the
 /// process group each is in now.
@@ -2238,7 +2252,7 @@ impl ProcessSupervisor {
             return Ok((child, guard, marker, Relays(Vec::new())));
         }
         let mut command = spec.command()?;
-        let marker = supervision_marker();
+        let marker = steady_marker(spec).unwrap_or_else(supervision_marker);
         command.env(&marker, "1");
         let targets = Relays::request(&mut command, spec.console.as_ref());
         let (mut child, guard) = spawn_contained(
@@ -3287,6 +3301,32 @@ mod tests {
     #[test]
     fn a_group_orphaned_as_its_command_ends_is_ended_too() {
         ends_a_group_orphaned_as_its_command_ends("0");
+    }
+
+    /// Swift reads its packages again for each environment that is another, so
+    /// every run of a copy has the same marker; no other command has it.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_swift_runs_in_has_a_marker_of_its_own() {
+        let marker = |cwd: &str, copy: Option<&str>| {
+            let copy = copy.map(|copy| (crate::swift_tools::COPY_VARIABLE.into(), copy.into()));
+            steady_marker(&CommandSpec {
+                program: "swift".into(),
+                arguments: Vec::new(),
+                cwd: cwd.into(),
+                environment: copy.map(|copy| vec![copy]),
+                captured_output: None,
+                keep_failed_output: false,
+                console: None,
+            })
+        };
+        let first = marker("/a", Some("/a")).unwrap();
+        assert!(first.starts_with("SUPERCOV_SUPERVISED_"));
+        assert_eq!(marker("/a", Some("/a")), Some(first.clone()));
+        assert_ne!(marker("/b", Some("/b")), Some(first));
+        // What a test starts elsewhere inherits the variable.
+        assert_eq!(marker("/b", Some("/a")), None);
+        assert_eq!(marker("/a", None), None);
     }
 
     /// As above, with the orphan still in the command's own group when the
