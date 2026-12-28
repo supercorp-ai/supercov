@@ -214,8 +214,10 @@ impl Toolchain {
                 .map(|(path, _)| home.join(path).display().to_string());
             let host = self.host.display().to_string();
             let program = making.join("rewriter").display().to_string();
+            // Optimized it takes six times as long to compile, which it never
+            // makes up for: what parses for it is the toolchain's own.
             let mut arguments = [
-                "-O",
+                "-Onone",
                 "-wmo",
                 "-suppress-warnings",
                 "-module-name",
@@ -235,7 +237,9 @@ impl Toolchain {
             .to_vec();
             arguments.extend(sources);
             let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-            self.run("swiftc", &arguments, Some(making)).map(drop)
+            let mut command = command(&self.environment, "swiftc", &arguments, Some(making));
+            // fault-site: swift-tools.rewriter
+            ended("swiftc", &arguments, command.launch_output()).map(drop)
         })
         .map_err(|why| {
             format!(
@@ -259,12 +263,12 @@ fn version_in(said: &str) -> (u32, u32) {
     )
 }
 
-pub(crate) fn run(
+fn command(
     environment: &[(OsString, OsString)],
     program: &str,
     arguments: &[&str],
     directory: Option<&Path>,
-) -> Result<Output, String> {
+) -> Command {
     let mut command = Command::new(found(environment, program));
     command
         .args(arguments)
@@ -274,10 +278,27 @@ pub(crate) fn run(
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
-    let output = command
-        // fault-site: swift-tools.run
-        .launch_output()
-        .map_err(|error| format!("{program}: {error}"))?;
+    command
+}
+
+pub(crate) fn run(
+    environment: &[(OsString, OsString)],
+    program: &str,
+    arguments: &[&str],
+    directory: Option<&Path>,
+) -> Result<Output, String> {
+    let mut command = command(environment, program, arguments, directory);
+    // fault-site: swift-tools.run
+    ended(program, arguments, command.launch_output())
+}
+
+/// What a program wrote, where it ended well.
+fn ended(
+    program: &str,
+    arguments: &[&str],
+    output: std::io::Result<Output>,
+) -> Result<Output, String> {
+    let output = output.map_err(|error| format!("{program}: {error}"))?;
     if output.status.success() {
         return Ok(output);
     }

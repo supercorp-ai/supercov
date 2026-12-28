@@ -774,7 +774,7 @@ impl Build<'_> {
 
     /// Puts probes into every file that has changed, or whose refused edits
     /// have.
-    fn rewrite(&mut self) -> Result<(), String> {
+    fn rewrite(&mut self, rewriter: &Path) -> Result<(), String> {
         let configurations = self.package.facts.keys().cloned().collect::<Vec<_>>();
         let mut files = Vec::new();
         let mut jobs = Vec::new();
@@ -850,7 +850,6 @@ impl Build<'_> {
         });
         let (asked, answered) = (self.place.join("job.json"), self.place.join("answer.json"));
         write(&asked, job.to_string().as_bytes())?;
-        let rewriter = self.toolchain.rewriter(self.home)?;
         let words = [&asked, &answered].map(|path| path.display().to_string());
         self.toolchain.run(
             &rewriter.display().to_string(),
@@ -985,7 +984,7 @@ package.targets += [
     /// Builds the package and takes out what the compiler refuses, until it
     /// builds. What the build said comes back where it does not: then the
     /// project itself does not compile, or was not told how.
-    fn build(&mut self) -> Result<Said, String> {
+    fn build(&mut self, rewriter: &Path) -> Result<Said, String> {
         let before = self.package.refused.clone();
         let mut errors = BTreeMap::new();
         let (program, words) = self.build_command();
@@ -1014,7 +1013,7 @@ package.targets += [
                 self.package.refused = before;
                 return Ok(Err(said));
             }
-            self.rewrite()?;
+            self.rewrite(rewriter)?;
             attempts += 1;
         }
     }
@@ -1121,9 +1120,16 @@ package.targets += [
     /// built, and so are the edits the compiler refuses.
     fn all(&mut self) -> Result<(bool, Said), String> {
         self.claim()?;
-        self.describe()?;
-        self.ask()?;
-        self.rewrite()?;
+        // The first run with a Swift has the rewriter to build, which takes
+        // longer than all that is asked of the package before it is needed.
+        let (toolchain, home) = (self.toolchain, self.home);
+        let (rewriter, asked) = crate::threads::both(
+            || toolchain.rewriter(home),
+            || self.describe().and_then(|()| self.ask()),
+        );
+        asked?;
+        let rewriter = rewriter?;
+        self.rewrite(&rewriter)?;
         self.furnish()?;
         // Where nothing is new, the command's own build has nothing to refuse.
         let is_built = self.state() == self.package.built;
@@ -1136,7 +1142,7 @@ package.targets += [
                 "probes"
             };
             eprintln!("[supercov] building the copy with {what}");
-            self.build()?
+            self.build(&rewriter)?
         };
         self.package.built = match built {
             Ok(_) => self.state(),
@@ -1948,6 +1954,7 @@ mod tests {
         work.toolchain
             .environment
             .push(("HERE".into(), here.clone().into()));
+        let rewriter = work.toolchain.rewriter(&here).unwrap();
         let told = |text: &str| fs::write(here.join("told"), text).unwrap();
         write(&here.join("a.swift"), b"let a = 1\n").unwrap();
         write(&here.join("t.swift"), b"let t = 1\n").unwrap();
@@ -1963,21 +1970,21 @@ mod tests {
             ]
         };
         told("no answer");
-        let why = work.build(of(measured())).rewrite().unwrap_err();
+        let why = work.build(of(measured())).rewrite(&rewriter).unwrap_err();
         assert!(why.contains("answer.json"), "{why}");
         fs::write(here.join("stop"), "").unwrap();
-        let why = work.build(of(measured())).rewrite().unwrap_err();
+        let why = work.build(of(measured())).rewrite(&rewriter).unwrap_err();
         assert!(why.contains("rewriter"), "{why}");
         fs::remove_file(here.join("stop")).unwrap();
         let source = serde_json::to_value(source_of(&["s:0"], vec![(0, 9)])).unwrap();
         let answer = json!({ "next": 9, "files": [source], "cases": [] });
         told(&answer.to_string());
         // It took the file's place with nothing.
-        let why = work.build(of(measured())).rewrite().unwrap_err();
+        let why = work.build(of(measured())).rewrite(&rewriter).unwrap_err();
         assert!(why.contains("a.swift"), "{why}");
         for (kind, missing) in [("library", "b.swift"), ("test", "u.swift")] {
             let mut build = work.build(of(vec![target("B", kind, &[missing])]));
-            assert!(build.rewrite().unwrap_err().contains(missing));
+            assert!(build.rewrite(&rewriter).unwrap_err().contains(missing));
         }
         // One that cannot be kept, or asked for.
         write(&here.join("a.swift"), b"let a = 1\n").unwrap();
@@ -1991,7 +1998,7 @@ mod tests {
                 "authored" => write(&build.place.join(place), b"").unwrap(),
                 _ => fs::create_dir_all(build.place.join(place)).unwrap(),
             }
-            let why = build.rewrite().unwrap_err();
+            let why = build.rewrite(&rewriter).unwrap_err();
             assert!(why.contains(place), "{place}: {why}");
         }
     }
@@ -2018,16 +2025,17 @@ mod tests {
             targets: vec![target("A", "library", &["a.swift"])],
             ..Package::default()
         };
+        let rewriter = work.toolchain.rewriter(&here).unwrap();
         let mut build = work.build(package);
-        build.rewrite().unwrap();
-        assert!(build.build().unwrap().is_err());
+        build.rewrite(&rewriter).unwrap();
+        assert!(build.build(&rewriter).unwrap().is_err());
         let builds = fs::read_to_string(here.join("builds")).unwrap();
         assert_eq!(builds.lines().count(), ATTEMPTS + 1);
         assert!(build.package.refused.is_empty());
         // And where it cannot be rewritten without what was refused.
         fs::remove_file(here.join("builds")).unwrap();
         fs::write(here.join("stop"), "").unwrap();
-        assert!(build.build().unwrap_err().contains("rewriter"));
+        assert!(build.build(&rewriter).unwrap_err().contains("rewriter"));
     }
 
     /// A new copy gets what was built, and a rewritten file only where the
