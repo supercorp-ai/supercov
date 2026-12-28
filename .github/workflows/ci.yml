@@ -58,6 +58,9 @@ concurrency:
 # that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  # Cargo's own 3 tries were over in ten seconds of a lost connection to
+  # crates.io (2026-12-26); it waits up to ten seconds between more.
+  CARGO_NET_RETRY: "10"
 
 jobs:
   # Which jobs this change can affect (scripts/ci-affected.mjs): on a pull
@@ -82,7 +85,10 @@ jobs:
       - if: github.event_name == 'pull_request'
         run: node scripts/changelog.mjs check
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          # The main this checkout was merged with. The event names main as it
+          # was when the event was sent: a release merged between the two was
+          # taken for the pull request's own edit of CHANGELOG.md (2026-12-28).
+          BASE: HEAD^1
           TITLE: ${{ github.event.pull_request.title }}
           BRANCH: ${{ github.head_ref }}
       - id: affected
@@ -263,11 +269,7 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      # A version, not the latest: asking GitHub's API for the latest
-      # release timed out on 2026-11-24 and failed the job before its tests.
-      - uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.13.9"
+      - uses: ./.github/actions/uv
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -345,11 +347,9 @@ jobs:
         with:
           ruby-version: "3.4"
       # The PHP gates run PHPUnit, and the newest syntax there is.
-      - uses: shivammathur/setup-php@v2
+      - uses: ./.github/actions/php
         with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer:v2
+          version: "8.5"
       # The Dart gates run `dart test` and `flutter test`, and the newest syntax.
       - uses: ./.github/actions/flutter
         with:

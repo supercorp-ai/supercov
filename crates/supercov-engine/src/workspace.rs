@@ -23,12 +23,12 @@ use crate::source_view::sorted_entries;
 pub(crate) const WORKSPACE_MARKER: &str = ".supercov-workspace-store";
 pub(crate) const WORKSPACE_MARKER_CONTENTS: &[u8] =
     b"Supercov instrumented workspace. Safe to delete.\n";
-const ROOT_EXCLUSIONS: &[&str] = &[
+/// What the project's own directory has that no copy of it does.
+const ROOT_EXCLUSIONS: &[&str] = &[".git", ".supercov", ".mcdc-pool", "node_modules"];
+/// What the project's own directory has of these is what a build or a tool
+/// made, but for what git has of it ([`in_outputs`]): that is source.
+const ROOT_OUTPUTS: &[&str] = &[
     ".cache",
-    ".git",
-    ".supercov",
-    ".mcdc-pool",
-    "node_modules",
     "build",
     "dist",
     ".next",
@@ -42,14 +42,14 @@ const ROOT_EXCLUSIONS: &[&str] = &[
 const NESTED_EXCLUSIONS: &[&str] = &[".supercov", ".mcdc-pool"];
 
 /// Whether a run's copy has no file at `local`, a path in the project, for
-/// its name or that of a directory it is in: build output, or what is
-/// Supercov's own. A dependency is in the copy as a link, which leads out of
+/// its name or that of a directory it is in: build output, unless git has it,
+/// or what is Supercov's own. A dependency is in the copy as a link, which leads out of
 /// it.
 pub(crate) fn is_left_out(local: &Path) -> bool {
     let names = || local.iter().filter_map(std::ffi::OsStr::to_str);
     names()
         .take(1)
-        .any(|first| ROOT_EXCLUSIONS.contains(&first))
+        .any(|first| ROOT_EXCLUSIONS.contains(&first) || ROOT_OUTPUTS.contains(&first))
         || names().any(|name| name == "node_modules" || NESTED_EXCLUSIONS.contains(&name))
 }
 
@@ -1026,7 +1026,7 @@ pub(crate) struct Asked<'a> {
     /// Directories of dependencies, by their paths in the project: linked
     /// where the file system can, and copied like the rest where it cannot.
     pub(crate) linked: &'a [String],
-    /// Of [`ROOT_EXCLUSIONS`], the directories the copy has all the same.
+    /// Of [`ROOT_OUTPUTS`], the directories the copy has all the same.
     pub(crate) kept: &'a [&'a str],
 }
 
@@ -1037,6 +1037,32 @@ fn local_name(path: &Path) -> String {
         .map(|part| part.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The paths in the project at `root` that its copy has although they are in
+/// one of its folders of build output, `outputs`: what git tracks there, and
+/// what is new beside that and not ignored. A folder of which git has nothing
+/// is output as a whole, and so is each where there is no git to ask.
+fn in_outputs(root: &Path, outputs: &[&str]) -> Vec<String> {
+    if outputs.is_empty() {
+        return Vec::new();
+    }
+    let asked = ["ls-files", "-t", "-z", "--cached", "--others"];
+    let asked = asked.iter().chain(&["--exclude-standard", "--"]);
+    let asked = asked.chain(outputs).copied().collect::<Vec<_>>();
+
+    let answer = git_answer(root, &asked).unwrap_or_default();
+    let answer = String::from_utf8_lossy(&answer);
+    // Each after a letter that says what git has of it, `?` where nothing.
+    let listed = answer.split('\0').filter_map(|entry| entry.split_once(' '));
+    let folder = |path: &str| path.split('/').next().map(str::to_owned);
+    let tracked = listed.clone().filter(|(state, _)| *state != "?");
+    let tracked = tracked.map(|(_, path)| folder(path));
+    let tracked = tracked.collect::<BTreeSet<_>>();
+    let listed = listed.filter(|(_, path)| tracked.contains(&folder(path)));
+    // One in conflict is listed once for each side.
+    let listed = listed.map(|(_, path)| path.trim_end_matches('/').to_owned());
+    listed.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// Copies the project: its directories and links, then its files, on several
@@ -1058,7 +1084,18 @@ fn copy_project<Operations: WorkspaceOperations>(
         #[cfg(not(unix))]
         launchers: Vec::new(),
     };
-    walk.directory(roots.source, roots.destination, "")?;
+    let outputs = ROOT_OUTPUTS.iter().copied();
+    let outputs = outputs.filter(|name| !roots.asked.kept.contains(name));
+    let outputs = outputs.filter(|name| roots.source.join(name).symlink_metadata().is_ok());
+    let outputs = outputs.collect::<Vec<_>>();
+    let (walked, source) = crate::threads::both(
+        || walk.directory(roots.source, roots.destination, ""),
+        || in_outputs(roots.source, &outputs),
+    );
+    walked?;
+    for path in source {
+        walk.of_an_output(&path)?;
+    }
     let (copied, linked) = crate::threads::both(
         || operations.copy_files(&walk.files),
         || {
@@ -1176,8 +1213,8 @@ impl Walk<'_> {
                 .to_str()
                 .ok_or_else(|| WorkspaceError::UnsafePath(from.clone()))?;
             let left_out = root_level
-                && ROOT_EXCLUSIONS.contains(&name)
-                && !self.roots.asked.kept.contains(&name);
+                && (ROOT_EXCLUSIONS.contains(&name)
+                    || ROOT_OUTPUTS.contains(&name) && !self.roots.asked.kept.contains(&name));
             if left_out || NESTED_EXCLUSIONS.contains(&name) {
                 continue;
             }
@@ -1203,34 +1240,60 @@ impl Walk<'_> {
                 continue;
             }
             let kind = fs::file_type(&entry).map_err(|error| io_error(&from, error))?;
-            if kind.is_symlink() {
-                self.link(&from, &to)?;
-                continue;
-            }
-            if self.roots.left.contains(&path) {
-                // One that has gone since it was listed is not there.
-                let metadata = fs::symlink_metadata(&from).ok();
-                self.left_out.extend(
-                    metadata
-                        .filter(fs::Metadata::is_file)
-                        .map(|file| (path, file)),
-                );
-            } else if kind.is_dir() {
-                self.directory(&from, &to, &path)?;
-                // On Unix a nested node_modules is linked.
-                #[cfg(not(unix))]
-                if name == "node_modules" {
-                    self.launchers.push((from.join(".bin"), to.join(".bin")));
-                }
-            } else if kind.is_file() && !is_gradle_lock(&path) {
-                self.files.push((from, to));
-            }
-            // A socket or FIFO -- a dev server's `tmp/puma.sock`, a database
-            // socket kept under the project -- cannot be copied and holds no
-            // source. Refusing it stopped the run over a file no test reads by
-            // copy.
+            self.entry(from, to, path, kind)?;
         }
         Ok(())
+    }
+
+    /// Copies what is at `from`, of the kind `kind`, to `to`. `path` is its
+    /// path in the project.
+    fn entry(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        path: String,
+        kind: fs::FileType,
+    ) -> Result<(), WorkspaceError> {
+        if kind.is_symlink() {
+            return self.link(&from, &to);
+        }
+        if self.roots.left.contains(&path) {
+            // One that has gone since it was listed is not there.
+            let metadata = fs::symlink_metadata(&from).ok();
+            self.left_out.extend(
+                metadata
+                    .filter(fs::Metadata::is_file)
+                    .map(|file| (path, file)),
+            );
+        } else if kind.is_dir() {
+            self.directory(&from, &to, &path)?;
+            // On Unix a nested node_modules is linked.
+            #[cfg(not(unix))]
+            if from.ends_with("node_modules") {
+                self.launchers.push((from.join(".bin"), to.join(".bin")));
+            }
+        } else if kind.is_file() && !is_gradle_lock(&path) {
+            self.files.push((from, to));
+        }
+        // A socket or FIFO -- a dev server's `tmp/puma.sock`, a database
+        // socket kept under the project -- cannot be copied and holds no
+        // source. Refusing it stopped the run over a file no test reads by
+        // copy.
+        Ok(())
+    }
+
+    /// Copies what is at `path` in a folder of build output, which git has.
+    fn of_an_output(&mut self, path: &str) -> Result<(), WorkspaceError> {
+        let from = self.roots.source.join(path);
+        let to = self.roots.destination.join(path);
+        // One git has and the project has not any more is not in the copy.
+        let Ok(metadata) = fs::symlink_metadata(&from) else {
+            return Ok(());
+        };
+        let parent = to.parent().expect("a path in the copy has a parent");
+        // fault-site: workspace.of-an-output.create-dir-all
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+        self.entry(from, to, path.to_owned(), metadata.file_type())
     }
 
     /// Makes the link the project has at `from` in the copy, at `to`.
@@ -5859,6 +5922,71 @@ mod tests {
         assert_eq!(text("log.txt"), format!("args: {project} s:x s:3 s:4;"));
         assert_eq!(text("result.json"), format!("[\"{}\"]", json(&project)));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// What git has in a folder named as build output is source, and so is what
+    /// is new beside it and not ignored. The rest of such a folder is output,
+    /// as is all of one that git has nothing of.
+    #[test]
+    fn a_copy_has_what_git_has_of_its_output_folders() {
+        let files = [
+            ("build/make.js", true),
+            ("build/new.js", true),
+            ("build/made.js", false),
+            ("build/deep/er/kept.js", true),
+            ("build/gone.js", false),
+            ("coverage", true),
+            ("dist/own.js", false),
+            ("target/debug/app", false),
+        ];
+        for fault in ["", "git@1", "no repository"] {
+            let root = project();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/app.ts"), "export {};").unwrap();
+            for (file, _) in files {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "written").unwrap();
+            }
+            create_link(Path::new("make.js"), &root.join("build/link.js"), false).unwrap();
+            fs::write(root.join(".gitignore"), "/build/made.js\n/target\n").unwrap();
+            if fault != "no repository" {
+                committed(&root, "main");
+                git(&root, &["add", "coverage", "build/make.js", "build/deep"]);
+                git(&root, &["add", "build/gone.js", "build/link.js"]);
+                git(&root, &["commit", "--quiet", "-m", "tools"]);
+            }
+            fs::remove_file(root.join("build/gone.js")).unwrap();
+            let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+            let copy = crate::fault::during(fault.trim_start_matches("no repository"), || {
+                prepare_cached_workspace(&root, &lock, &[]).unwrap()
+            });
+            for (file, is_source) in files {
+                let is_there = is_source && fault.is_empty();
+                assert_eq!(copy.join(file).is_file(), is_there, "{fault} {file}");
+            }
+            assert_eq!(copy.join("build/link.js").is_file(), fault.is_empty());
+            lock.release().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+        // One that cannot be made is refused, as any other of the copy's.
+        let root = project();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/app.ts"), "export {};").unwrap();
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/make.js"), "written").unwrap();
+        committed(&root, "main");
+        git(&root, &["add", "build"]);
+        let mut lock = ProjectLock::acquire(&root, "run", "now").unwrap();
+        crate::fault::during(
+            "fs.create_dir_all#workspace.of-an-output.create-dir-all",
+            || {
+                let refused = prepare_cached_workspace(&root, &lock, &[]).unwrap_err();
+                assert!(refused.to_string().contains("build"), "{refused}");
+            },
+        );
+        lock.release().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A language's copy has its installed packages by links, a real

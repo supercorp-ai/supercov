@@ -1,1 +1,0 @@
-- On Windows, `supercov test` starts a project's Gradle or Maven wrapper. It chose `gradlew.bat` or `mvnw.cmd` by its bare name, which is looked for on `PATH` alone, so the program was not found.

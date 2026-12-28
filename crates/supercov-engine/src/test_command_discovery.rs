@@ -47,12 +47,14 @@ const NPM_PLACEHOLDER: &str = "no test specified";
 
 /// The wrapper's file this system can start: on Windows the batch file, as a
 /// shell script beside it cannot run there.
-const MAVEN_WRAPPER: &str = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
-const GRADLE_WRAPPER: &str = if cfg!(windows) {
-    "gradlew.bat"
-} else {
-    "gradlew"
-};
+#[cfg(windows)]
+const MAVEN_WRAPPER: &str = "mvnw.cmd";
+#[cfg(not(windows))]
+const MAVEN_WRAPPER: &str = "mvnw";
+#[cfg(windows)]
+const GRADLE_WRAPPER: &str = "gradlew.bat";
+#[cfg(not(windows))]
+const GRADLE_WRAPPER: &str = "gradlew";
 
 pub fn discover(root: &Path) -> Result<Found, NotFound> {
     let mut commands = Vec::new();

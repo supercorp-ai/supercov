@@ -1,3 +1,0 @@
-- **TypeScript: a type error in your code stops the command as it does without Supercov.** The copy Supercov measures was not checked, so tests compiled by ts-node, or by a `tsc` or `vue-tsc -b` that runs before them, went ahead where the command alone fails.
-- TypeScript: a build that checks JavaScript (`checkJs`) no longer fails on errors your files do not have. remark's, micromark's and unified's packages stopped there. The declarations a build writes are those of your files too.
-- type-coverage and dependency-cruiser read your files as you wrote them.

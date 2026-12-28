@@ -76,6 +76,9 @@ concurrency:
 # that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+  # Cargo's own 3 tries were over in ten seconds of a lost connection to
+  # crates.io (2026-12-26); it waits up to ten seconds between more.
+  CARGO_NET_RETRY: "10"
   SLICES: 24
 
 jobs:
@@ -257,6 +260,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
+          # What `rust-toolchain.toml` names: left out, the first command of
+          # the measuring step fetched them, and failed there on 2026-12-27
+          # ("detected conflict: 'bin/cargo-fmt'").
+          components: clippy, rustfmt
       - uses: actions/setup-go@v6
         with:
           go-version: stable
@@ -277,11 +284,9 @@ jobs:
         with:
           ruby-version: "3.4"
       # The PHP tests skip without it, and the PHP support then shows as gaps.
-      - uses: shivammathur/setup-php@v2
+      - uses: ./.github/actions/php
         with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer:v2
+          version: "8.5"
       # The C# tests skip without it, and the C# support then shows as gaps.
       - uses: ./.github/actions/dotnet-sdk
       # The Dart tests skip without it, and the Dart support then shows as gaps.
@@ -298,11 +303,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      # A version, not the latest: asking GitHub's API for the latest
-      # release timed out on 2026-11-24 and failed the job before its tests.
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.13.9"
+      - uses: ./.github/actions/uv
       # The versions CI's wasm and worker jobs use.
       - uses: taiki-e/install-action@v2
         with:
