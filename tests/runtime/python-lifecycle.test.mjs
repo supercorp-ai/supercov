@@ -517,7 +517,8 @@ print(json.dumps({"different": different, "marked": marked, "kept": len(kept), "
 });
 
 test("a slot something still holds keeps its marks, and is recorded again once free where it has more", { skip }, () => {
-  const outcome = run(`${SETUP}
+  const twoStatements = SETUP.replace("= [statement]", '= [statement, {**statement, "id": "s2", "start": [2, 0], "end": [2, 5], "lines": [2, 2]}]');
+  const outcome = run(`${twoStatements}
 import contextvars, zlib
 def harvests():
     with open(runtime.output_path, "rb") as stream: data = stream.read()
