@@ -265,15 +265,18 @@ impl Toolchain {
                 arguments.extend(sources.iter().map(String::as_str));
                 let mut command = command(&self.environment, "swiftc", &arguments, Some(making));
                 // fault-site: swift-tools.rewriter
-                ended("swiftc", &arguments, command.launch_output()).map(drop)
+                let output = command.launch_output();
+                let refused = output.as_ref().is_ok_and(|output| !output.status.success());
+                (refused, ended("swiftc", &arguments, output).map(drop))
             };
             let lighter = self.interfaces();
             let lighter = lighter.map(|place| place.display().to_string());
+            let (refused, built) = build(lighter.as_deref());
             // A Swift that refuses them gets its own.
-            match &lighter {
-                Some(lighter) => build(Some(lighter)).or_else(|_| build(None)),
-                None => build(None),
+            if refused && lighter.is_some() {
+                return build(None).1;
             }
+            built
         })
         .map_err(|why| {
             format!(
