@@ -1,1 +1,0 @@
-- **Dart: an enum whose constructor is written without `const` compiles under Supercov.** Every test that imported one failed to load.

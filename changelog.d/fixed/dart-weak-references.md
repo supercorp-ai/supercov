@@ -1,1 +1,0 @@
-- **Mutation testing of Dart ends where the code under test holds weak references.** Every test that ran a function which can read one was taken for a test of the garbage collector, and what it caught was tried again in five new processes. Now only a test that does read one is. On get_it the pass did not end within seven minutes, and now takes under two.

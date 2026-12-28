@@ -1,1 +1,0 @@
-- **Swift: a project's first run starts its build sooner.** The part of Supercov that is compiled with your Swift takes about 2 seconds to build instead of 8 to 15, and is built while Swift describes the package.

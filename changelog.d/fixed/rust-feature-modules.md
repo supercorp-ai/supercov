@@ -1,1 +1,0 @@
-- **Rust: a module of a feature that is off (`#[cfg(feature = "extra")] mod extra;`) no longer keeps `supercov runs latest check` from judging a run.** Its code is out of the count, as a function of such a feature already was. `supercov runs latest line` says that the build did not compile it, where it said "NOT COVERED".

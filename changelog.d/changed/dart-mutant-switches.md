@@ -1,1 +1,0 @@
-- **Mutation testing of Dart and Flutter is much faster where tests are busy.** The check for which mutant is on cost ten to twenty-five times the code around it in a hot loop, and now costs next to nothing. On args, whose tests time its parser, the whole pass takes 28 seconds instead of 171.
