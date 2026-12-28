@@ -1157,6 +1157,8 @@ pub fn double(n: u32) -> u32 {
 /// tests, so a pass of that mutant alone still exits 0.
 #[test]
 fn rust_constant_mutants_stop_with_an_error_and_can_be_retried() {
+    // The quick test runs first for as long as no start of a process takes
+    // what the other one sleeps.
     let project = Project::empty("rust-constant-limit");
     project.write(
         "Cargo.toml",
@@ -1168,8 +1170,8 @@ fn rust_constant_mutants_stop_with_an_error_and_can_be_retried() {
 pub fn period() -> u64 { PERIOD }
 #[test] fn a_quick_check() { assert!(period() < u64::MAX); }
 #[test] fn checks_period() {
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    if PERIOD == 0 { std::thread::sleep(std::time::Duration::from_secs(2)); }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    if PERIOD == 0 { std::thread::sleep(std::time::Duration::from_secs(5)); }
     assert_eq!(period(), 21_600_000);
 }
 "#,
