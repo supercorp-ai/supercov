@@ -79,7 +79,8 @@ fn dart_text(bytes: &[u8], at: usize) -> Option<usize> {
     let mut at = at + usize::from(raw);
     let quote = *bytes.get(at).filter(|byte| matches!(byte, b'\'' | b'"'))?;
     let long = bytes[at..].starts_with(&[quote; 3]);
-    let closes = vec![quote; if long { 3 } else { 1 }];
+    let count = if long { 3 } else { 1 };
+    let closes = vec![quote; count];
     at += closes.len();
     while at < bytes.len() {
         let rest = &bytes[at..];
