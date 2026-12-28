@@ -1,4 +1,3 @@
-- C#: a library just built is beside every project that is measured, also
-  where another program (a virus scanner on Windows) holds it open while the
-  first run compiles. Such a project had no library beside it, and the next
-  run compiled it again.
+- C# on Windows: the first run of a project no longer fails, or leaves a
+  project without Supercov's library beside it, where a virus scanner holds
+  what Supercov has just written. It waits until the scanner is done.

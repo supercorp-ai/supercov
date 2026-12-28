@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -428,9 +429,19 @@ static class References
         if (!Known.TryGetValue(path, out var known) || known.Written != written)
         {
             // Read whole: a build may write the file again while the program goes on.
-            using var file = File.OpenRead(path);
+            using var file = Opened(path);
             Known[path] = known = (written, AssemblyMetadata.Create(ModuleMetadata.CreateFromStream(file, System.Reflection.PortableExecutable.PEStreamOptions.PrefetchEntireImage)));
         }
         return known.Library.GetReference(aliases: how.Aliases, embedInteropTypes: how.EmbedInteropTypes, filePath: path);
+    }
+
+    /// <summary>The library, once it can be read: on Windows another program (a virus scanner) can hold one that was just written, Supercov's own too.</summary>
+    static FileStream Opened(string path)
+    {
+        for (var until = Environment.TickCount64 + 30_000; ;)
+        {
+            try { return File.OpenRead(path); }
+            catch (IOException error) when (error is not (FileNotFoundException or DirectoryNotFoundException) && Environment.TickCount64 < until) { Thread.Sleep(10); }
+        }
     }
 }

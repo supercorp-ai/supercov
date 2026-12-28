@@ -128,9 +128,11 @@ pub(crate) fn made_whole(
     // fault-site: csharp-tools.made-whole
     fs::create_dir_all(&making).map_err(|error| failed(&making, error))?;
     let made = make(&making).and_then(|()| {
-        fs::rename(&making, place)
-            .or_else(|error| if place.is_dir() { Ok(()) } else { Err(error) })
-            .map_err(|error| failed(place, error))
+        let named = || {
+            fs::rename(&making, place)
+                .or_else(|error| if place.is_dir() { Ok(()) } else { Err(error) })
+        };
+        crate::workspace::patiently(named).map_err(|error| failed(place, error))
     });
     if making.is_dir() {
         let _ = fs::remove_dir_all(&making);
