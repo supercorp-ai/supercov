@@ -274,8 +274,8 @@ fn made_in(previous: &Path) -> Vec<PathBuf> {
     made
 }
 
-/// What of the last copy, which has the files `made`, a build goes on from: the directories CMake built in
-/// and, where the build is beside the sources, each file it made. `built` are
+/// What of the last copy, which has the files `made`, a build goes on from:
+/// the directories CMake built in and, where the build is beside the sources, each file it made. `built` are
 /// those of the project's own such build.
 fn carried(
     root: &Path,
@@ -425,7 +425,6 @@ impl InCopy<'_> {
             || prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates),
         );
         let mut project = project?;
-        made?;
         name_the_copy(root, &workspace, &committed);
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
@@ -445,8 +444,7 @@ impl InCopy<'_> {
         if state.json::<Place>("place.json").mutates != self.mutates {
             forget_compiled_headers(&workspace);
         }
-        state
-            .keep_json("digests.json", &project.digests)
+        made.and_then(|()| state.keep_json("digests.json", &project.digests))
             .and_then(|()| state.keep_json("place.json", &place))?;
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(

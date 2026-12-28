@@ -995,9 +995,8 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
     attributed
         .flat_map(|test| &test.probes)
         .for_each(|(probe, bits)| {
-            if let Some(claimed) = claimed.get_mut(*probe as usize) {
-                *claimed |= bits;
-            }
+            let claimed = claimed.get_mut(*probe as usize);
+            claimed.into_iter().for_each(|claimed| *claimed |= bits);
         });
     let unclaimed = evidence
         .global

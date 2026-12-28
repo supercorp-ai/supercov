@@ -361,10 +361,11 @@ pub(crate) fn everything(processes: &[Process]) -> BTreeSet<u32> {
     let mut pages = BTreeMap::<u32, Vec<bool>>::new();
     // What follows a number is most often in the same page.
     let mut numbers = tests.chain(rest).copied().peekable();
-    while let Some(first) = numbers.peek().map(|number| number >> 16) {
-        let page = pages.entry(first);
+    while let Some(first) = numbers.next() {
+        let page = pages.entry(first >> 16);
         let page = page.or_insert_with(|| vec![false; 1 << 16]);
-        while let Some(number) = numbers.next_if(|number| number >> 16 == first) {
+        page[(first & 0xffff) as usize] = true;
+        while let Some(number) = numbers.next_if(|number| number >> 16 == first >> 16) {
             page[(number & 0xffff) as usize] = true;
         }
     }
