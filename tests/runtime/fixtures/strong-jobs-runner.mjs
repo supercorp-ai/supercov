@@ -21,7 +21,7 @@
 //   "port" (holds its file's fixed port for 0.3 s, and fails where another
 //   job of the file holds it: a server that cannot listen).
 // A test id may also carry a second rule after a comma: "slow,subset-fail".
-import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 // What ends this runner before it has written its tests is kept beside the
@@ -37,9 +37,10 @@ const evidence = process.env.SUPERCOV_EVIDENCE_DIR;
 if (process.env.FAKE_PIDS)
     appendFileSync(process.env.FAKE_PIDS, `${process.pid}\n`);
 mkdirSync(evidence, { recursive: true });
-// How long the runs before the first mutant's took, the longest of them, by
-// this process's own clock. The driver sets its limits from them: with fixed
-// times below, a baseline on a slow machine set a limit nothing passed.
+// How long the runs before the first mutant's took, the longest of them, from
+// when the driver wrote the job, as starting this process can take longer
+// than all it does. The driver sets its limits from them: with fixed times
+// below, a baseline on a slow machine set a limit nothing passed.
 const [begun, baseline] = ["begun", "baseline"].map((name) => join(dirname(process.env.FAKE_SUITE), name));
 if (mutant !== "-")
     writeFileSync(begun, "");
@@ -61,7 +62,7 @@ const remove = async (path) => {
 };
 process.on("exit", () => {
     if (!existsSync(begun))
-        writeFileSync(baseline, String(Math.max(longestBaseline(), process.uptime() * 1000)));
+        writeFileSync(baseline, String(Math.max(longestBaseline(), Date.now() - statSync(process.env.SUPERCOV_STRONG_JOB).mtimeMs)));
 });
 const write = (testId, status) => appendFileSync(join(evidence, "fake.mcdc.jsonl"), `${JSON.stringify({ testId, status, retry: 0 })}\n`);
 let failed = false;
