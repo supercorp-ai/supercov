@@ -26,6 +26,9 @@ const reports = {
   php: { covered: /^\s*Lines:\s+[1-9]/m },
   // coverlet's report, from its first line.
   csharp: { covered: /<coverage line-rate="(?:1|0\.\d*[1-9])/ },
+  // The report `dart test` writes, and the one `swift test` does.
+  dart: { file: 'coverage/lcov.info', covered: /^DA:\d+,[1-9]/m },
+  swift: { covered: /"covered":[1-9]/ },
   // Istanbul's, V8's and Node's own table.
   js: { covered: /^\W*all files\s*\|\s*[1-9]/im },
   // The fifth column is the instructions covered.
@@ -46,6 +49,8 @@ const edits = {
   cpp: (round) => `\ninline int supercov_edited() {\n  return ${round};\n}\n`,
   c: (round) => `\nint supercov_edited(void);\nint supercov_edited(void) {\n  return ${round};\n}\n`,
   csharp: (round) => `\nstatic class SupercovEdited\n{\n    internal static int Value() => ${round};\n}\n`,
+  dart: (round) => `\nint supercovEdited() => ${round};\n`,
+  swift: (round) => `\nfunc supercovEdited() -> Int { ${round} }\n`,
   js: (round) => `\nfunction supercovEdited() {\n  return ${round};\n}\n`,
   jvm: (round) => `\n  static int supercovEdited() {\n    return ${round};\n  }\n`,
   // Exported: a compiler told to refuse unused functions does.
@@ -127,6 +132,22 @@ const coverlet = ({ framework, tests, ...rest }) => {
     setup: `dotnet restore ${tests}`,
   };
 };
+
+// A package of a repository that holds many.
+const dart = (rest) => ({
+  ...rest,
+  native: 'dart test --coverage-path=coverage/lcov.info --branch-coverage',
+  setup: 'dart pub get',
+  test: 'dart test',
+});
+
+// Its report is among what was built, in a folder named after the machine.
+const swift = (rest) => ({
+  ...rest,
+  native: "swift test --enable-code-coverage && grep -om1 '\"covered\":[1-9]' $(find .build/ -path '*/codecov/*.json') | head -1",
+  setup: 'swift package resolve',
+  test: 'swift test',
+});
 
 const psr7 = {
   edit: 'src/Rfc7230.php',
@@ -238,6 +259,30 @@ const projects = {
     setup: 'COMPOSER_ROOT_VERSION=1.x-dev composer update --no-interaction --no-progress --quiet',
     test: 'vendor/bin/phpunit',
   },
+  'dart-path': dart({
+    directory: 'pkgs/path', edit: 'lib/src/utils.dart',
+    repo: 'https://github.com/dart-lang/core', ref: 'path-v1.9.1',
+  }),
+  'dart-args': dart({
+    directory: 'pkgs/args', edit: 'lib/src/utils.dart',
+    repo: 'https://github.com/dart-lang/core', ref: 'args-v2.7.0',
+  }),
+  'dart-markdown': dart({
+    directory: 'pkgs/markdown', edit: 'lib/src/util.dart',
+    repo: 'https://github.com/dart-lang/tools', ref: 'markdown-v7.4.0',
+  }),
+  'swift-rainbow': swift({
+    edit: 'Sources/Rainbow.swift',
+    repo: 'https://github.com/onevcat/Rainbow', ref: '4.2.2',
+  }),
+  'swift-log': swift({
+    edit: 'Sources/Logging/LogHandler.swift',
+    repo: 'https://github.com/apple/swift-log', ref: '1.18.0',
+  }),
+  'swift-argument-parser': swift({
+    edit: 'Sources/ArgumentParser/Parsing/ArgumentSet.swift',
+    repo: 'https://github.com/apple/swift-argument-parser', ref: '1.8.2',
+  }),
   'cpp-fmt': fmt.gcc,
   'cpp-fmt-clang': fmt.clang,
   'cpp-yaml': yaml.gcc,
@@ -596,9 +641,10 @@ function downloading(cwd, command, label) {
 
 // Each binary measures its own clone, so one's cache never serves another.
 function clone(label) {
-  const dir = resolve(output, '..', `project-${label}`);
+  const root = resolve(output, '..', `project-${label}`);
+  const dir = join(root, project.directory ?? '');
   if (!existsSync(dir)) {
-    shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${dir}`, `clone-${label}`);
+    shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${root}`, `clone-${label}`);
     if (project.setup) downloading(dir, project.setup, `setup-${label}`);
     if (label === 'native' && project.nativeSetup) downloading(dir, project.nativeSetup, `setup-native-${label}`);
   }
