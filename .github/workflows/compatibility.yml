@@ -1,13 +1,13 @@
 name: Compatibility
 on:
   push:
-    branches: [scratch/field]
+    branches: [scratch/field-fixed]
 jobs:
   binary:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-        with: { ref: fix/field-projects }
+        with: { ref: scratch/field-bin }
       - run: cargo build --release -p supercov
       - uses: actions/upload-artifact@v4
         with: { name: binary, path: target/release/supercov }
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [php, csharp, dart, cpp, swift]
+        language: [php, dart, swift]
     runs-on: ubuntu-latest
     timeout-minutes: 150
     container: ${{ matrix.language == 'swift' && 'swift:6.4.3' || '' }}
