@@ -986,7 +986,12 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
     // called btree's `len(n.children) > 0` to `>=` not infected, though
     // `ExampleBTreeG` kills it.
     let mut claimed = vec![0; evidence.global.len()];
-    let attributed = evidence.tests.iter().filter(|test| !test.unattributed);
+    // Where nothing was counted for the whole run there is nothing to claim.
+    let tests = evidence
+        .tests
+        .iter()
+        .filter(|_| !evidence.global.is_empty());
+    let attributed = tests.filter(|test| !test.unattributed);
     attributed
         .flat_map(|test| &test.probes)
         .for_each(|(probe, bits)| {
