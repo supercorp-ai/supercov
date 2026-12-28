@@ -10,13 +10,15 @@ const [major, minor] = process.versions.node.split(".").map(Number);
 
 // What a test's record says of its file, the same for each of its tests.
 let lastRecorded = {};
-function recordedFile(runner, file, kind) {
-    if (lastRecorded.runner !== runner || lastRecorded.file !== file || lastRecorded.kind !== kind)
+// The same for a process's life, and a read of its environment is a call into
+// Node, which each test's record would make.
+const TEST_KIND = process.env["SUPERCOV_TEST_KIND"];
+function recordedFile(runner, file) {
+    if (lastRecorded.runner !== runner || lastRecorded.file !== file)
         lastRecorded = {
             runner,
             file,
-            kind,
-            provenance: inferTestProvenance({ runner, file, explicitKind: kind }),
+            provenance: inferTestProvenance({ runner, file, explicitKind: TEST_KIND }),
             // A node:test worker owns a test file. Journals are read in path
             // order, and the first vectors read decide which witnesses a query
             // shows. Order files independently of the workers' names, keeping
@@ -101,6 +103,8 @@ function registeredAs(identity) {
  * test's id is worked out for what asks for it: a process or a server told of
  * the attempt, a strong pass, a subtest.
  */
+const RUN_ID = process.env["SUPERCOV_RUN_ID"] ?? "unscoped";
+const WORKER_ID = process.env["JEST_WORKER_ID"] ?? process.pid;
 class RunnerScope {
     #identity;
     #testId;
@@ -111,8 +115,8 @@ class RunnerScope {
         const token = processInstanceToken();
         this.#identity = identity;
         this.version = 1;
-        this.runId = process.env["SUPERCOV_RUN_ID"] ?? "unscoped";
-        this.workerId = `${identity.runner}-${process.env["JEST_WORKER_ID"] ?? process.pid}-${token}`;
+        this.runId = RUN_ID;
+        this.workerId = `${identity.runner}-${WORKER_ID}-${token}`;
         // The files named by it are read in its order, which is the same in
         // every run.
         this.testKey = identity.registrationOrdinal ? `${key}-${identity.registrationOrdinal}` : key;
@@ -343,8 +347,7 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
         return;
     const evidenceDirectory = isAbsolute(given) ? given : resolve(given);
     const testFile = localFile(identity.file);
-    const kind = process.env["SUPERCOV_TEST_KIND"];
-    const recorded = recordedFile(identity.runner, testFile, kind);
+    const recorded = recordedFile(identity.runner, testFile);
     const tags = identity.role || (identity.tags === undefined && !identity.name.includes("@")) ? [] : testTags(identity.tags, [identity.name]);
     const payload = {
         ...(identity.testId ? { testId: identity.testId } : { registration: registrationOf(identity) }),
@@ -358,7 +361,7 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
         ...(identity.role ? { role: identity.role } : {}),
         provenance: tags.length === 0
             ? recorded.provenance
-            : inferTestProvenance({ runner: identity.runner, file: testFile, explicitKind: kind, tags }),
+            : inferTestProvenance({ runner: identity.runner, file: testFile, explicitKind: TEST_KIND, tags }),
         ...(phases.length > 0 ? { phases } : {}),
         runtime,
         browser: [],
