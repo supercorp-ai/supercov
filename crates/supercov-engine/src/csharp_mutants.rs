@@ -133,7 +133,16 @@ fn innermost(points: &[(String, Span)], at: Span) -> Option<&(String, Span)> {
 pub(crate) fn note_maps(copy: &Path, builds: &[Build]) -> std::io::Result<()> {
     let maps = builds.iter();
     let maps = maps.map(|build| format!("{}\n{}\n", build.map.display(), build.output.display()));
-    fs::write(copy.join(STATE).join("maps"), maps.collect::<String>())
+    fs::write(copy.join(STATE).join("maps"), maps.collect::<String>())?;
+    // More projects are built faster side by side, and so are tests run.
+    let tests = builds.iter().filter(|build| build.tests).count();
+    let is_small = builds.len() <= 4 && tests == 1;
+    fs::write(copy.join(STATE).join("small"), is_small.to_string())
+}
+
+/// Whether the last build there was of a few projects, one of them tests.
+pub(crate) fn was_small(copy: &Path) -> bool {
+    fs::read_to_string(copy.join(STATE).join("small")).is_ok_and(|small| small == "true")
 }
 
 /// The builds that `note_maps` noted.
