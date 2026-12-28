@@ -82,7 +82,10 @@ jobs:
       - if: github.event_name == 'pull_request'
         run: node scripts/changelog.mjs check
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          # The main this checkout was merged with. The event names main as it
+          # was when the event was sent: a release merged between the two was
+          # taken for the pull request's own edit of CHANGELOG.md (2026-12-28).
+          BASE: HEAD^1
           TITLE: ${{ github.event.pull_request.title }}
           BRANCH: ${{ github.head_ref }}
       - id: affected
