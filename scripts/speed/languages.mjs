@@ -652,22 +652,23 @@ another('csharp-guardclauses', 'microsoft', microsoft(projects['csharp-guardclau
 another('csharp-mediatr', 'microsoft', microsoft(projects['csharp-mediatr']));
 another('csharp-fluentvalidation', 'microsoft', microsoft(projects['csharp-fluentvalidation']));
 // The code that has its source here, and not the tests: what coverlet
-// measures. It reports to a file beside the test project.
-const altcover = ({ test }, { version = '9.1.2', key } = {}) => {
+// measures. A build that writes no real paths into its symbols (`CI`) has none
+// here, and `only` names its library instead.
+const altcover = ({ test }, { version = '9.1.2', key, only } = {}) => {
   const [, , tests] = test.split(' ');
   const report = 'altcover-report.xml';
   return {
     covered: /<Summary [^>]*visitedSequencePoints="[1-9]/,
-    native: `find . -name '${report.replace('.xml', '*.xml')}' -delete && ${test} -p:AltCover=true -p:AltCoverForce=true -p:AltCoverLocalSource=true "-p:AltCoverAssemblyExcludeFilter=Tests?$" -p:AltCoverReport="$PWD/${report}"${key ? ` -p:AltCoverStrongNameKey="$PWD/${key}"` : ''} && cat altcover-report*.xml | grep -om1 '<Summary [^>]*>'`,
+    native: `find . -name '${report.replace('.xml', '*.xml')}' -delete && ${test} -p:AltCover=true -p:AltCoverForce=true ${only ? `"-p:AltCoverAssemblyFilter=^(?!${only})"` : '-p:AltCoverLocalSource=true'} "-p:AltCoverAssemblyExcludeFilter=Tests?$" -p:AltCoverReport="$PWD/${report}"${key ? ` -p:AltCoverStrongNameKey="$PWD/${key}"` : ''} && cat altcover-report*.xml | grep -om1 '<Summary [^>]*>'`,
     nativeSetup: `dotnet add ${tests} package AltCover --version ${version}`,
   };
 };
 another('csharp-guardclauses', 'altcover', altcover(projects['csharp-guardclauses']));
 // Signed, and the tests see its internals by that key.
-another('csharp-mediatr', 'altcover', altcover(projects['csharp-mediatr'], { key: 'MediatR.snk' }));
+another('csharp-mediatr', 'altcover', altcover(projects['csharp-mediatr'], { key: 'MediatR.snk', only: 'MediatR' }));
 another('csharp-fluentvalidation', 'altcover', altcover(projects['csharp-fluentvalidation']));
 // Its global.json asks for .NET 9's SDK, which AltCover 9 does not run on.
-another('csharp-morelinq', 'altcover', altcover(projects['csharp-morelinq'], { version: '8.9.3' }));
+another('csharp-morelinq', 'altcover', altcover(projects['csharp-morelinq'], { version: '8.9.3', only: 'MoreLinq' }));
 // OpenClover rewrites the sources before they are compiled, and reports after
 // the tests, both in the one command.
 const openclover = ({ test, directory = '' }) => {
@@ -679,9 +680,13 @@ const openclover = ({ test, directory = '' }) => {
     nativeSetup: undefined,
   };
 };
-another('jvm-gson', 'openclover', openclover({ ...projects['jvm-gson'], directory: 'gson/' }));
+// (It cannot read jsoup's sources: "unexpected token: private".) What it writes
+// into gson's gives warnings, which gson's build takes for errors.
+another('jvm-gson', 'openclover', {
+  ...openclover({ ...projects['jvm-gson'], directory: 'gson/' }),
+  nativeSetup: "sed -i 's|<failOnWarning>true|<failOnWarning>false|' pom.xml && grep -q '<failOnWarning>false' pom.xml",
+});
 another('jvm-commons-cli', 'openclover', openclover(projects['jvm-commons-cli']));
-another('jvm-jsoup', 'openclover', openclover(projects['jvm-jsoup']));
 another('jvm-commons-csv', 'openclover', openclover(projects['jvm-commons-csv']));
 another('jvm-kotlinpoet', 'kover', {
   covered: /<counter [^>]*covered="[1-9]/,
