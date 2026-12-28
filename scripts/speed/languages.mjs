@@ -564,7 +564,7 @@ const projects = {
     edit: 'lib/money/currency/loader.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rspec --seed 1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/RubyMoney/money', ref: 'v6.19.0',
+    repo: 'https://github.com/RubyMoney/money', ref: 'v7.2.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rspec --seed 1',
   },
