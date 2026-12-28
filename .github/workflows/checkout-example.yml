@@ -1,0 +1,56 @@
+name: Checkout verification example
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - examples/checkout-verification/**
+      # The guide quotes the recorded run, and the check holds it to it.
+      - docs/agent-loop.md
+      - crates/supercov-cli/assets/docs/agent-loop.md
+      - .github/workflows/checkout-example.yml
+  pull_request:
+    paths:
+      - examples/checkout-verification/**
+      # The guide quotes the recorded run, and the check holds it to it.
+      - docs/agent-loop.md
+      - crates/supercov-cli/assets/docs/agent-loop.md
+      - .github/workflows/checkout-example.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
+# after three minutes a segment, and the job goes on without it: a cache only
+# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
+# (the cancelled job kept no log) and the job's limit ended it; a restore
+# that stalls retries for up to ten minutes a segment by default.
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+
+jobs:
+  reproduce:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: examples/checkout-verification
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: examples/checkout-verification/package-lock.json
+      - uses: ./.github/actions/npm-ci
+        with:
+          directory: examples/checkout-verification
+      - run: npm run demo
+      - run: node scripts/verify-tutorial.mjs
+      - name: Package the tutorial starter
+        if: runner.os == 'Linux'
+        run: python3 scripts/package-starter.py "$RUNNER_TEMP/supercov-tutorial.zip"

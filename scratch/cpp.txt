@@ -1,8 +1,10 @@
-fmt|fmtlib/fmt||cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug|sh -c "cmake --build build -j4 && ctest --test-dir build"
-tinyxml2|leethomason/tinyxml2||true|make test
-yaml-cpp|jbeder/yaml-cpp||cmake -S . -B build -DYAML_CPP_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
-zlib|madler/zlib||./configure|make test
-lz4|lz4/lz4||true|make -C tests test-lz4-basic
-argparse|p-ranav/argparse||cmake -S . -B build -DARGPARSE_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
-spdlog|gabime/spdlog||cmake -S . -B build -DSPDLOG_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
+argparse|p-ranav/argparse||cmake -S . -B build -DARGPARSE_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && build/test/tests"
+cjson|DaveGamble/cJSON||cmake -S . -B build|sh -c "cmake --build build -j4 && ctest --test-dir build"
+cli11|CLIUtils/CLI11||cmake -S . -B build -DCLI11_BUILD_EXAMPLES=OFF|sh -c "cmake --build build -j4 && ctest --test-dir build -j4"
+jsoncpp|open-source-parsers/jsoncpp||cmake -S . -B build|sh -c "cmake --build build -j4 && ctest --test-dir build"
+pugixml|zeux/pugixml||cmake -S . -B build -DPUGIXML_BUILD_TESTS=ON|sh -c "cmake --build build -j4 && ctest --test-dir build"
+leveldb|google/leveldb||cmake -S . -B build -DLEVELDB_BUILD_BENCHMARKS=OFF|sh -c "cmake --build build -j4 && ctest --test-dir build -j4"
+googletest|google/googletest||cmake -S . -B build -Dgmock_build_tests=ON|sh -c "cmake --build build -j4 && ctest --test-dir build -j4"
+cxxopts|jarro2783/cxxopts||cmake -S . -B build|sh -c "cmake --build build -j4 && ctest --test-dir build"
+magic-enum|Neargye/magic_enum||cmake -S . -B build|sh -c "cmake --build build -j4 && ctest --test-dir build"
 inih|benhoyt/inih||true|bash -c "cd tests && ./unittest.sh"

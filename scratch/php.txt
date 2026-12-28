@@ -1,9 +1,11 @@
-monolog|Seldaek/monolog||composer install --no-interaction|vendor/bin/phpunit --exclude-group=Elasticsearch
-php-parser|nikic/PHP-Parser||composer install --no-interaction|vendor/bin/phpunit
-commonmark|thephpleague/commonmark||composer install --no-interaction|vendor/bin/phpunit
-psr7|guzzle/psr7||composer install --no-interaction|vendor/bin/phpunit --exclude-group internet
-brick-math|brick/math||composer install --no-interaction|vendor/bin/phpunit
+commonmark|thephpleague/commonmark||composer install --no-interaction|vendor/bin/phpunit --no-coverage --testsuite all
+brick-math|brick/math||composer install --no-interaction|env CALCULATOR=Native vendor/bin/phpunit
+twig|twigphp/Twig||composer install --no-interaction; vendor/bin/simple-phpunit install|vendor/bin/simple-phpunit
+carbon|briannesbitt/Carbon||composer install --no-interaction|vendor/bin/phpunit
+console|symfony/console||composer install --no-interaction; composer require --dev phpunit/phpunit -W --no-interaction|vendor/bin/phpunit
+uuid|ramsey/uuid||composer install --no-interaction|vendor/bin/phpunit
+flysystem|thephpleague/flysystem-local||composer install --no-interaction|vendor/bin/phpunit
+whoops|filp/whoops||composer install --no-interaction|vendor/bin/phpunit
+respect|Respect/Validation||composer install --no-interaction|vendor/bin/pest
+money|moneyphp/money||composer install --no-interaction|vendor/bin/phpunit
 phpdotenv|vlucas/phpdotenv||composer install --no-interaction|vendor/bin/phpunit
-laravel-permission|spatie/laravel-permission||composer install --no-interaction|vendor/bin/pest
-collections|doctrine/collections||composer install --no-interaction|vendor/bin/phpunit
-twig|twigphp/Twig||composer install --no-interaction|vendor/bin/phpunit

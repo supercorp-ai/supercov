@@ -1,0 +1,138 @@
+name: Slow tier
+
+# Self Coverage with its 100% gate, Compatibility, React, Next.js and the
+# release gates. A pull request merges on the fast tier (CI); this runs
+# (scripts/ci-tiers.mjs decide):
+#
+#   - on every push to main, in full: what merged, with whatever merged
+#     beside it. A newer push replaces the run of the one before, so a burst
+#     of merges is checked once, together. A merge with the tree of its pull
+#     request's head, which passed it in full there (a release pull request
+#     up to date with main), runs nothing again: its status says whose pass
+#     stands;
+#   - on a pull request, only every push to a release pull request and
+#     `full-ci` when it is added, in full. A release pull request cut from
+#     a commit of main that passed both tiers in full, changing only release
+#     files over it (the version, the changelog, the new recordings), runs
+#     its release gates alone: the rest is the same code, measured there. A
+#     ready pull request that changes engine code (crates/) runs Self
+#     Coverage alone on every push, on the tests the change can affect, its
+#     changed lines held to 100% (a draft waits, pending, until it is marked
+#     ready). Any other pull request's commit is
+#     given `Slow tier` success, "runs on main, after the merge", and runs
+#     nothing;
+#   - each night on main, in full;
+#   - by hand, in full: `gh workflow run slow-tier.yml --ref <branch>`.
+#
+# Its answer is the `Slow tier` commit status, which branch protection
+# requires and a release reads (publish.yml).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "15 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push or a newer `full-ci` replaces the run before it, and a push
+# makes a run on the commit before it moot: on main too, where the newest
+# push's run checks every merge before it. A label that asks for nothing is
+# a run of its own and cancels nothing.
+concurrency:
+  group: slow-tier-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.run_id || 'tier' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      statuses: write
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      full: ${{ steps.decide.outputs.full }}
+      self-coverage: ${{ steps.decide.outputs.self-coverage }}
+      self-coverage-only: ${{ steps.decide.outputs.self-coverage-only }}
+      released: ${{ steps.decide.outputs.released }}
+      sha: ${{ steps.decide.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+      - id: decide
+        run: node scripts/ci-tiers.mjs decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  self-coverage:
+    needs: decide
+    if: needs.decide.outputs.self-coverage == 'true'
+    uses: ./.github/workflows/self-coverage.yml
+    permissions:
+      contents: read
+      actions: read
+
+  compatibility:
+    needs: decide
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == '' && needs.decide.outputs.self-coverage-only != 'true'
+    uses: ./.github/workflows/compatibility.yml
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+
+  react:
+    needs: decide
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == '' && needs.decide.outputs.self-coverage-only != 'true'
+    uses: ./.github/workflows/react-compatibility.yml
+    permissions:
+      contents: read
+      actions: write
+
+  next:
+    needs: decide
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.released == '' && needs.decide.outputs.self-coverage-only != 'true'
+    uses: ./.github/workflows/next-compatibility.yml
+    permissions:
+      contents: read
+      actions: write
+
+  release-gates:
+    needs: decide
+    if: needs.decide.outputs.run == 'true' && needs.decide.outputs.self-coverage-only != 'true'
+    uses: ./.github/workflows/release-gates.yml
+    permissions:
+      contents: read
+      actions: write
+
+  # The `Slow tier` status of the commit: every workflow above passed (a
+  # skipped one was not needed: Self Coverage measured main's commit on its
+  # push already), or which failed.
+  verdict:
+    name: Slow tier
+    needs: [decide, self-coverage, compatibility, react, next, release-gates]
+    if: ${{ !cancelled() && needs.decide.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # Whether this run was cancelled, and which run set the status last.
+      actions: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+      - run: node scripts/ci-tiers.mjs report "Slow tier"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ toJSON(needs) }}
+          FULL: ${{ needs.decide.outputs.full }}
+          RELEASED: ${{ needs.decide.outputs.released }}
+          SHA: ${{ needs.decide.outputs.sha }}

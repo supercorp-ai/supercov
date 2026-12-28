@@ -1,7 +1,9 @@
-scrutor|khellang/Scrutor||dotnet restore|dotnet test
-yamldotnet|aaubry/YamlDotNet||dotnet restore|dotnet test YamlDotNet.Test
-csvhelper|JoshClose/CsvHelper||dotnet restore|dotnet test tests/CsvHelper.Tests
-autofac|autofac/Autofac||dotnet restore|dotnet test test/Autofac.Test
-spectre|spectreconsole/spectre.console||dotnet restore src/Spectre.Console.Tests|dotnet test src/Spectre.Console.Tests
-shouldly|shouldly/shouldly||dotnet restore src/Shouldly.Tests|dotnet test src/Shouldly.Tests
-morelinq|morelinq/MoreLINQ||dotnet tool restore; dotnet restore MoreLinq.Test|dotnet test MoreLinq.Test
+scrutor|khellang/Scrutor||dotnet restore -p:NuGetAudit=false|dotnet test -p:NuGetAudit=false
+fluentvalidation|FluentValidation/FluentValidation||dotnet restore src/FluentValidation.Tests|dotnet test src/FluentValidation.Tests
+serilog|serilog/serilog||dotnet restore test/Serilog.Tests|dotnet test test/Serilog.Tests
+humanizer|Humanizr/Humanizer||dotnet restore tests/Humanizer.Tests|dotnet test tests/Humanizer.Tests
+polly|App-vNext/Polly||dotnet restore test/Polly.Core.Tests|dotnet test test/Polly.Core.Tests
+stateless|dotnet-state-machine/stateless||dotnet restore test/Stateless.Tests|dotnet test test/Stateless.Tests
+guardclauses|ardalis/GuardClauses||dotnet restore|dotnet test
+commandline|commandlineparser/commandline||dotnet restore tests/CommandLine.Tests|dotnet test tests/CommandLine.Tests -f net8.0
+nodatime|nodatime/nodatime||dotnet restore src/NodaTime.Test|dotnet test src/NodaTime.Test

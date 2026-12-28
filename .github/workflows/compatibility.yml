@@ -3,7 +3,16 @@ on:
   push:
     branches: [scratch/field]
 jobs:
+  binary:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with: { ref: fix/field-projects }
+      - run: cargo build --release -p supercov
+      - uses: actions/upload-artifact@v4
+        with: { name: binary, path: target/release/supercov }
   field:
+    needs: binary
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +35,8 @@ jobs:
         with: { channel: stable }
       - if: matrix.language == 'swift'
         run: apt-get update -q && apt-get install -yq libsqlite3-dev zlib1g-dev
+      - uses: actions/download-artifact@v5
+        with: { name: binary, path: bin }
       - run: bash scratch/field.sh scratch/${{ matrix.language }}.txt
       - if: always()
         uses: actions/upload-artifact@v4
