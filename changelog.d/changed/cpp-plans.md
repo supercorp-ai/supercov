@@ -1,1 +1,1 @@
-- **C and C++: Supercov's own work around a run takes less time.** What there is to measure in a file is worked out again only if the file, or a macro of the project, changed, and takes less time where it is; so does reading what the tests reached.
+- **C and C++: Supercov's own work around a run takes less time.** What there is to measure in a file is worked out again only if the file, or a macro of the project, changed, and takes less time where it is; so does recording what each test reached, and reading it.

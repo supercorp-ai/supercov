@@ -136,7 +136,8 @@ impl<'s> Natives<'s> {
             }
             while !cursor.goto_next_sibling() {
                 around.pop();
-                below = cursor.goto_parent() && !around.is_empty();
+                cursor.goto_parent();
+                below = !around.is_empty();
                 if !below {
                     break;
                 }

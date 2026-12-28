@@ -358,15 +358,13 @@ impl Macros {
         for (name, definitions) in &self.definitions {
             say(name);
             say(&definitions.len().to_le_bytes());
-            for Definition {
-                parameters, body, ..
-            } in definitions
-            {
-                let count = parameters.as_ref().map_or(0, |all| all.len() + 1);
+            definitions.iter().for_each(|definition| {
+                let parameters = definition.parameters.as_ref();
+                let count = parameters.map_or(0, |all| all.len() + 1);
                 say(&count.to_le_bytes());
-                parameters.iter().flatten().for_each(|one| say(one));
-                say(body);
-            }
+                parameters.into_iter().flatten().for_each(|one| say(one));
+                say(&definition.body);
+            });
         }
         digest.finalize().into()
     }
