@@ -13,8 +13,11 @@ import { recordedTestId } from "../../runtime/javascript/runnerEvidence.cjs";
 const runner = resolve(import.meta.dirname, "fixtures/strong-jobs-runner.mjs");
 
 // A strong pass's driver over a runner whose tests do what `rules` says
-// (fixtures/strong-jobs-runner.mjs), each mutant's verdict by id.
-async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, baselineGraceMs = 1_500, build, command = () => [process.execPath, runner] }) {
+// (fixtures/strong-jobs-runner.mjs), each mutant's verdict by id. The
+// baselines' grace is long enough for a busy machine to start Node: with
+// 1.5 s a test file that passes was one that "does not finish without a
+// mutant", and its mutants' verdicts an error.
+async function pass({ tests, mutants, listed, rules, files, workers = 4, aloneGraceMs, baselineGraceMs = 5_000, build, command = () => [process.execPath, runner] }) {
     const root = mkdtempSync(join(tmpdir(), "supercov-strong-jobs-"));
     try {
         mkdirSync(join(root, ".supercov/frontend-evidence"), { recursive: true });
@@ -350,7 +353,7 @@ test("a job past its limit beside others runs again after a control before it is
     const mutants = Array.from({ length: 8 }, (_, n) => ({ id: `m${n}`, file: "src/a.js", candidates: [{ test: 0, reason: "infected" }] }));
     const listed = mutants.map(({ id }) => ({ id }));
     const rules = { "*": { w1: "locked" }, "src/a.js#0": { w1: "locked,fail" }, "src/a.js#7": { w1: "locked,fail" } };
-    const { verdicts, summary, errors } = await pass({ tests, mutants, listed, rules, files: { "t/w.test.js": ["w1", "w2"] }, workers: 8, aloneGraceMs: 10_000, baselineGraceMs: 5_000 });
+    const { verdicts, summary, errors } = await pass({ tests, mutants, listed, rules, files: { "t/w.test.js": ["w1", "w2"] }, workers: 8, aloneGraceMs: 10_000 });
     const status = Object.fromEntries(Object.entries(verdicts).map(([id, verdict]) => [id, verdict.status]));
     assert.deepEqual(status, { m0: "killed", m1: "survived", m2: "survived", m3: "survived", m4: "survived", m5: "survived", m6: "survived", m7: "killed" }, `${JSON.stringify({ summary, verdicts })}\n${errors}`);
     assert.ok(summary.controls >= 1, JSON.stringify(summary));
@@ -361,7 +364,7 @@ test("timed-out controls are retried and two timed-out copies switch to serial j
     const listed = [{ id: "survivor" }];
     for (const workers of [1, 2]) {
         const { verdicts, summary } = await pass({
-            tests, mutants, listed, workers, baselineGraceMs: 1_000,
+            tests, mutants, listed, workers, baselineGraceMs: 3_000,
             rules: { "*": { a1: `hang-first-${workers}` } },
             files: { "t/a.test.js": ["a1"] },
         });

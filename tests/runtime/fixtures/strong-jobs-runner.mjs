@@ -13,7 +13,9 @@
 //   baseline took, so eight jobs side by side wait longer than the limit
 //   their baseline sets, on a machine of any speed),
 //   "loaded" (once any job with a mutant has started, every job's test
-//   takes 2.5 s: a machine other work made slower after the baselines ran),
+//   takes 2.5 s, or four times the longest a baseline took and 1.5 s, past
+//   the limit it set: a machine other work made slower after the baselines
+//   ran),
 //   "stops" (marks the pass as told to stop, `stopped-at` beside its
 //   results, and the process ends, nothing written: a job the stop ended),
 //   "port" (holds its file's fixed port for 0.3 s, and fails where another
@@ -35,6 +37,32 @@ const evidence = process.env.SUPERCOV_EVIDENCE_DIR;
 if (process.env.FAKE_PIDS)
     appendFileSync(process.env.FAKE_PIDS, `${process.pid}\n`);
 mkdirSync(evidence, { recursive: true });
+// How long the runs before the first mutant's took, the longest of them, by
+// this process's own clock. The driver sets its limits from them: with fixed
+// times below, a baseline on a slow machine set a limit nothing passed.
+const [begun, baseline] = ["begun", "baseline"].map((name) => join(dirname(process.env.FAKE_SUITE), name));
+if (mutant !== "-")
+    writeFileSync(begun, "");
+const longestBaseline = () => existsSync(baseline) ? Number(readFileSync(baseline, "utf8")) : 0;
+// Windows refuses to remove a file that something else holds open, for as long
+// as it does: a job that ended there had tested nothing.
+const remove = async (path) => {
+    for (let left = 100;; left -= 1) {
+        try {
+            rmSync(path, { force: true });
+            return;
+        }
+        catch (error) {
+            if (left === 0)
+                throw error;
+            await new Promise((done) => setTimeout(done, 10));
+        }
+    }
+};
+process.on("exit", () => {
+    if (!existsSync(begun))
+        writeFileSync(baseline, String(Math.max(longestBaseline(), process.uptime() * 1000)));
+});
 const write = (testId, status) => appendFileSync(join(evidence, "fake.mcdc.jsonl"), `${JSON.stringify({ testId, status, retry: 0 })}\n`);
 let failed = false;
 for (const [file, chosen] of Object.entries(job.files)) {
@@ -49,11 +77,8 @@ for (const [file, chosen] of Object.entries(job.files)) {
         if (also === "slow" || rule === "slow")
             await new Promise((done) => setTimeout(done, 800));
         if (also === "loaded" || rule === "loaded") {
-            const slowed = join(dirname(process.env.FAKE_SUITE), "slowed");
-            if (mutant !== "-")
-                writeFileSync(slowed, "");
-            if (existsSync(slowed))
-                await new Promise((done) => setTimeout(done, 2_500));
+            if (existsSync(begun))
+                await new Promise((done) => setTimeout(done, Math.max(2_500, longestBaseline() * 4 + 1_500)));
         }
         if (also === "locked" || rule === "locked") {
             // Released when its holder ends, however it ends, as Cargo's is.
@@ -99,24 +124,16 @@ for (const [file, chosen] of Object.entries(job.files)) {
                         }
                     }
                     if (ended && holderOf() === holder)
-                        rmSync(lock, { force: true });
+                        await remove(lock);
                     await new Promise((done) => setTimeout(done, 10));
                 }
             }
-            rmSync(mine);
+            await remove(mine);
             // With a fixed 0.8 s, a baseline of 1.7 s on a busy Mac set a
             // limit that no job of the eight waited past.
-            // Only the runs before the first mutant's count: a control waits
-            // for the jobs beside it.
-            const [baseline, begun] = [`${lock}.baseline`, `${lock}.begun`];
-            const longest = existsSync(baseline) ? Number(readFileSync(baseline, "utf8")) : 0;
-            if (mutant !== "-")
-                writeFileSync(begun, "");
-            await new Promise((done) => setTimeout(done, mutant === "-" ? 100 : Math.max(800, longest * 0.8)));
-            if (!existsSync(begun))
-                writeFileSync(baseline, String(Math.max(longest, process.uptime() * 1000)));
+            await new Promise((done) => setTimeout(done, mutant === "-" ? 100 : Math.max(800, longestBaseline() * 0.8)));
             if (holderOf() === String(process.pid))
-                rmSync(lock, { force: true });
+                await remove(lock);
         }
         let portTaken = false;
         if (also === "port" || rule === "port") {
@@ -124,7 +141,7 @@ for (const [file, chosen] of Object.entries(job.files)) {
             try {
                 writeFileSync(port, String(process.pid), { flag: "wx" });
                 await new Promise((done) => setTimeout(done, 300));
-                rmSync(port, { force: true });
+                await remove(port);
             }
             catch {
                 portTaken = true;
