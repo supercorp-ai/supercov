@@ -185,7 +185,15 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
     const lines = [];
     const jobsOf = (run, attempt) => pages(`repos/${repository}/actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`, 'jobs');
     for (const { run, attempt, passed } of passedOnRetry(runs)) {
-      const jobs = failedThenPassed(jobsOf(run, attempt), jobsOf(passed.run, passed.attempt));
+      let jobs;
+      try {
+        jobs = failedThenPassed(jobsOf(run, attempt), jobsOf(passed.run, passed.attempt));
+      } catch (error) {
+        // GitHub answers a server error for some runs' jobs, each time it is
+        // asked: the others are still told.
+        console.log(`[flaky-tests] the jobs of run ${run.id} could not be read: ${error.message.split('\n')[0]}`);
+        continue;
+      }
       for (const job of jobs) {
         let tests = [];
         try {
