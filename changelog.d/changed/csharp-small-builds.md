@@ -1,1 +1,1 @@
-- **C#: runs of small projects take less time.** From the second run on, `dotnet test` of up to four projects, one of them tests, builds in one process, where MSBuild would start one for each core only for that run. After an edit of MoreLINQ a run takes 7.1 s instead of 9.7 s.
+- **C#: runs of small projects take less time.** From the second run on, `dotnet test` of up to four projects, one of them tests, builds in one process, where MSBuild would start one for each core only for that run. After an edit of MoreLINQ a run takes 6.2 s instead of 8.0 s.
