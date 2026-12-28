@@ -29,6 +29,8 @@ use crate::child_signal_guard::{
 };
 use crate::fault_fs as fs;
 use crate::fault_process::Launch as _;
+#[cfg(unix)]
+use crate::process_supervision::value_in;
 use crate::strong_driver::{PHASE, STOPPED_AT};
 use crate::strong_plan::Verdict;
 use crate::swift_build::{Built, Package};
@@ -1148,6 +1150,14 @@ struct Heard {
     last: String,
 }
 
+/// A variable for one command and all that it starts.
+#[cfg(unix)]
+fn started_as() -> String {
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    let number = STARTED.fetch_add(1, Ordering::Relaxed);
+    format!("SUPERCOV_SWIFT_STARTED_{}_{number}", std::process::id())
+}
+
 /// Starts `command`, and ends it at the first failure it reports, or once it
 /// has taken too long or too much: how it ended, and how many tests it says it
 /// ran. The user's own command runs to its end, which is what counts for it.
@@ -1162,7 +1172,10 @@ pub(crate) fn watched(
     let pipe = pipe.and_then(|(read, write)| write.try_clone().map(|other| (read, write, other)));
     process_group(command);
     #[cfg(unix)]
+    let own = started_as();
+    #[cfg(unix)]
     {
+        command.env(&own, "1");
         use std::os::unix::process::CommandExt as _;
         // SAFETY: it only sets a limit of the new process.
         unsafe {
@@ -1240,8 +1253,13 @@ pub(crate) fn watched(
     } else {
         kill_group(&mut child);
     }
-    // What a process that is gone left in such a group is nowhere to be found,
-    // and is not waited for.
+    // What a process that is gone left in such a group is found by what it was
+    // started with, once it is seen to hold the pipe open.
+    #[cfg(unix)]
+    if end.recv_timeout(LEFT) == Err(mpsc::RecvTimeoutError::Timeout) {
+        let was_given = |environment: &[OsString]| value_in(environment, &own).is_some();
+        crate::last_resort::end(was_given);
+    }
     let _ = end.recv_timeout(LEFT);
     let heard = std::mem::take(&mut *heard.lock().expect("no thread panics"));
     let ended = match (heard.failure, late, status) {
@@ -1431,8 +1449,18 @@ mod tests {
         }
         let (ended, started) = apart_then("sleep 0.3; echo no; exit 3");
         assert_eq!(ended, Ended::Failed("exit status: 3: no".into(), None));
+        // macOS shows nobody what its own programs were started with, and this
+        // is one of them; a program of tests is not.
+        #[cfg(target_os = "macos")]
         // SAFETY: it was started here.
-        unsafe { libc::kill(started, libc::SIGKILL) };
+        unsafe {
+            libc::kill(started, libc::SIGKILL);
+        }
+        let since = Instant::now();
+        while is_there(started) {
+            assert!(since.elapsed() < Duration::from_secs(9), "it was left");
+            std::thread::sleep(LOOK);
+        }
         std::fs::remove_file(&place).unwrap();
         assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
         assert_eq!(

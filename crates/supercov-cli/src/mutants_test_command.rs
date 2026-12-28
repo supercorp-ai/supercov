@@ -3870,6 +3870,10 @@ fn run_language(
             results: results.clone(),
         },
     };
+    let _watch = pass
+        .watchdog_program
+        .as_deref()
+        .and_then(supercov_engine::last_resort::watch);
     let mut diagnostics = std::io::stderr();
     let progress = Progress::start(
         results,

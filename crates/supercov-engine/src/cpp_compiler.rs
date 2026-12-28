@@ -104,13 +104,14 @@ fn name_of(program: &Path) -> String {
     }
 }
 
-/// Every name in `PATH` that is a compiler's or runs one.
-fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
+/// Every compiler there may be, and those of `programs` that are one by
+/// their name.
+fn compiler_names(programs: &BTreeSet<String>) -> BTreeSet<String> {
     let known = COMPILERS.iter().chain(&LAUNCHERS).chain(&OF_WINDOWS);
     let mut names = known
         .map(|name| (*name).to_owned())
         .collect::<BTreeSet<_>>();
-    names.extend(names_in(paths, None).into_iter().filter(|name| {
+    let named = programs.iter().filter(|name| {
         let Some((kind, version)) = name.rsplit_once('-') else {
             return false;
         };
@@ -121,7 +122,8 @@ fn compiler_names(paths: &OsStr) -> BTreeSet<String> {
         // `x86_64-linux-gnu-gcc`, and with a version `…-gcc-14`.
         let compiler = |name: &str| COMPILERS.contains(&name.rsplit('-').next().unwrap_or(name));
         numbered && compiler(kind) || compiler(name)
-    }));
+    });
+    names.extend(named.cloned());
     names
 }
 
@@ -144,7 +146,7 @@ pub(crate) fn make_tools(state: &State, program: &Path, paths: &OsStr) -> Result
     #[cfg(windows)]
     link(program, &tools.join(executable(VISUAL_STUDIO))).map_err(failed)?;
     let real = names_in(paths, None);
-    let names = compiler_names(paths).into_iter();
+    let names = compiler_names(&real).into_iter();
     // One that is not here is not here for the project's build either.
     let mut linked = names
         .filter(|name| real.contains(name))
@@ -1470,7 +1472,7 @@ mod tests {
         ] {
             std::fs::write(directory.path().join(name), "").unwrap();
         }
-        let names = compiler_names(directory.path().as_os_str());
+        let names = compiler_names(&names_in(directory.path().as_os_str(), None));
         let odd = names.iter().filter(|name| name.contains('-'));
         assert_eq!(
             odd.collect::<Vec<_>>(),

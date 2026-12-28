@@ -4,7 +4,7 @@
 //! `#if`s a compiler kept, so what there is to cover is known after the tests
 //! ran: what no compiler read is not the tests' to reach.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -14,6 +14,7 @@ use crate::cpp_instrumenter::{CppFile, CppLimitation};
 use crate::cpp_project::{Dropped, PreparedCppProject, State};
 use crate::fault_fs as fs;
 use crate::go_instrumenter::{GoProbe, GoProbeTarget, stable_obligation_id};
+use crate::interned::FastMap;
 use crate::source_discovery::{ExplicitSourceRoots, automatic_scope};
 
 /// A run's obligations, and what each number of the run's proves of them.
@@ -23,9 +24,9 @@ pub(crate) struct Measured {
     pub(crate) probes: BTreeMap<u64, GoProbe>,
     pub(crate) widths: Vec<u8>,
     /// The probes each number proves.
-    pub(crate) proven: HashMap<u32, Vec<u32>>,
+    pub(crate) proven: FastMap<u32, Vec<u32>>,
     /// The decision and the vector of each number that is a way through one.
-    pub(crate) ways: HashMap<u32, (u32, u64)>,
+    pub(crate) ways: FastMap<u32, (u32, u64)>,
     /// How many files a compiler read.
     pub(crate) files: usize,
 }
@@ -307,8 +308,8 @@ pub(crate) fn measure(
             },
             probes: BTreeMap::new(),
             widths: Vec::new(),
-            proven: HashMap::new(),
-            ways: HashMap::new(),
+            proven: FastMap::default(),
+            ways: FastMap::default(),
             files: 0,
         },
         first: 0,

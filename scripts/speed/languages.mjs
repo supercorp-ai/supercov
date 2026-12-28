@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 
 // What shows that a native tool measured the run: covered code, in a report
 // the run wrote (`file`, removed before it) or in what it printed. A project
@@ -70,7 +70,7 @@ const editedText = (language, file, text, round) => {
 };
 
 // SimpleCov around a whole command, with branches.
-const simplecov = '(grep -q simplecov Gemfile || echo \'gem "simplecov", "0.22.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb';
+const simplecov = '(grep -q simplecov Gemfile || echo \'gem "simplecov", "1.4.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb';
 
 // PHPUnit with a coverage extension that is installed and not enabled, so the
 // plain run has none.
@@ -91,12 +91,16 @@ const cmake = ({ options = '', source, programs, ...rest }) => {
     gcc: {
       ...rest, test,
       setup: both(gcc, ''),
-      nativeSetup: `python3 -m venv .venv && .venv/bin/pip install -q gcovr==8.3 && rm -r build && ${both(gcc, '--coverage')}`,
+      configure: `rm -r build && ${both(gcc, '')}`,
+      nativeConfigure: `rm -r build && ${both(gcc, '--coverage')}`,
+      nativeSetup: `python3 -m venv .venv && .venv/bin/pip install -q gcovr==8.9 && rm -r build && ${both(gcc, '--coverage')}`,
       native: `find build -name '*.gcda' -delete && ${test} && .venv/bin/gcovr -r . --gcov-executable gcov-13 -j 4 --merge-mode-functions=separate ${filters} build`,
     },
     clang: {
       ...rest, test,
       setup: both(clang, ''),
+      configure: `rm -r build && ${both(clang, '')}`,
+      nativeConfigure: `rm -r build && ${both(clang, '-fprofile-instr-generate -fcoverage-mapping')}`,
       nativeSetup: `rm -r build && ${both(clang, '-fprofile-instr-generate -fcoverage-mapping')}`,
       native: `rm -rf profiles && LLVM_PROFILE_FILE="$PWD/profiles/%p-%m.profraw" ${test} && llvm-profdata-18 merge -sparse -o all.profdata profiles/*.profraw && llvm-cov-18 report -instr-profile=all.profdata $(find build -type f -executable -name '${programs}' -printf '-object %p ')`,
     },
@@ -121,14 +125,13 @@ const cli11 = cmake({
   options: '-DCLI11_BUILD_EXAMPLES=OFF -DCLI11_BUILD_DOCS=OFF', repo: 'https://github.com/CLIUtils/CLI11', ref: 'v2.4.2',
 });
 
-// coverlet as `dotnet test --collect` runs it, in a project that has it or
-// gets it, and its report's first line.
+// coverlet as `dotnet test --collect` runs it, and its report's first line.
 const coverlet = ({ framework, tests, ...rest }) => {
   const test = `dotnet test ${tests} -f ${framework}`;
   return {
     ...rest, test,
     native: `rm -rf coverlet-results && ${test} --collect "XPlat Code Coverage" --results-directory coverlet-results && grep -h "<coverage " coverlet-results/*/coverage.cobertura.xml`,
-    nativeSetup: `grep -q coverlet.collector ${tests} || dotnet add ${tests} package coverlet.collector --version 10.1.1`,
+    nativeSetup: `dotnet add ${tests} package coverlet.collector --version 10.1.1`,
     setup: `dotnet restore ${tests}`,
   };
 };
@@ -189,7 +192,7 @@ const projects = {
   'python-click': {
     edit: 'src/click/utils.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=click --cov-branch',
-    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
     repo: 'https://github.com/pallets/click', ref: '8.1.7',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
@@ -197,7 +200,7 @@ const projects = {
   'python-h11': {
     edit: 'h11/_util.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=h11 --cov-branch',
-    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
     repo: 'https://github.com/python-hyper/h11', ref: 'v0.14.0',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
@@ -220,14 +223,14 @@ const projects = {
     edit: 'lib/rack/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/rack/rack', ref: 'v3.1.8',
+    repo: 'https://github.com/rack/rack', ref: 'v3.2.9',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake test TESTOPTS=--seed=1',
   },
   'python-jinja': {
     edit: 'src/jinja2/utils.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=jinja2 --cov-branch',
-    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
     repo: 'https://github.com/pallets/jinja', ref: '3.1.4',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 trio',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
@@ -236,7 +239,7 @@ const projects = {
     edit: 'lib/liquid/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake base_test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/Shopify/liquid', ref: 'v5.5.0',
+    repo: 'https://github.com/Shopify/liquid', ref: 'v5.6.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rake base_test TESTOPTS=--seed=1',
   },
@@ -334,6 +337,7 @@ const projects = {
   'js-express': {
     edit: 'lib/utils.js',
     native: 'npx nyc --exclude examples --exclude test --exclude benchmarks --reporter=text npm test',
+    nativeSetup: 'npm install --no-save --no-audit --no-fund nyc@18.0.0',
     repo: 'https://github.com/expressjs/express', ref: 'v5.1.0',
     // Its tests open thousands of servers. The closed connections of the runs
     // before hold their ports for a minute and slow each search for a free one:
@@ -341,23 +345,25 @@ const projects = {
     setup: 'npm install --no-audit --no-fund && sudo sysctl -q -w net.ipv4.tcp_max_tw_buckets=0',
     test: 'npm test',
   },
+  // What a JVM project's setup downloads and compiles is there for every first
+  // run; what it compiled is cleaned away, since Supercov's copy has none of it.
   'jvm-gson': {
     edit: 'gson/src/main/java/com/google/gson/internal/Primitives.java',
     // Surefire's `argLine` in its POM replaces the one JaCoCo sets, so its
     // agent never started: `@{argLine}` is how a project keeps both.
     nativeSetup: "sed -i 's|<argLine>--illegal-access=deny</argLine>|<argLine>@{argLine} --illegal-access=deny</argLine>|' gson/pom.xml && grep -q '@{argLine}' gson/pom.xml",
     nativeReport: 'gson/target/site/jacoco/jacoco.csv',
-    native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report -pl gson',
+    native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.16:report -pl gson',
     repo: 'https://github.com/google/gson', ref: 'gson-parent-2.11.0',
-    setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson',
+    setup: 'mvn -q -B -DskipTests install -pl gson -am && mvn -q -B test -pl gson && mvn -q -B clean -pl gson',
     test: 'mvn -q -B test -pl gson',
   },
   'jvm-commons-cli': {
     edit: 'src/main/java/org/apache/commons/cli/Util.java',
-    // Its parent POM runs JaCoCo 0.8.12 in the test phase: plain skips it.
-    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
+    // Its parent POM runs JaCoCo in the test phase: plain skips it.
+    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Dcommons.jacoco.version=0.8.16 test org.jacoco:jacoco-maven-plugin:0.8.16:report',
     repo: 'https://github.com/apache/commons-cli', ref: 'rel/commons-cli-1.9.0',
-    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install',
+    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip install && mvn -q -B clean',
     test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
   },
 
@@ -403,6 +409,7 @@ const projects = {
     // Its pathological inputs are tests of how long the parser takes, and
     // `test/cjs.js` is one of the built bundle.
     native: 'npx c8 --exclude dist --exclude test --reporter=text mocha --ignore test/pathological.mjs --ignore test/cjs.js',
+    nativeSetup: 'npm install --no-save --no-audit --no-fund c8@12.0.0',
     repo: 'https://github.com/markdown-it/markdown-it', ref: '14.1.0',
     setup: 'npm install --no-audit --no-fund',
     test: 'npx mocha --ignore test/pathological.mjs --ignore test/cjs.js',
@@ -414,6 +421,7 @@ const projects = {
     env: { NODE_OPTIONS: '--no-experimental-strip-types' },
     // The ignored tests expect the words of an older V8's JSON errors.
     native: 'npx nyc --reporter=text mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts',
+    nativeSetup: 'npm install --no-save --no-audit --no-fund --legacy-peer-deps nyc@18.0.0',
     repo: 'https://github.com/nestjs/nest', ref: 'v10.4.15',
     setup: 'npm ci --no-audit --no-fund',
     test: 'npx mocha "packages/**/*.spec.ts" --ignore packages/microservices/test/json-socket/message-parsing.spec.ts',
@@ -421,7 +429,7 @@ const projects = {
   'js-p-queue': {
     edit: 'source/lower-bound.ts',
     native: 'npx c8 --reporter=text ava',
-    nativeSetup: 'npm install --no-save --no-audit --no-fund c8@10.1.3',
+    nativeSetup: 'npm install --no-save --no-audit --no-fund c8@12.0.0',
     repo: 'https://github.com/sindresorhus/p-queue', ref: 'v8.0.1',
     setup: 'npm install --no-audit --no-fund',
     test: 'npx ava',
@@ -454,7 +462,7 @@ const projects = {
   'python-flask': {
     edit: 'src/flask/helpers.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=flask --cov-branch',
-    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
     repo: 'https://github.com/pallets/flask', ref: '3.1.0',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 asgiref==3.8.1 blinker==1.9.0 click==8.1.8 itsdangerous==2.2.0 jinja2==3.1.5 python-dotenv==1.0.1 werkzeug==3.1.3',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
@@ -463,7 +471,7 @@ const projects = {
     edit: 'rich/_ratio.py',
     env: { TERM: 'unknown' },
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=rich --cov-branch',
-    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
     repo: 'https://github.com/Textualize/rich', ref: 'v13.9.4',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 attrs==24.3.0 pygments==2.18.0',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
@@ -471,7 +479,7 @@ const projects = {
   'python-attrs': {
     edit: 'src/attr/_cmp.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=attr --cov=attrs --cov-branch',
-    nativeSetup: '.venv/bin/pip install -q pytest-cov==6.0.0',
+    nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
     repo: 'https://github.com/python-attrs/attrs', ref: '24.3.0',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pytest==8.3.3 hypothesis==6.122.3 cloudpickle==3.1.0 pympler==1.1',
     test: '.venv/bin/python -m pytest -q -p no:cacheprovider',
@@ -480,7 +488,7 @@ const projects = {
   'python-markdown': {
     edit: 'markdown/util.py',
     native: '.venv/bin/python -m coverage run --branch --source=markdown -m unittest discover tests && .venv/bin/python -m coverage report',
-    nativeSetup: '.venv/bin/pip install -q coverage==7.6.9',
+    nativeSetup: '.venv/bin/pip install -q coverage==7.18.1',
     repo: 'https://github.com/Python-Markdown/markdown', ref: '3.11.5',
     setup: 'python -m venv .venv && .venv/bin/pip install -q -e . pyyaml==6.0.2',
     test: '.venv/bin/python -m unittest discover tests',
@@ -546,7 +554,7 @@ const projects = {
     edit: 'lib/i18n/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.14.6',
+    repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.15.2',
     // Its last test changes an array that is a hash's key, and fails in one
     // plain run of 200.
     setup: "sed -i '/^class I18nCustomInterpolationPatternTest/,$d' test/i18n/interpolate_test.rb && bundle config set --local path vendor/bundle && bundle install --quiet",
@@ -556,23 +564,23 @@ const projects = {
     edit: 'lib/money/currency/loader.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rspec --seed 1',
     nativeSetup: simplecov,
-    repo: 'https://github.com/RubyMoney/money', ref: 'v6.19.0',
+    repo: 'https://github.com/RubyMoney/money', ref: 'v7.2.0',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
     test: 'bundle exec rspec --seed 1',
   },
   'jvm-jsoup': {
     edit: 'src/main/java/org/jsoup/internal/Normalizer.java',
     nativeSetup: "sed -i 's|<argLine>-Xss640k</argLine>|<argLine>@{argLine} -Xss640k</argLine>|' pom.xml && grep -q '@{argLine}' pom.xml",
-    native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.13:report',
+    native: 'mvn -q -B org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.16:report',
     repo: 'https://github.com/jhy/jsoup', ref: 'jsoup-1.18.3',
-    setup: 'mvn -q -B test',
+    setup: 'mvn -q -B test && mvn -q -B clean',
     test: 'mvn -q -B test',
   },
   'jvm-commons-csv': {
     edit: 'src/main/java/org/apache/commons/csv/Constants.java',
-    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip test org.jacoco:jacoco-maven-plugin:0.8.12:report',
+    native: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Dcommons.jacoco.version=0.8.16 test org.jacoco:jacoco-maven-plugin:0.8.16:report',
     repo: 'https://github.com/apache/commons-csv', ref: 'rel/commons-csv-1.12.0',
-    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip -Dmaven.javadoc.skip install',
+    setup: 'mvn -q -B -Drat.skip -Djapicmp.skip -Dmaven.javadoc.skip install && mvn -q -B clean',
     test: 'mvn -q -B -Drat.skip -Djapicmp.skip -Danimal.sniffer.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djacoco.skip test',
   },
   // Kotlin, built by Gradle, which runs no unchanged test unless its results
@@ -582,10 +590,61 @@ const projects = {
     native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'jacoco-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:jacocoTestReport`,
     nativeReport: 'kotlinpoet/build/reports/jacoco/test/jacocoTestReport.csv',
     repo: 'https://github.com/square/kotlinpoet', ref: '1.14.2',
-    setup: './gradlew -q :kotlinpoet:test',
+    setup: './gradlew -q :kotlinpoet:test && ./gradlew -q clean',
     test: './gradlew -q :kotlinpoet:cleanTest :kotlinpoet:test',
   },
 };
+
+// The other tools that a language's users choose, each on a project that is
+// here with the usual one already. `covered` shows that it measured, where it
+// says so in its own way.
+const another = (of, name, tool) => { projects[`${of}-${name}`] = { ...projects[of], ...tool }; };
+const pytest = '-m pytest -q -p no:cacheprovider';
+const slipcover = (source) => ({
+  covered: /"percent_covered": [1-9]/,
+  native: `.venv/bin/python -m slipcover --branch --json --out slipcover.json --source ${source} ${pytest} -W ignore::pytest.PytestAssertRewriteWarning && grep -o '"percent_covered": [1-9][0-9.]*' slipcover.json | tail -1`,
+  nativeSetup: '.venv/bin/pip install -q slipcover==1.1.0',
+});
+another('python-click', 'slipcover', slipcover('src/click'));
+another('python-jinja', 'slipcover', slipcover('src/jinja2'));
+another('python-rich', 'slipcover', slipcover('rich'));
+// What coverage.py does with branches from Python 3.14 on, which the workflow
+// gives these.
+const sysmon = (source) => ({
+  native: `COVERAGE_CORE=sysmon .venv/bin/python ${pytest} --cov=${source} --cov-branch`,
+  nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
+});
+another('python-click', 'sysmon', sysmon('click'));
+another('python-h11', 'slipcover', slipcover('h11'));
+another('python-h11', 'sysmon', sysmon('h11'));
+const tarpaulin = (more) => ({
+  covered: /^[1-9][\d.]*% coverage/m,
+  native: `cargo tarpaulin --engine llvm --skip-clean --tests ${more}`,
+});
+another('rust-semver', 'tarpaulin', tarpaulin(''));
+another('rust-url', 'tarpaulin', tarpaulin('--package url'));
+const microsoft = ({ test }) => ({
+  native: `rm -rf own-results && ${test} --collect "Code Coverage;Format=cobertura" --results-directory own-results && grep -rh --include='*.xml' "<coverage " own-results`,
+  // The one a project's tests bring can be from before it was for Linux.
+  nativeSetup: `dotnet add ${test.split(' ')[2]} package Microsoft.CodeCoverage --version 18.13.0`,
+});
+another('csharp-guardclauses', 'microsoft', microsoft(projects['csharp-guardclauses']));
+another('csharp-mediatr', 'microsoft', microsoft(projects['csharp-mediatr']));
+another('csharp-fluentvalidation', 'microsoft', microsoft(projects['csharp-fluentvalidation']));
+another('jvm-kotlinpoet', 'kover', {
+  covered: /<counter [^>]*covered="[1-9]/,
+  native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'kover-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:koverXmlReport`,
+  nativeReport: 'kotlinpoet/build/reports/kover/report.xml',
+});
+another('js-ufo', 'istanbul', {
+  native: 'npx vitest run --coverage --coverage.provider=istanbul --coverage.reporter=text',
+  nativeSetup: 'pnpm add -D @vitest/coverage-istanbul@$(node -p "require(\'vitest/package.json\').version")',
+});
+another('js-commander-jest', 'v8', { native: 'npx jest --coverage --coverageProvider=v8 --coverageReporters=text' });
+// SimpleCov as it is without being asked for branches.
+const linesOnly = { nativeSetup: simplecov.replace(' { enable_coverage :branch }', '') };
+another('ruby-rack', 'lines', linesOnly);
+another('ruby-liquid', 'lines', linesOnly);
 
 // The workflow asks which projects there are.
 if (process.argv[2] === '--projects') {
@@ -692,20 +751,27 @@ const native = process.env.SPEED_NATIVE === '1' && project.native ? clone('nativ
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
+// A first run configures the build where one has to be configured: Supercov
+// does it for its own copy, inside its run, so the others' is timed too.
+const configured = (kind, dir, command) =>
+  kind === 'cold' && command ? shell(dir, command, `cold-configure-${basename(dir)}`).seconds : 0;
+
 function measure(variant, round, kind) {
   if (variant === 'plain') {
+    const before = configured(kind, plainDir, project.configure);
     const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
-    record({ project: name, variant, round, kind, seconds, status });
+    record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
   if (variant === 'native') {
     const report = reports[name.split('-')[0]];
     const file = report.file && join(native, project.nativeReport ?? report.file);
     if (file) rmSync(file, { force: true });
+    const before = configured(kind, native, project.nativeConfigure);
     const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
     const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
-    assert.match(written, report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
-    record({ project: name, variant, round, kind, seconds, status });
+    assert.match(written, project.covered ?? report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
+    record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
   const binary = binaries.find(({ label }) => label === variant);
