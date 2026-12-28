@@ -654,6 +654,7 @@ fn run_direct_python_in(
             copy_tree(&python_directory, &debug_directory)?;
         }
         kept.keep(&python_directory, same_runtime && same_plan);
+        // fault-site: python-run.run-direct-python-in.work-cleared
         remove_scratch_tree_deferred(&root, &python_directory)
             .map_err(|error| error.to_string())?;
         crate::lifecycle::sweep_trash_in_background(&root);

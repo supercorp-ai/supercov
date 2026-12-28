@@ -23512,7 +23512,7 @@ fn a_python_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@2",
             "fs.create_dir_all@3",
             "fs.create_dir_all@4",
-            "fs.create_dir_all@8",
+            "fs.create_dir_all#python-run.run-direct-python-in.work-cleared",
             "fs.write@2",
             "fs.write@10 => python-run.kept.place.write",
             "fs.rename@2",
