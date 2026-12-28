@@ -1,0 +1,26 @@
+name: Harvest
+on:
+  push:
+    branches: [scratch/python-harvest]
+permissions: { contents: read }
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: coverage-competitors }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - run: npm ci --omit=optional && npm run -s sync:rust-assets
+      - run: |
+          mkdir -p /tmp/bins; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov /tmp/bins/new
+          H=$(git rev-parse HEAD); git checkout -q e3f5b49c29a1f651df792a21a442d4587e233aac; npm run -s sync:rust-assets; cargo build --locked --profile measure --bin supercov; cp target/measure/supercov /tmp/bins/old; git checkout -q -f $H
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: /tmp/bins }
+      - run: bash scripts/harvest.sh /tmp/bins
