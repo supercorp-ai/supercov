@@ -12,10 +12,11 @@
 //   without a mutant, and with one for 0.8 s or 0.8 of the longest a
 //   baseline took, so eight jobs side by side wait longer than the limit
 //   their baseline sets, on a machine of any speed),
-//   "loaded" (once any job with a mutant has started, every job's test
-//   takes 2.5 s, or four times the longest a baseline took and 1.5 s, past
-//   the limit it set: a machine other work made slower after the baselines
-//   ran),
+//   "loaded" (a machine other work made slower after the baseline ran, for
+//   a pass of one job at a time: a mutant's first run is past the limit the
+//   baseline set, however long that is, as it waits until it is stopped;
+//   its control, and the mutant's run after that, take 2.5 s, or four times
+//   the baseline and 1.5 s),
 //   "stops" (marks the pass as told to stop, `stopped-at` beside its
 //   results, and the process ends, nothing written: a job the stop ended),
 //   "port" (holds its file's fixed port for 0.3 s, and fails where another
@@ -44,6 +45,14 @@ mkdirSync(evidence, { recursive: true });
 const [begun, baseline] = ["begun", "baseline"].map((name) => join(dirname(process.env.FAKE_SUITE), name));
 if (mutant !== "-")
     writeFileSync(begun, "");
+// A run without a mutant after the baseline is a control. The mutant's run
+// after it takes the mark.
+const controlled = join(dirname(process.env.FAKE_SUITE), "controlled");
+const afterControl = mutant !== "-" && existsSync(controlled);
+if (afterControl)
+    rmSync(controlled, { force: true });
+else if (mutant === "-" && existsSync(baseline))
+    writeFileSync(controlled, "");
 const longestBaseline = () => existsSync(baseline) ? Number(readFileSync(baseline, "utf8")) : 0;
 // Windows refuses to remove a file that something else holds open, for as long
 // as it does: a job that ended there had tested nothing.
@@ -78,7 +87,9 @@ for (const [file, chosen] of Object.entries(job.files)) {
         if (also === "slow" || rule === "slow")
             await new Promise((done) => setTimeout(done, 800));
         if (also === "loaded" || rule === "loaded") {
-            if (existsSync(begun))
+            if (mutant !== "-" && !afterControl)
+                await new Promise(() => setInterval(() => { }, 1000));
+            if (existsSync(baseline))
                 await new Promise((done) => setTimeout(done, Math.max(2_500, longestBaseline() * 4 + 1_500)));
         }
         if (also === "locked" || rule === "locked") {

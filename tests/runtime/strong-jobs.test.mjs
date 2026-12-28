@@ -374,7 +374,7 @@ test("timed-out controls are retried and two timed-out copies switch to serial j
 });
 
 // The machine slows down once the baselines have run (other work on it):
-// every job then takes 2.5 s, past the limit their 1 ms baselines set. One
+// every job then runs past the limit its baseline set. One
 // job at a time, so none waited on another: each runs again, its limit
 // from its tests run again without the mutant, and the verdicts are the ones
 // a machine as slow throughout reaches. Before, every one was a timeout.
