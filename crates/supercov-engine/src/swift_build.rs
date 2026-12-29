@@ -1685,7 +1685,7 @@ impl Run<'_> {
         output: PathBuf,
     ) -> Result<Result<(bool, Built), Vec<u8>>, String> {
         let started = Instant::now();
-        let toolchain = Toolchain::of(self.environment.to_vec())?;
+        let toolchain = Toolchain::of(self.environment.to_vec(), self.home)?;
         let known = fs::read(place.join("state.json")).ok();
         let known = known.and_then(|state| serde_json::from_slice::<Package>(&state).ok());
         let mut build = Build {

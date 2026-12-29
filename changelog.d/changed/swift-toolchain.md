@@ -1,0 +1,1 @@
+- A Swift run no longer starts the compiler to learn which Swift it is, for as long as the compiler and the variables stay the same.
