@@ -832,11 +832,13 @@ pub(crate) fn prepare_cpp_project(
         );
     }
     let sources = read_all(workspace, &files.sources)?;
+crate::lap("l1-read");
     let ahead = ahead.filter(|ahead| ahead.iter().map(|(source, _)| source).eq(&sources));
     let planned = match ahead {
         Some(planned) => planned,
         None => plan_all(&files.sources, sources, mutates, Some(state)),
     };
+crate::lap("l2-planned");
     let (sources, planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let texts = files.sources.iter().zip(sources.iter().map(Vec::as_slice));
     let texts = texts.collect::<Vec<_>>();
@@ -861,6 +863,7 @@ pub(crate) fn prepare_cpp_project(
     let dropped = dropped.filter(|(file, (digest, _))| digests.get(file) == Some(digest));
     let dropped = dropped.collect::<Dropped>();
     let none = BTreeSet::new();
+crate::lap("l3-layout");
     let items = texts.iter().zip(&planned).collect::<Vec<_>>();
     let written = crate::threads::parallel_deep(&items, |((file, source), planned)| {
         let plan = Plan {
@@ -880,6 +883,7 @@ pub(crate) fn prepare_cpp_project(
         }
         replace(&workspace.join(file), &written.text).map(|()| Some((*file).clone()))
     });
+crate::lap("l4-written");
     let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
     let hooks = crate::threads::parallel_map(&files.tests, |file| {
         let name = file.rsplit('/').next().unwrap_or(file);
@@ -895,6 +899,7 @@ pub(crate) fn prepare_cpp_project(
         let hooked = state.hooked(&source, ending(name) != "c", &runtime);
         replace(&workspace.join(file), &hooked).map(|()| Some(file.clone()))
     });
+crate::lap("l5-hooks");
     let hooks = hooks.into_iter().collect::<Result<Vec<_>, String>>()?;
     let rewritten = written.into_iter().chain(hooks).flatten().collect();
     let size = format!("#define __SCV_N {}\n{threads}{switches}", layout.size);

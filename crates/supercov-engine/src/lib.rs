@@ -257,3 +257,6 @@ pub use supercov_contracts::CONTRACT_VERSION;
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+thread_local!{static LAPT: std::cell::Cell<std::time::Instant> = std::cell::Cell::new(std::time::Instant::now());}
+pub fn lap(name: &str) { eprintln!("LAP2 {} {:?}", name, LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed())); }
