@@ -29,7 +29,7 @@ use crate::{
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan_started},
     process_supervision::{CommandSpec, SupervisionOptions},
-    python_evidence::{PythonFrontendRun, ReadingAhead, build_python_frontend_run},
+    python_evidence::{PythonFrontendRun, build_python_frontend_run},
     python_project::{PreparedPythonProject, prepare_python_project, python_integrity_inputs},
     run_store::{RawEvidenceMetadata, RunMetadata, RunTimings},
 };
@@ -542,7 +542,6 @@ fn run_direct_python_in(
                 command,
             },
         };
-        let ahead = ReadingAhead::of(evidence_directory.clone());
         let execution = run_supervised(&plan, early, diagnostics, "no run was published")?;
         let test_command_ms = elapsed_ms(test_started);
 
@@ -559,7 +558,6 @@ fn run_direct_python_in(
             &request.started_at,
             execution.exit_code,
             &root,
-            ahead.stop(),
         ) {
             // No test reported an outcome and the command itself failed: it
             // never ran its tests (`No module named pytest`, an error while

@@ -20,7 +20,7 @@ use crate::hits::{Hits, Marks};
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -356,7 +356,7 @@ fn read_evidence_directory(
     directory: &Path,
     run_id: &str,
 ) -> Result<Evidence, PythonEvidenceError> {
-    read_evidence_directory_with(directory, run_id, &shared_slot_bytes, Ahead::default())
+    read_evidence_directory_with(directory, run_id, &shared_slot_bytes)
 }
 
 /// Reads a slot a process kept in shared memory, by the object's name: what
@@ -367,7 +367,6 @@ fn read_evidence_directory_with(
     directory: &Path,
     run_id: &str,
     shared: SharedSlots<'_>,
-    mut ahead: Ahead,
 ) -> Result<Evidence, PythonEvidenceError> {
     let mut evidence = Evidence::default();
     // fault-site: python-evidence.read-evidence-directory-with.read-dir
@@ -433,11 +432,7 @@ fn read_evidence_directory_with(
         }
     }
     let layout = match layout_path {
-        Some(path) => {
-            let bytes =
-                fs::read(&path).map_err(|error| PythonEvidenceError::Io(error.to_string()))?;
-            Some(ahead.layout(&bytes)?)
-        }
+        Some(path) => Some(SlotLayout::read(&path)?),
         None => None,
     };
     // Each process's transport and slots are read and parsed on their own --
@@ -461,17 +456,11 @@ fn read_evidence_directory_with(
                 Err(error) => Some(Err(error)),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let nothing = NOTHING_READ;
-        let read = ahead.transports.get(name).unwrap_or(&nothing);
-        parse_transport(name, &contents, &slot_contents, layout.as_ref(), read)
+        parse_transport(name, &contents, &slot_contents, layout.as_ref())
     };
     let parsed = crate::threads::parallel_map(&work, parse);
     for ((name, _, _), parsed) in work.iter().zip(parsed) {
-        let mut parsed = parsed?;
-        if let Some(read) = ahead.transports.remove(name) {
-            parsed.records.splice(..0, read.records);
-        }
-        apply_transport(name, parsed, run_id, &mut evidence)?;
+        apply_transport(name, parsed?, run_id, &mut evidence)?;
     }
     evidence.layout = layout;
     if let Some((_, orphans)) = slots.into_iter().next() {
@@ -702,13 +691,14 @@ impl SlotDecision {
 }
 
 impl SlotLayout {
-    fn read(bytes: &[u8]) -> Result<Self, PythonEvidenceError> {
+    fn read(path: &Path) -> Result<Self, PythonEvidenceError> {
         let invalid = |reason: String| PythonEvidenceError::InvalidTransport {
             file: SLOT_LAYOUT_NAME.into(),
             reason,
         };
+        let bytes = fs::read(path).map_err(|error| PythonEvidenceError::Io(error.to_string()))?;
         let mut layout: Self =
-            serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
         if layout.digest.len() < 16 || !layout.digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid("the layout digest is not hex".into()));
         }
@@ -919,173 +909,12 @@ struct ParsedTransport {
 /// A frame's number, checksum and payload.
 type Frame<'a> = (usize, u32, &'a [u8]);
 
-/// What a frame holds: none where a harvest found nothing.
-fn frame_record(
-    (_, checksum, payload): &Frame<'_>,
-    layout: Option<&SlotLayout>,
-) -> Result<Option<Record>, String> {
-    if crc32fast::hash(payload) != *checksum {
-        return Err("payload checksum does not match".into());
-    }
-    // A record is JSON but for a harvest, which begins with how it is
-    // written.
-    let (harvest, written) = match payload {
-        [0, harvest @ ..] => (harvest, (false, true)),
-        [1, harvest @ ..] => (harvest, (false, false)),
-        [2, harvest @ ..] => (harvest, (true, false)),
-        [3, harvest @ ..] => (harvest, (true, true)),
-        _ => {
-            return crate::recorded_json::from_slice(payload)
-                .map(Some)
-                .map_err(|error| error.to_string());
-        }
-    };
-    layout
-        .ok_or("a harvest arrived without the run's slot layout")
-        .and_then(|layout| layout.harvest(harvest, written))
-        .map_err(str::to_owned)
-}
-
-/// What of a transport was read while its process still wrote it.
-#[derive(Debug)]
-struct ReadAhead {
-    /// Where the first frame begins that was not.
-    cursor: usize,
-    frames: usize,
-    records: Vec<(usize, Record)>,
-}
-
-const NOTHING_READ: ReadAhead = ReadAhead {
-    cursor: TRANSPORT_HEADER_SIZE,
-    frames: 0,
-    records: Vec::new(),
-};
-
-impl ReadAhead {
-    /// Reads the frames that are whole by now. The one that is not, or cannot
-    /// be read, is left to who reads the transport when its process has ended.
-    fn go_on(&mut self, path: &Path, layout: Option<&SlotLayout>) -> std::io::Result<()> {
-        // Read, not mapped: Windows lets nobody resize a file that is.
-        let mut file = std::fs::File::open(path)?;
-        let mut length = AHEAD_PIECE;
-        while self.cursor < AHEAD_MOST {
-            let mut piece = Vec::new();
-            file.seek(std::io::SeekFrom::Start(self.cursor as u64))?;
-            Read::by_ref(&mut file)
-                .take(length as u64)
-                .read_to_end(&mut piece)?;
-            let mut at = 0;
-            while let Ok(Some((frame, next))) = transport_frame(&piece, at, self.frames + 1) {
-                let Ok(record) = frame_record(&frame, layout) else {
-                    return Ok(());
-                };
-                self.frames += 1;
-                self.records
-                    .extend(record.map(|record| (self.frames, record)));
-                self.cursor += next - at;
-                at = next;
-            }
-            // A piece can end inside a frame, or before the first one does.
-            let longer = length == AHEAD_PIECE && piece.len() == length && piece[0] == 1;
-            if at == 0 && !longer {
-                break;
-            }
-            length = if at == 0 { AHEAD_FRAME } else { AHEAD_PIECE };
-        }
-        Ok(())
-    }
-}
-
-/// How much of a transport is read at a time, and how much if a frame is
-/// longer: the longest there is.
-const AHEAD_PIECE: usize = 1 << 16;
-const AHEAD_FRAME: usize = TRANSPORT_MAX_RECORD_SIZE + 64;
-/// What is read before the tests end is held while they run: of a long
-/// transport, and of many, the rest is left for after.
-const AHEAD_MOST: usize = 1 << 26;
-const AHEAD_TRANSPORTS: usize = 16;
-
-/// The evidence of a run, read while its tests still run and other cores have
-/// nothing to do. A frame is committed once and never changed, so what was
-/// read ahead is what would be read when they have ended.
-#[derive(Debug, Default)]
-pub struct Ahead {
-    layout: Option<(Vec<u8>, SlotLayout)>,
-    transports: BTreeMap<String, ReadAhead>,
-}
-
-impl Ahead {
-    /// Reads what the processes of the run have written by now.
-    fn look(&mut self, directory: &Path) {
-        if self.layout.is_none() {
-            let bytes = std::fs::read(directory.join(SLOT_LAYOUT_NAME)).unwrap_or_default();
-            self.layout = SlotLayout::read(&bytes).ok().map(|layout| (bytes, layout));
-        }
-        if self.transports.len() < AHEAD_TRANSPORTS {
-            let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
-            let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
-            for name in names.filter(|name| name.ends_with(".mmap")) {
-                self.transports.entry(name).or_insert(NOTHING_READ);
-            }
-        }
-        let layout = self.layout.as_ref().map(|(_, layout)| layout);
-        for (name, read) in self.transports.iter_mut().take(AHEAD_TRANSPORTS) {
-            // One that cannot be read now is read later, or refused then.
-            let _ = read.go_on(&directory.join(name), layout);
-        }
-    }
-
-    /// The layout `bytes` say, which is read already if they are the same.
-    fn layout(&mut self, bytes: &[u8]) -> Result<SlotLayout, PythonEvidenceError> {
-        match self.layout.take() {
-            Some((read, layout)) if read == bytes => Ok(layout),
-            other => {
-                // What was read by another layout means something else.
-                if other.is_some() {
-                    self.transports.clear();
-                }
-                SlotLayout::read(bytes)
-            }
-        }
-    }
-}
-
-/// [`Ahead`], reading until it is stopped or dropped.
-pub(crate) struct ReadingAhead {
-    running: std::sync::mpsc::Sender<()>,
-    thread: crate::threads::Thread<Ahead>,
-}
-
-impl ReadingAhead {
-    pub(crate) fn of(directory: PathBuf) -> Self {
-        const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
-        let (running, stopped) = std::sync::mpsc::channel::<()>();
-        let thread = crate::threads::spawn(move || {
-            let mut ahead = Ahead::default();
-            while stopped.recv_timeout(PAUSE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                ahead.look(&directory);
-            }
-            ahead
-        });
-        Self { running, thread }
-    }
-
-    pub(crate) fn stop(self) -> Ahead {
-        drop(self.running);
-        self.thread.join().unwrap_or_else(crate::threads::rethrow)
-    }
-}
-
-/// The transport's whole frames after those that were `read`, and what is
-/// wrong with the one after them.
-fn transport_frames<'a>(
-    contents: &'a [u8],
-    read: &ReadAhead,
-) -> (Vec<Frame<'a>>, Result<(), &'static str>) {
+/// The transport's whole frames, and what is wrong with the one after them.
+fn transport_frames(contents: &[u8]) -> (Vec<Frame<'_>>, Result<(), &'static str>) {
     let mut frames = Vec::new();
-    let mut cursor = read.cursor;
+    let mut cursor = TRANSPORT_HEADER_SIZE;
     let ended = loop {
-        match transport_frame(contents, cursor, read.frames + frames.len() + 1) {
+        match transport_frame(contents, cursor, frames.len() + 1) {
             Ok(Some((frame, next))) => {
                 frames.push(frame);
                 cursor = next;
@@ -1142,7 +971,6 @@ fn parse_transport(
     contents: &[u8],
     slots: &[(String, Mmap)],
     layout: Option<&SlotLayout>,
-    read: &ReadAhead,
 ) -> Result<ParsedTransport, PythonEvidenceError> {
     let invalid_transport = |reason: &str| PythonEvidenceError::InvalidTransport {
         file: name.into(),
@@ -1181,15 +1009,35 @@ fn parse_transport(
     };
     // Each frame is read on its own, side by side: a suite in one process
     // leaves tens of thousands. An error is that of the first frame with one.
-    let (frames, ended) = transport_frames(contents, read);
-    let record = |frame: &Frame<'_>| {
-        frame_record(frame, layout).map_err(|reason| invalid_record(frame.0, &reason))
+    let (frames, ended) = transport_frames(contents);
+    let read = |(line, checksum, payload): &Frame<'_>| {
+        let invalid = |reason: &str| invalid_record(*line, reason);
+        if crc32fast::hash(payload) != *checksum {
+            return Err(invalid("payload checksum does not match"));
+        }
+        // A record is JSON but for a harvest, which begins with how it is
+        // written.
+        let (harvest, written) = match payload {
+            [0, harvest @ ..] => (harvest, (false, true)),
+            [1, harvest @ ..] => (harvest, (false, false)),
+            [2, harvest @ ..] => (harvest, (true, false)),
+            [3, harvest @ ..] => (harvest, (true, true)),
+            _ => {
+                return crate::recorded_json::from_slice(payload)
+                    .map(Some)
+                    .map_err(|error| invalid(&error.to_string()));
+            }
+        };
+        layout
+            .ok_or("a harvest arrived without the run's slot layout")
+            .and_then(|layout| layout.harvest(harvest, written))
+            .map_err(invalid)
     };
     let mut records = Vec::with_capacity(frames.len());
-    let mut record_index = read.frames + frames.len();
+    let mut record_index = frames.len();
     frames
         .iter()
-        .zip(crate::threads::parallel_map(&frames, record))
+        .zip(crate::threads::parallel_map(&frames, read))
         .try_for_each(|((line, ..), record)| {
             records.extend(record?.map(|record| (*line, record)));
             Ok::<_, PythonEvidenceError>(())
@@ -2029,11 +1877,9 @@ pub fn build_python_frontend_run(
     generated_at: &str,
     test_exit_code: i32,
     root: &Path,
-    ahead: Ahead,
 ) -> Result<PythonFrontendRun, PythonEvidenceError> {
     let read = || {
-        let mut evidence =
-            read_evidence_directory_with(evidence_directory, run_id, &shared_slot_bytes, ahead)?;
+        let mut evidence = read_evidence_directory(evidence_directory, run_id)?;
         // A server the suite runs in its own process -- a live server a browser
         // or the test itself calls -- numbers the requests no test named: each
         // is the suite's test running then in that process, if only one was.
@@ -2906,130 +2752,6 @@ pub(crate) mod tests {
         path
     }
 
-    /// Whatever was read while the tests ran, a run's evidence is the same.
-    #[test]
-    fn what_is_read_ahead_is_what_is_read_after() {
-        let directory = temporary("ahead");
-        let transport = directory.join("main.1.mmap");
-        let layout = json!({
-            "version": 1, "digest": "0123456789abcdef", "header": 16, "bytes": 18,
-            "ids": ["a", "b"], "decisions": [],
-        });
-        let json = |value: serde_json::Value| serde_json::to_vec(&value).unwrap();
-        let long = (0..9000)
-            .map(|id| format!("point-{id}"))
-            .collect::<Vec<_>>();
-        let payloads = [
-            json(
-                json!({"t": "process", "v": 1, "run": "run-1", "pid": 1, "worker": "main", "python": "3.13.1", "executable": "", "argv": []}),
-            ),
-            json(
-                json!({"t": "phase", "ctx": 1, "at": 1, "worker": "main", "test": "t", "retry": 0, "phase": "call"}),
-            ),
-            harvested(1, &[16, 0, 0, 0, 1]),
-            harvested(1, &[]),
-            json(json!({"t": "hits", "ctx": 1, "ids": long})),
-            json(
-                json!({"t": "outcome", "worker": "main", "test": "t", "retry": 0, "phase": "call", "outcome": "passed", "xfail": false, "runner": "pytest"}),
-            ),
-        ];
-        let payloads = payloads.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let whole = transport_bytes(&payloads);
-        // The first `frames` of them, in a file that has room for more.
-        let first = |frames: usize| {
-            let mut bytes = transport_bytes(&payloads[..frames]);
-            bytes.resize(whole.len() + 2 * AHEAD_PIECE, 0);
-            bytes
-        };
-        let read = |ahead: &Ahead| ahead.transports["main.1.mmap"].frames;
-        let said = |ahead: Ahead| {
-            let read = read_evidence_directory_with(&directory, "run-1", &shared_slot_bytes, ahead);
-            format!("{:?}", read.unwrap())
-        };
-
-        let mut ahead = Ahead::default();
-        ahead.look(&directory.join("none"));
-        assert!(ahead.transports.is_empty());
-        // A harvest waits for the layout it is read by.
-        fs::write(&transport, first(3)).unwrap();
-        ahead.look(&directory);
-        assert_eq!(read(&ahead), 2);
-        fs::write(directory.join("layout.json"), layout.to_string()).unwrap();
-        ahead.look(&directory);
-        assert_eq!(read(&ahead), 3);
-        // A frame of which a part is there yet is not read: a short one, one
-        // longer than what is read at a time, and one that ends the file.
-        let at = transport_bytes(&payloads[..4]).len();
-        for length in [first(4).len(), at + AHEAD_PIECE] {
-            let mut torn = first(5);
-            torn[at + AHEAD_PIECE / 2..].fill(0);
-            torn.truncate(length);
-            fs::write(&transport, torn).unwrap();
-            ahead.look(&directory);
-            assert_eq!(read(&ahead), 4);
-        }
-        let mut torn = first(4);
-        torn[at] = 1;
-        torn.truncate(at + 64);
-        fs::write(&transport, torn).unwrap();
-        ahead.look(&directory);
-        assert_eq!(read(&ahead), 4);
-        fs::write(&transport, first(6)).unwrap();
-        ahead.look(&directory);
-        ahead.look(&directory);
-        assert_eq!(read(&ahead), 6);
-        let after = said(Ahead::default());
-        assert!(after.contains("point-8999") && after.contains("slot_hits: [0]"));
-        assert_eq!(said(ahead), after);
-
-        // Some of it, or none for a layout that is another now.
-        let mut some = Ahead::default();
-        fs::write(&transport, first(4)).unwrap();
-        some.look(&directory);
-        fs::write(&transport, first(6)).unwrap();
-        assert_eq!(said(some), after);
-        let mut other = Ahead::default();
-        other.look(&directory);
-        fs::write(directory.join("layout.json"), format!("{layout} ")).unwrap();
-        assert_eq!(said(other), after);
-
-        // Beside the tests.
-        let beside = (0..100).find_map(|_| {
-            let reading = ReadingAhead::of(directory.clone());
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            Some(reading.stop()).filter(|ahead| !ahead.transports.is_empty())
-        });
-        assert_eq!(said(beside.unwrap()), after);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn so_much_is_read_ahead_and_no_more() {
-        let directory = temporary("ahead-most");
-        let exit: &[u8] = br#"{"t":"exit","at":9}"#;
-        for number in 0..AHEAD_TRANSPORTS + 2 {
-            let name = format!("main.{number:02}.mmap");
-            fs::write(directory.join(name), transport_bytes(&[exit])).unwrap();
-        }
-        let mut ahead = Ahead::default();
-        ahead.look(&directory);
-        let frames =
-            |ahead: &Ahead| -> usize { ahead.transports.values().map(|read| read.frames).sum() };
-        assert_eq!(AHEAD_TRANSPORTS, frames(&ahead));
-        // One that is gone, and more that come.
-        fs::remove_file(directory.join("main.00.mmap")).unwrap();
-        ahead.look(&directory);
-        assert_eq!(AHEAD_TRANSPORTS, frames(&ahead));
-
-        let mut read = ReadAhead {
-            cursor: AHEAD_MOST,
-            ..NOTHING_READ
-        };
-        read.go_on(&directory.join("main.01.mmap"), None).unwrap();
-        assert_eq!(read.frames, 0);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
     /// One transport in memory, a frame per payload.
     /// The slot layout a Python process maps is checked rule by rule, and so
     /// is every slot and harvest read against it.
@@ -3065,7 +2787,7 @@ pub(crate) mod tests {
             let mut layout = valid.clone();
             edit(&mut layout);
             fs::write(&path, layout.to_string()).unwrap();
-            match SlotLayout::read(&fs::read(&path).unwrap()) {
+            match SlotLayout::read(&path) {
                 Ok(_) => "accepted".to_owned(),
                 Err(error) => error.to_string(),
             }
@@ -3138,7 +2860,7 @@ pub(crate) mod tests {
         }
         // Slots and harvests read against the valid layout.
         fs::write(&path, valid.to_string()).unwrap();
-        let layout = SlotLayout::read(&fs::read(&path).unwrap()).unwrap();
+        let layout = SlotLayout::read(&path).unwrap();
         let mut slot = vec![0u8; 36];
         assert!(
             layout.records("s", &slot).unwrap().is_none(),
@@ -3179,15 +2901,9 @@ pub(crate) mod tests {
         );
         // A harvest in a transport is read against the layout too.
         let harvest = |payload: &[u8]| {
-            parse_transport(
-                "t",
-                &transport_bytes(&[payload]),
-                &[],
-                Some(&layout),
-                &NOTHING_READ,
-            )
-            .map(|parsed| parsed.records.len())
-            .map_err(|error| error.to_string())
+            parse_transport("t", &transport_bytes(&[payload]), &[], Some(&layout))
+                .map(|parsed| parsed.records.len())
+                .map_err(|error| error.to_string())
         };
         for (payload, reason) in [
             (b"\0\x01".to_vec(), "names no context"),
@@ -3265,11 +2981,10 @@ pub(crate) mod tests {
         // is refused, never read as evidence.
         let exit: &[u8] = br#"{"t":"exit","at":9}"#;
         let valid = transport_bytes(&[exit]);
-        let read =
-            |bytes: &[u8]| match parse_transport("main.1.mmap", bytes, &[], None, &NOTHING_READ) {
-                Ok(_) => "accepted".to_owned(),
-                Err(error) => error.to_string(),
-            };
+        let read = |bytes: &[u8]| match parse_transport("main.1.mmap", bytes, &[], None) {
+            Ok(_) => "accepted".to_owned(),
+            Err(error) => error.to_string(),
+        };
         assert_eq!(read(&valid), "accepted");
         // A transport its process never wrote to holds its header alone.
         assert_eq!(read(&transport_bytes(&[])), "accepted");
@@ -3448,7 +3163,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(root),
-            Ahead::default(),
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -3608,7 +3322,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         );
         assert!(
             matches!(
@@ -3651,7 +3364,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         let hits = run.request.raw_results.iter();
@@ -3879,7 +3591,6 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
-                Ahead::default(),
             );
             let got = built
                 .err()
@@ -4016,7 +3727,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -4053,7 +3763,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -4292,7 +4001,6 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
-                Ahead::default(),
             )
             .unwrap();
             validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -4385,16 +4093,9 @@ pub(crate) mod tests {
             2,
             "deduplicate before manifest expansion"
         );
-        let run = build_python_frontend_run(
-            &manifest,
-            &directory,
-            "run-1",
-            "now",
-            0,
-            Path::new(""),
-            Ahead::default(),
-        )
-        .unwrap();
+        let run =
+            build_python_frontend_run(&manifest, &directory, "run-1", "now", 0, Path::new(""))
+                .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
         let limitations = &run.request.manifest.limitations;
         assert_eq!(limitations.len(), 2);
@@ -4426,16 +4127,9 @@ pub(crate) mod tests {
             json!({"t":"limitation","id":"python-probes-unobserved-module","file":"only_run.py","reason":"entry script"}),
         ];
         write_transport(&directory.join("main.1.mmap"), &records, 0);
-        let run = build_python_frontend_run(
-            &manifest,
-            &directory,
-            "run-1",
-            "now",
-            0,
-            Path::new(""),
-            Ahead::default(),
-        )
-        .unwrap();
+        let run =
+            build_python_frontend_run(&manifest, &directory, "run-1", "now", 0, Path::new(""))
+                .unwrap();
         let unmeasured = &run.request.manifest.unmeasured;
         let file_points = |file: &str| {
             manifest
@@ -4495,7 +4189,6 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
-                Ahead::default(),
             );
             fs::remove_dir_all(directory).unwrap();
             run
@@ -4562,7 +4255,7 @@ pub(crate) mod tests {
             0,
         );
         assert!(matches!(
-            build_python_frontend_run(&measured.manifest, &directory, "run-1", "now", 0, Path::new(""), Ahead::default()),
+            build_python_frontend_run(&measured.manifest, &directory, "run-1", "now", 0, Path::new("")),
             Err(PythonEvidenceError::UnknownObligation(id)) if id == "before"
         ));
         fs::remove_dir_all(directory).unwrap();
@@ -4595,7 +4288,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -4652,7 +4344,6 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
-                Ahead::default(),
             )
             .is_ok();
             fs::remove_dir_all(directory).unwrap();
@@ -4709,7 +4400,6 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
-                Ahead::default(),
             ) {
                 Ok(_) => "accepted".to_owned(),
                 Err(error) => error.to_string(),
@@ -4916,7 +4606,6 @@ pub(crate) mod tests {
                 "now",
                 0,
                 Path::new(""),
-                Ahead::default(),
             );
             fs::remove_dir_all(directory).unwrap();
             outcome.map(|_| ()).map_err(|error| error.to_string())
@@ -4962,7 +4651,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         assert_eq!(run.tests, 2);
@@ -5015,7 +4703,6 @@ pub(crate) mod tests {
             "now",
             1,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         // The protocol refuses a repeated phase id, which is what threw the
@@ -5058,8 +4745,7 @@ pub(crate) mod tests {
                 "run-1",
                 "now",
                 0,
-                Path::new(""),
-                Ahead::default()
+                Path::new("")
             ),
             Err(PythonEvidenceError::NoInterpreter)
         ));
@@ -5078,8 +4764,7 @@ pub(crate) mod tests {
                 "run-1",
                 "now",
                 0,
-                Path::new(""),
-                Ahead::default()
+                Path::new("")
             ),
             Err(PythonEvidenceError::NoTests)
         ));
@@ -5103,8 +4788,7 @@ pub(crate) mod tests {
                 "run-1",
                 "now",
                 0,
-                Path::new(""),
-                Ahead::default()
+                Path::new("")
             ),
             Err(PythonEvidenceError::NoTests)
         ));
@@ -5122,8 +4806,7 @@ pub(crate) mod tests {
                 "run-1",
                 "now",
                 0,
-                Path::new(""),
-                Ahead::default()
+                Path::new("")
             ),
             Err(PythonEvidenceError::UnsupportedPython(_))
         ));
@@ -5141,8 +4824,7 @@ pub(crate) mod tests {
                 "run-1",
                 "now",
                 0,
-                Path::new(""),
-                Ahead::default()
+                Path::new("")
             ),
             Err(PythonEvidenceError::DroppedRecords { count: 2, .. })
         ));
@@ -5283,8 +4965,7 @@ pub(crate) mod tests {
             Ok(Some(b"abcdef".to_vec()))
         };
         // Copied, then joined to its process's transport, which is missing.
-        let error = read_evidence_directory_with(&directory, "run-1", &shared, Ahead::default())
-            .unwrap_err();
+        let error = read_evidence_directory_with(&directory, "run-1", &shared).unwrap_err();
         assert!(
             matches!(&error, PythonEvidenceError::InvalidTransport { file, .. } if file == "p.1.slot"),
             "{error:?}"
@@ -5383,7 +5064,6 @@ pub(crate) mod tests {
             "now",
             1,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
@@ -5492,16 +5172,9 @@ pub(crate) mod tests {
             ],
             0,
         );
-        let run = build_python_frontend_run(
-            &manifest,
-            &directory,
-            "run-1",
-            "now",
-            0,
-            Path::new(""),
-            Ahead::default(),
-        )
-        .unwrap();
+        let run =
+            build_python_frontend_run(&manifest, &directory, "run-1", "now", 0, Path::new(""))
+                .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
         assert_eq!(run.tests, 1);
         fs::remove_dir_all(directory).unwrap();
@@ -5538,7 +5211,6 @@ pub(crate) mod tests {
             "now",
             0,
             Path::new(""),
-            Ahead::default(),
         )
         .unwrap();
         validate_frontend_report_request(&run.declaration, &run.request).unwrap();
