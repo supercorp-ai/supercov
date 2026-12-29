@@ -105,7 +105,7 @@ supercov() {
   [ ! -d .supercov ] || mv .supercov "$work/supercov-before-$1"
   # Its time to measure and its time for the mutants.
   seconds supercov "$1" coverage "$out/supercov-coverage-$1.log" env SUPERCOV_MUTANTS=1 "$SUPERCOV_BIN" -- "${command[@]}" --fail-on-risky --fail-on-warning
-  seconds supercov "$1" mutants "$out/supercov-$1.log" env SUPERCOV_STRONG_JOBS="$jobs" "$SUPERCOV_BIN" runs latest mutants test --json "${filter[@]}"
+  seconds supercov "$1" mutants "$out/supercov-$1.log" env SUPERCOV_STRONG_JOBS="$jobs" "$SUPERCOV_BIN" runs latest mutants test --budget 2400 --json "${filter[@]}"
   "$SUPERCOV_BIN" runs latest mutants --format jsonl --output "$work/all-$1.jsonl" > /dev/null
   jq -c --argjson excludes "$excludes" '.file as $file | select(any($excludes[]; . as $each | $file | endswith($each)) | not)' "$work/all-$1.jsonl" > "$out/supercov-$1.jsonl"
 }
