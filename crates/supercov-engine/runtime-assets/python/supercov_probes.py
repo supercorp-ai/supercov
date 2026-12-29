@@ -82,10 +82,11 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 16
-# What a function's local that holds its slot's list of what is still to be
-# stored is called, after the name the slot is fetched by.
-ASKED = "_new"
+PROBE_VERSION = 17
+# What a function's locals are called, after the name its slot is fetched by:
+# the list of which slot each byte was last stored into, and that slot's mark.
+LAST = "_last"
+MARK = "_mark"
 # A context's hit array is a slot file mapped into memory. Its first bytes
 # name the context for the reader, so obligations are numbered from here.
 SLOT_HEADER = 16
@@ -100,11 +101,11 @@ MAX_REGION_WIDTH = 6
 # a planned file is executed in, not only ones the loader controls.
 class _NothingNew:
     def __getitem__(self, index):
-        return False
+        return None
 
 
 class _InactiveHits:
-    new = _NothingNew()
+    seen = (_NothingNew(), None)
 
     def __setitem__(self, index, value):
         pass

@@ -404,9 +404,9 @@ class _Hits(mmap.mmap):
     context, and the file it maps.
     """
 
-    # `new` says of each byte whether it is still to be stored: a list, which
-    # the interpreter looks into far quicker than it stores into a map.
-    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "new")
+    # `seen` is what a function asks before it stores: the list of which mark
+    # each byte was last stored for, and the mark of the slot's context.
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "seen")
 
 
 class _LazyHits:
@@ -443,10 +443,10 @@ class _LazyHits:
 
 
 class _Never:
-    """The list of a sink: nothing in it is still to be stored."""
+    """The list of a sink, whose mark is `None`: nothing is to be stored."""
 
     def __getitem__(self, index):
-        return False
+        return None
 
 
 class _Always:
@@ -454,19 +454,10 @@ class _Always:
     in: everything is still to be stored, wherever that now is."""
 
     def __getitem__(self, index):
-        return True
+        return self
 
     def __setitem__(self, index, value):
         pass
-
-
-class _Looked:
-    """Has a list as a slot has one, held by nothing else."""
-
-    __slots__ = ("new",)
-
-    def __init__(self) -> None:
-        self.new: list = []
 
 
 class _Sink(bytearray):
@@ -475,7 +466,7 @@ class _Sink(bytearray):
 
     __slots__ = ("context", "states")
 
-    new = _Never()
+    seen = (_Never(), None)
 
 
 class _DecisionState:
@@ -577,7 +568,6 @@ class Runtime:
         self.slot_bytes = index.slot_bytes
         # What a harvest stores over what it copied of a free slot.
         self.slot_zeros = memoryview(bytes(HARVEST_BLOCK if self.slot_bytes > HARVEST_WHOLE_BYTES else self.slot_bytes))
-        self.slot_new = [True] * self.slot_bytes
         self.slot_tag = bytes.fromhex(index.digest[:16])
         self.pow3 = [3**i for i in range(index.max_width + 1)]
         self.live_slots: list = []
@@ -587,9 +577,12 @@ class Runtime:
         # list holds: taken through the same code, so it is right whatever
         # the interpreter counts along the way.
         self.free_refs = self._holders([object()], 0)
-        # The same of the list of a slot that no function is looking into.
-        self.list_refs = self._list_holders(_Looked())
-        self.asked = supercov_probes.ASKED
+        # Which mark each byte was last stored for, in the whole process: a
+        # context that stores between two hits of another only has the second
+        # stored again. Each live slot holds it once, and so does each
+        # function that asks it.
+        self.last: list = [None] * self.slot_bytes
+        self.last_refs = _getrefcount(self.last)
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -859,7 +852,7 @@ class Runtime:
             left = self.hits_var.get()
             if isinstance(left, _LazyHits):
                 left = left.resolved
-            if isinstance(left, _Hits) and self._list_holders(left) > self.list_refs:
+            if isinstance(left, _Hits) and _getrefcount(self.last) > self.last_refs + len(self.live_slots):
                 self._leave_lists(sys._getframe(1))
             # Usually the last reference to the slot of the phase it leaves,
             # which is harvested and free again below.
@@ -1329,7 +1322,6 @@ class Runtime:
         slot.path = path
         slot.descriptor = descriptor
         slot.shared = None
-        slot.new = [True] * self.slot_bytes
         return slot
 
     def _create_shared_slot(self, stem: str) -> _Hits:
@@ -1357,7 +1349,6 @@ class Runtime:
         slot.path = path
         slot.descriptor = descriptor
         slot.shared = name
-        slot.new = [True] * self.slot_bytes
         return slot
 
     def _sink(self, context: int) -> _Sink:
@@ -1384,6 +1375,7 @@ class Runtime:
         slot.recorded = b""
         slot.states = [None] * len(self.probe_decisions)
         slot[0:8] = context.to_bytes(8, "little")
+        slot.seen = (self.last, object())
         self.live_slots.append(slot)
         return slot
 
@@ -1391,17 +1383,15 @@ class Runtime:
     def _holders(items: list, index: int) -> int:
         return _getrefcount(items[index])
 
-    @staticmethod
-    def _list_holders(slot) -> int:
-        return _getrefcount(slot.new)
-
     def _leave_lists(self, frame) -> None:
         """Have the functions that are running here store every hit from now
-        on: the list each took as it began says what the context it began in
-        has, and their next hits are another's."""
+        on: the mark each took as it began is that of the context it began in,
+        and their next hits are another's."""
+        import supercov_probes
+
         while frame is not None:
             for name in frame.f_code.co_varnames:
-                if name.startswith("_scv_") and name.endswith(self.asked) and name in frame.f_locals:
+                if name.startswith("_scv_") and name.endswith(supercov_probes.LAST) and name in frame.f_locals:
                     frame.f_locals[name] = _Always()
                     if sys.version_info < (3, 13):
                         # There `f_locals` is a copy.
@@ -1419,6 +1409,7 @@ class Runtime:
             if self._holders(live, index) <= self.free_refs:
                 slot = live.pop(index)
                 self._harvest(slot, free=True)
+                slot.seen = None
                 self.free_slots.append(slot)
             else:
                 index += 1
@@ -1450,14 +1441,6 @@ class Runtime:
         except Exception:  # noqa: BLE001 - never break the child
             pass
 
-    def _renew(self, slot: _Hits) -> None:
-        """Everything is still to be stored into a slot that was cleared. A
-        list something still looks into is left to it."""
-        if self._list_holders(slot) > self.list_refs:
-            slot.new = self.slot_new.copy()
-        else:
-            slot.new[:] = self.slot_new
-
     def _harvest(self, slot: _Hits, free: bool = False) -> None:
         """Hand what a slot holds to the transport, and clear one that is
         `free`: that nothing else holds, so that nothing stores into it here.
@@ -1483,7 +1466,6 @@ class Runtime:
             hits = slot[index:]
             if free:
                 slot[index:] = self.slot_zeros[index:]
-                self._renew(slot)
             if hits != slot.recorded:
                 with self.lock:
                     if not self.closed:
@@ -1508,8 +1490,6 @@ class Runtime:
             parts.append(index.to_bytes(4, "little"))
             parts.append(block)
             index = find(b"\x01", stop)
-        if free:
-            self._renew(slot)
         with self.lock:
             hits = b"".join(parts)
             if not self.closed and hits != slot.recorded:

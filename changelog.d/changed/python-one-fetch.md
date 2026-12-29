@@ -1,1 +1,1 @@
-- Python: probes in code that runs many times cost about a quarter of what they did. In a function, each first looks in a list whether the test has been there, and only then stores.
+- Python: tests spend less time in probes, most of all in code that runs many times. In a function, a probe first looks up whether the current test has been there, and only then stores.

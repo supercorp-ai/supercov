@@ -15,7 +15,7 @@ import ast
 import copy
 import re
 
-from supercov_probes import ASKED, PROBE_NAMES, FileProbes, SiteProbes
+from supercov_probes import LAST, MARK, PROBE_NAMES, FileProbes, SiteProbes
 
 # A function whose statements are in more blocks than this keeps its
 # hits as they are: the compiler allows twenty, and one more is needed for theirs.
@@ -656,34 +656,37 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def _ask_first(self, body: list, position: int) -> None:
-        """Have each hit of a function ask whether its byte is still to be
-        stored: `if new[k]: hits()[k] = 1; new[k] = False`.
+        """Have each hit of a function ask whether its byte was last stored
+        for the test it runs in: `if last[k] is not mark: hits()[k] = 1;
+        last[k] = mark`.
 
         A loop stores the same few bytes over and over, and a store into the
-        slot, through a call, cost five times what a look into a list does.
-        The list is the slot's own, so a byte is in the slot as soon as
-        anything has reached it, as ever: a process that is killed keeps it.
+        slot, through a call, cost four times what a look into a list does.
+        A byte is in the slot as soon as anything has reached it, as ever: a
+        process that is killed keeps it. Nothing is cleared between tests:
+        each brings a mark of its own.
 
-        The local is deleted on the way out: an exception's traceback keeps
+        The locals are deleted on the way out: an exception's traceback keeps
         the frame, and shows what is in it.
         """
-        name = self.hits + ASKED
+        names = self.hits + LAST, self.hits + MARK
         line, column = body[position].lineno, body[position].col_offset
-        self._askers(body, name)
-        unseen = ast.Attribute(
+        self._askers(body, *names)
+        seen = ast.Attribute(
             value=ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[]),
-            attr="new",
+            attr="seen",
             ctx=ast.Load(),
         )
-        fetch = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=unseen)
-        clear = ast.Delete(targets=[ast.Name(id=name, ctx=ast.Del())])
+        both = ast.Tuple(elts=[ast.Name(id=name, ctx=ast.Store()) for name in names], ctx=ast.Store())
+        fetch = ast.Assign(targets=[both], value=seen)
+        clear = ast.Delete(targets=[ast.Name(id=name, ctx=ast.Del()) for name in names])
         inner = ast.Try(body=body[position:], handlers=[], orelse=[], finalbody=[_at(clear, line, column)])
         inner.lineno, inner.col_offset = line, column
         inner.end_lineno, inner.end_col_offset = body[-1].end_lineno, body[-1].end_col_offset
         body[position:] = [_at(fetch, line, column), inner]
 
-    def _askers(self, body: list, name: str) -> None:
-        """Makes each hit in the statements of `body` ask the list `name`."""
+    def _askers(self, body: list, last: str, mark: str) -> None:
+        """Makes each hit in the statements of `body` ask the list `last`."""
         for index, statement in enumerate(body):
             byte = getattr(statement, "_scv_byte", None)
             if byte is not None:
@@ -691,20 +694,22 @@ class _Inserter(ast.NodeTransformer):
 
                 def asked(context: ast.expr_context) -> ast.expr:
                     return ast.Subscript(
-                        value=ast.Name(id=name, ctx=ast.Load()), slice=copy.copy(byte.slice), ctx=context
+                        value=ast.Name(id=last, ctx=ast.Load()), slice=copy.copy(byte.slice), ctx=context
                     )
 
-                seen = ast.Assign(targets=[asked(ast.Store())], value=ast.Constant(value=False))
-                body[index] = _at(ast.If(test=asked(ast.Load()), body=[statement, seen], orelse=[]), line, column)
+                own = ast.Name(id=mark, ctx=ast.Load())
+                kept = ast.Assign(targets=[asked(ast.Store())], value=own)
+                other = ast.Compare(left=asked(ast.Load()), ops=[ast.IsNot()], comparators=[own])
+                body[index] = _at(ast.If(test=other, body=[statement, kept], orelse=[]), line, column)
             elif not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 for _, value in _fields(statement):
                     if type(value) is list and value:
                         if isinstance(value[0], ast.stmt):
-                            self._askers(value, name)
+                            self._askers(value, last, mark)
                         # Handlers and cases have statements of their own.
                         elif isinstance(value[0], (ast.ExceptHandler, _CASE)):
                             for item in value:
-                                self._askers(item.body, name)
+                                self._askers(item.body, last, mark)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         outer = self.vectors, self.askers
@@ -1016,9 +1021,9 @@ def _bindings(names: dict[str, str]) -> str:
     )
     return (
         f"try:\n    {targets}, = {values},\nexcept NameError:\n"
-        f"    class _scv_none:\n        def __getitem__(self, key):\n            return False\n"
+        f"    class _scv_none:\n        def __getitem__(self, key):\n            return None\n"
         f"    class _scv_sink:\n        def __setitem__(self, key, value):\n            pass\n"
-        f"        new = _scv_none()\n"
+        f"        seen = _scv_none(), None\n"
         f"        def __call__(self, *arguments):\n            return arguments[-1] if arguments else self\n"
         f"    _scv_sink = _scv_sink()\n{sinks}\n"
     )
