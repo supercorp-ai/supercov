@@ -19,13 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::workspace::canonicalize_simplified;
 use crate::{
-    evidence_archive::write_archive,
     frontend_protocol::validate_frontend_report_request,
     integrity::{
         FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity, explicit_run_integrity,
     },
     lifecycle::{
-        Archived, ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
+        ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
         recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
     },
     orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan_started},
@@ -390,31 +389,6 @@ fn assertion_starts(source: &str) -> Result<Vec<usize>, String> {
     Ok(collector.0)
 }
 
-struct Archive {
-    raw: crate::evidence_archive::EvidenceArchiveMetadata,
-    serialized_ms: f64,
-    archive_ms: f64,
-}
-
-/// Archive a run: the first query analyses the archive.
-fn archive_python_run(
-    entries: Vec<crate::evidence_archive::EvidenceArchiveEntry>,
-    source_inputs: &crate::source_manifest::InputManifest,
-    archive_path: &Path,
-    publication_started: Instant,
-    joined_ms: f64,
-) -> Result<Archive, String> {
-    let serialized_ms = elapsed_ms(publication_started) - joined_ms;
-    let entries = crate::source_capture::append_manifest(entries, source_inputs);
-    let raw = write_archive(entries, archive_path).map_err(|error| error.to_string())?;
-    let archive_ms = elapsed_ms(publication_started) - joined_ms - serialized_ms;
-    Ok(Archive {
-        raw,
-        serialized_ms,
-        archive_ms,
-    })
-}
-
 /// Every planned file's mutants with their value probes, which go into the
 /// file's plan: the list a run measured with `SUPERCOV_MUTANTS=1` archives.
 fn list_probed_mutants(
@@ -622,17 +596,9 @@ fn run_direct_python_in(
         let archive_path = work_directory.join("evidence.raw.gz");
         run.request.integrity = serde_json::to_value(&integrity).ok();
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
-        let Archive {
-            raw,
-            serialized_ms,
-            archive_ms,
-        } = archive_python_run(
-            entries,
-            &inputs,
-            &archive_path,
-            publication_started,
-            joined_ms,
-        )?;
+        let serialized_ms = elapsed_ms(publication_started) - joined_ms;
+        let (raw, archived) = crate::lifecycle::archive_entries(entries, inputs, &archive_path)?;
+        let archive_ms = elapsed_ms(publication_started) - joined_ms - serialized_ms;
         // The joined evidence is in the archive now, and publication reads it
         // from there. Held to the end for three counts, it was the largest
         // thing alive while the run was published: 1.4 GB on a
@@ -698,16 +664,8 @@ fn run_direct_python_in(
             metrics: None,
         };
         crate::threads::background(move || drop(run));
-        let run_directory = publish_archived_run(
-            &root,
-            &metadata,
-            &archive_path,
-            Archived {
-                inputs: Some(inputs),
-                ..Archived::of(raw.sha256)
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let run_directory = publish_archived_run(&root, &metadata, &archive_path, archived)
+            .map_err(|error| error.to_string())?;
         // fault-site: python-run.finalize-published-run
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(DirectPythonRunResult {
@@ -874,7 +832,6 @@ impl PythonServer {
         served: &[crate::served_tests::ServedTest],
         diagnostics: &mut dyn Write,
     ) -> Result<Option<crate::served_tests::PreparedRun<'a>>, String> {
-        let started = Instant::now();
         let evidence_directory = self.directory.join("evidence");
         let kept = |error| {
             note_kept_evidence(
@@ -946,12 +903,10 @@ impl PythonServer {
                     fs::create_dir_all(&work).map_err(|error| error.to_string())?;
                     let archive_path = work.join("python-evidence.raw.gz");
                     let inputs = self.source_inputs.manifest();
-                    let Archive { raw, .. } = archive_python_run(
+                    let (raw, archived) = crate::lifecycle::archive_entries(
                         run.archive_entries(),
-                        &inputs,
+                        inputs,
                         &archive_path,
-                        started,
-                        0.0,
                     )?;
                     let tests = run.tests;
                     drop(run);
@@ -968,16 +923,9 @@ impl PythonServer {
                         source_roots: self.source_roots.clone(),
                         ..metadata
                     };
-                    let run_directory = publish_archived_run(
-                        root,
-                        &metadata,
-                        &archive_path,
-                        Archived {
-                            inputs: Some(inputs),
-                            ..Archived::of(raw.sha256)
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
+                    let run_directory =
+                        publish_archived_run(root, &metadata, &archive_path, archived)
+                            .map_err(|error| error.to_string())?;
                     let _ = writeln!(
                         diagnostics,
                         "[supercov] Python server coverage: {tests} test(s) across {} source file(s)",
