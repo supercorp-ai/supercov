@@ -126,7 +126,7 @@ impl<'a> Packer<'a> {
     }
 
     /// `record`, whose first reference is from the place in `previous`.
-    fn pack(&self, record: &impl Serialize, previous: &Cell<i64>) -> Vec<u8> {
+    pub(crate) fn pack(&self, record: &impl Serialize, previous: &Cell<i64>) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(1024);
         self.pack_into(&mut bytes, record, previous);
         bytes
@@ -144,6 +144,72 @@ impl<'a> Packer<'a> {
                 bytes, formatter,
             ))
             .expect("plain data serializes");
+    }
+
+    fn hits(&self, bytes: &mut Vec<u8>, hits: &Hits, previous: &Cell<i64>) {
+        let places = &self.places;
+        let listed = self.listed.as_ref();
+        let placed = listed.and_then(|listed| Some((listed, hits.places_in(listed.names)?)));
+        let step = |bytes: &mut _, place| {
+            step(bytes, previous, place?);
+            Some(())
+        };
+        let written = match placed {
+            Some((listed, hits)) => {
+                self.run(bytes, previous, HITS, hits.len(), hits, |bytes, hit| {
+                    step(bytes, listed.places[*hit as usize])
+                })
+            }
+            None => self.run(
+                bytes,
+                previous,
+                HITS,
+                hits.len(),
+                hits.iter(),
+                |bytes, hit| step(bytes, places.get(hit).copied()),
+            ),
+        };
+        if written.is_none() {
+            self.pack_into(bytes, hits, previous);
+        }
+    }
+
+    /// Writes `items`, of which there are `count`, after `code`; nothing
+    /// where one of them cannot be written so.
+    fn run<T>(
+        &self,
+        bytes: &mut Vec<u8>,
+        previous: &Cell<i64>,
+        code: u8,
+        count: usize,
+        items: impl IntoIterator<Item = T>,
+        mut write: impl FnMut(&mut Vec<u8>, T) -> Option<()>,
+    ) -> Option<()> {
+        let (start, before) = (bytes.len(), previous.get());
+        bytes.push(code);
+        number(bytes, count as u64);
+        let written = items.into_iter().try_for_each(|item| write(bytes, item));
+        if written.is_none() {
+            bytes.truncate(start);
+            previous.set(before);
+        }
+        written
+    }
+}
+
+/// A record's hits, as the packer it is written with writes them.
+pub(crate) struct PackedHits<'a> {
+    pub(crate) hits: &'a Hits,
+    pub(crate) packer: &'a Packer<'a>,
+    /// What the record is packed with.
+    pub(crate) previous: &'a Cell<i64>,
+}
+
+impl Serialize for PackedHits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::with_capacity(16 + self.hits.len() * 2);
+        self.packer.hits(&mut bytes, self.hits, self.previous);
+        serializer.serialize_bytes(&bytes)
     }
 }
 
@@ -208,7 +274,7 @@ impl PackedSnapshot<'_> {
         bytes.extend_from_slice(b"{\"decisions\":");
         self.decisions(&mut bytes, decisions);
         bytes.extend_from_slice(b",\"hits\":");
-        self.hits(&mut bytes, hits);
+        self.packer.hits(&mut bytes, hits, self.previous);
         bytes.extend_from_slice(b",\"events\":");
         self.value(&mut bytes, events);
         if !logicals.is_empty() {
@@ -231,30 +297,10 @@ impl PackedSnapshot<'_> {
         self.packer.pack_into(bytes, value, self.previous);
     }
 
-    fn hits(&self, bytes: &mut Vec<u8>, hits: &Hits) {
-        let places = &self.packer.places;
-        let listed = self.packer.listed.as_ref();
-        let placed = listed.and_then(|listed| Some((listed, hits.places_in(listed.names)?)));
-        let step = |bytes: &mut _, place| {
-            step(bytes, self.previous, place?);
-            Some(())
-        };
-        let written = match placed {
-            Some((listed, hits)) => self.run(bytes, HITS, hits.len(), hits, |bytes, hit| {
-                step(bytes, listed.places[*hit as usize])
-            }),
-            None => self.run(bytes, HITS, hits.len(), hits.iter(), |bytes, hit| {
-                step(bytes, places.get(hit).copied())
-            }),
-        };
-        if written.is_none() {
-            self.value(bytes, hits);
-        }
-    }
-
     fn decisions(&self, bytes: &mut Vec<u8>, decisions: &[DecisionSnapshot]) {
-        let written = self.run(
+        let written = self.packer.run(
             bytes,
+            self.previous,
             DECISIONS,
             decisions.len(),
             decisions,
@@ -270,27 +316,6 @@ impl PackedSnapshot<'_> {
         if written.is_none() {
             self.value(bytes, &decisions);
         }
-    }
-
-    /// Writes `items`, of which there are `count`, after `code`; nothing
-    /// where one of them cannot be written so.
-    fn run<T>(
-        &self,
-        bytes: &mut Vec<u8>,
-        code: u8,
-        count: usize,
-        items: impl IntoIterator<Item = T>,
-        mut write: impl FnMut(&mut Vec<u8>, T) -> Option<()>,
-    ) -> Option<()> {
-        let (start, previous) = (bytes.len(), self.previous.get());
-        bytes.push(code);
-        number(bytes, count as u64);
-        let written = items.into_iter().try_for_each(|item| write(bytes, item));
-        if written.is_none() {
-            bytes.truncate(start);
-            self.previous.set(previous);
-        }
-        written
     }
 }
 

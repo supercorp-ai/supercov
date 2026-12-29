@@ -974,7 +974,10 @@ fn same_link(_: &Path, _: &Path) -> io::Result<()> {
 /// neither file, directory nor symlink) and the caller falls back to entry
 /// links after the partial destination is removed.
 fn hard_link_tree(source: &Path, destination: &Path) -> bool {
-    fn link(source: &Path, destination: &Path) -> io::Result<()> {
+    /// A directory and what is in it, but for its directories: those are what
+    /// it gives.
+    fn link((source, destination): &(PathBuf, PathBuf)) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+        let mut within = Vec::new();
         // fault-site: workspace.link.create-dir
         fs::create_dir(destination)?;
         // fault-site: workspace.link.read-dir
@@ -984,7 +987,7 @@ fn hard_link_tree(source: &Path, destination: &Path) -> bool {
             let to = destination.join(entry.file_name());
             let file_type = fs::file_type(&entry)?;
             if file_type.is_dir() {
-                link(&from, &to)?;
+                within.push((from, to));
             } else if file_type.is_symlink() {
                 same_link(&from, &to)?;
             } else if file_type.is_file() {
@@ -996,9 +999,24 @@ fn hard_link_tree(source: &Path, destination: &Path) -> bool {
                 ));
             }
         }
-        Ok(())
+        Ok(within)
     }
-    if link(source, destination).is_ok() {
+    // Side by side, those of one depth after those above them: installed
+    // packages are thousands of directories.
+    let linked = || {
+        let mut directories = vec![(source.to_owned(), destination.to_owned())];
+        loop {
+            let limit = directories.len().div_ceil(8);
+            directories = crate::threads::parallel_map_up_to(&directories, limit, link)
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()?
+                .concat();
+            if directories.is_empty() {
+                return io::Result::Ok(());
+            }
+        }
+    };
+    if linked().is_ok() {
         return true;
     }
     let _ = fs::remove_dir_all(destination);

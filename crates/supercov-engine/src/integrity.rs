@@ -1215,7 +1215,12 @@ pub(crate) fn explicit_run_integrity(
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
     let source = digest_files(root, inputs.source_files.iter().map(|path| root.join(path)))?;
-    let tests = digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?;
+    // Rust's are the same files: any source may hold tests.
+    let tests = if inputs.test_files == inputs.source_files {
+        source.clone()
+    } else {
+        digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?
+    };
     let dependencies = digest_manifests(
         root,
         inputs.dependency_files.iter().map(|path| root.join(path)),

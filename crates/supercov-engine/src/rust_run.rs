@@ -20,8 +20,8 @@ use crate::{
     },
     run_store::{InstrumentedBuildCache, RawEvidenceMetadata, RunMetadata, RunTimings},
     rust_build_cache::{
-        RustBuildKeys, claim_target, open_target, owns_target, read_rust_build_cache,
-        rust_build_keys, rust_target_directory, write_rust_build_cache,
+        RustBuildKeys, check_rust_build, claim_target, open_target, owns_target,
+        read_rust_build_cache, rust_build_keys, rust_target_directory, write_rust_build_cache,
     },
     rust_project::{PreparedRustProject, prepare_with_compiler},
     rust_test_runner::run_project_tests,
@@ -401,19 +401,43 @@ fn run_direct_rust_timed(
         let source_roots = crate::source_discovery::configured_source_roots(
             &std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
         );
-        let mut integrity_inputs = collect_integrity_inputs(&root, &request.command)?;
-        crate::source_discovery::fold_roots_into_configuration(
-            &mut integrity_inputs.execution_configuration,
-            source_roots.as_deref(),
-        );
-        let source_inputs =
-            crate::source_capture::capture(&root, "rust", integrity_inputs.assertion_paths())?;
-        let mut integrity = explicit_run_integrity(
-            &root,
-            &integrity_inputs,
-            &FrontendIntegrityInputs::embedded_rust(),
-        )
-        .map_err(|error| error.to_string())?;
+        let target_directory = rust_target_directory(&root);
+        let mut cache_read_ms = 0.0;
+        // The compiler and Cargo take longest to say what they are: what the
+        // run is made from, and the build kept from the last one, are read
+        // meanwhile.
+        let (tools, read) = crate::threads::both(crate::rust_build_cache::tool_versions, || {
+            let mut inputs = collect_integrity_inputs(&root, &request.command)?;
+            crate::source_discovery::fold_roots_into_configuration(
+                &mut inputs.execution_configuration,
+                source_roots.as_deref(),
+            );
+            let sources = crate::source_capture::capture(&root, "rust", inputs.assertion_paths())?;
+            let integrity =
+                explicit_run_integrity(&root, &inputs, &FrontendIntegrityInputs::embedded_rust())
+                    .map_err(|error| error.to_string())?;
+            recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
+            let workspace = cached_workspace_path(&root, &lock);
+            if let Some(planted) = crate::workspace::planted_cargo_configuration(&root, &workspace)
+            {
+                return Err(format!(
+                    "{} would change how Supercov builds the project but not how `cargo test` does; remove it",
+                    planted.display()
+                ));
+            }
+            let cache_started = Instant::now();
+            let checked =
+                check_rust_build(&workspace, &target_directory, &integrity.fingerprint.source);
+            cache_read_ms = elapsed_ms(cache_started);
+            // Only a build to be made needs to know the project's crates.
+            let metadata = if checked.is_none() {
+                crate::rust_project::project_metadata(&root)
+            } else {
+                None
+            };
+            Ok((inputs, sources, integrity, workspace, checked, metadata))
+        });
+        let (integrity_inputs, source_inputs, mut integrity, workspace, checked, metadata) = read?;
         // `SUPERCOV_MUTANTS=1` places weak mutation's value probes, and
         // lists the run's mutants with them: another instrumentation, with a
         // build cache of its own.
@@ -422,20 +446,15 @@ fn run_direct_rust_timed(
             Ok("1" | "true")
         );
         crate::rust_instrumenter::set_value_probes(mutants);
-        let (keys, metadata) = crate::threads::both(
-            || {
-                rust_build_keys(
-                    &integrity,
-                    &integrity_inputs.execution_configuration,
-                    &request.command,
-                )
-            },
-            || crate::rust_project::project_metadata(&root),
-        );
         let RustBuildKeys {
             build: mut build_cache_key,
             mut selection,
-        } = keys;
+        } = rust_build_keys(
+            &integrity,
+            &integrity_inputs.execution_configuration,
+            &request.command,
+            tools,
+        );
         crate::rust_cargo_configuration::recall_answers(&root);
         if mutants {
             build_cache_key.push_str("-mutants");
@@ -448,23 +467,12 @@ fn run_direct_rust_timed(
         }
 
         let workspace_started = Instant::now();
-        recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
-        let workspace = cached_workspace_path(&root, &lock);
-        if let Some(planted) = crate::workspace::planted_cargo_configuration(&root, &workspace) {
-            return Err(format!(
-                "{} would change how Supercov builds the project but not how `cargo test` does; remove it",
-                planted.display()
-            ));
-        }
-        let target_directory = rust_target_directory(&root);
-        let cache_started = Instant::now();
         let cached = read_rust_build_cache(
+            checked,
             &workspace,
-            &target_directory,
             &build_cache_key,
             build_only.is_none().then_some(command),
         );
-        let cache_read_ms = elapsed_ms(cache_started);
         let mut copy_ms = 0.0;
         let reused_build = cached.is_some();
         let mut project = if let Some(cached) = cached {
@@ -583,6 +591,7 @@ fn run_direct_rust_timed(
                     &workspace,
                     &build_cache_key,
                     &request.started_at,
+                    &integrity.fingerprint.source,
                     &project.source_files,
                     &built.manifest,
                     &project.probes,
@@ -731,6 +740,7 @@ fn run_direct_rust_timed(
                 &workspace,
                 &build_cache_key,
                 &request.started_at,
+                &integrity.fingerprint.source,
                 &project.source_files,
                 &build_manifest,
                 &project.probes,
@@ -772,8 +782,10 @@ fn run_direct_rust_timed(
             .len();
         let (raw, archived) =
             crate::lifecycle::archive_entries(entries, source_manifest, &archive_path)?;
+        // Scratch of the copy, which no crash needs undone: synced, it took
+        // every test's evidence to the disk with it.
         // fault-site: rust-run.discard-evidence
-        remove_stored_tree_deferred(
+        crate::lifecycle::remove_scratch_tree_deferred(
             &root,
             &workspace
                 .join(".supercov/rust-evidence")
