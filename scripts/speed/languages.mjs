@@ -871,6 +871,9 @@ if (project.edit) {
   const language = name.split('-')[0];
   const originals = new Map([plainDir, native, ...Object.values(dirs)].filter(Boolean).map((dir) => [dir, readFileSync(join(dir, file), 'utf8')]));
   for (let round = 0; round < rounds; round += 1) {
+    // Nobody edits in the second the last run compiled in. Supercov waits that
+    // second out for builds that compare times by whole seconds.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
     for (const [dir, text] of originals) writeFileSync(join(dir, file), editedText(language, file, text, round));
     for (const variant of round % 2 === 0 ? variants : [...variants].reverse()) measure(variant, round, 'edited');
   }
