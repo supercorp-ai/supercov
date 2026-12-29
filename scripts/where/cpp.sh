@@ -6,34 +6,19 @@ B="cmake --build build -j4 && ctest --test-dir build -j4"
 echo "== whole"
 for i in 1 2 3 4 5 6; do for v in plain native sc; do cd $T/$v; echo "/* $i */" >> cJSON.c; a=$(now); if [ $v = sc ]; then $SC -- sh -c "$B" > $T/$v.log 2>&1; else sh -c "$B" > $T/$v.log 2>&1; fi; s=$?; b=$(now); echo "$v $i $(( (b-a)/1000000 )) ms exit $s $(grep -a 'timings' $T/$v.log | cut -c20-)"; done; done
 W=$(ls -d $T/sc/.supercov/workspaces/workspace/sc); 
-cat > $T/tl.py <<'P'
+mk(){ for i in 1 2 3 4 5; do for v in $1; do D=$T/$v; [ $v = sc ] && D=$W; cd $D; touch cJSON.c; /usr/bin/time -f "$2 $v wall %e user %U sys %S vol %w invol %c in %I out %O maj %F" cmake --build build -j4 >/dev/null 2>$T/t; tail -1 $T/t; done; done; }
+mk "native sc" disk
+sudo mount -o remount,noatime / 2>/dev/null
+echo "== env"; cd $W; env | grep -i supercov; cat build/tests/CMakeFiles/parse_number.dir/link.txt; cat $T/native/build/tests/CMakeFiles/parse_number.dir/link.txt
+echo "== slow calls"
+for v in native sc; do D=$T/$v; [ $v = sc ] && D=$W; cd $D; touch cJSON.c; strace -f -T -s 120 -e signal=none -e 'trace=!wait4,waitid,read,futex,poll,vfork,ppoll,pselect6' -o $T/$v.sl cmake --build build -j4 >/dev/null 2>&1; echo "-- $v"; python3 - $T/$v.sl <<'P'
 import re,sys,collections
-S={};E={};last={}
-L=[l for l in open(sys.argv[1],errors="replace")]
-t0=None
-for l in L:
-    m=re.match(r"(\d+) +([\d.]+) (.*)",l)
-    if not m: continue
-    p,t,x=m[1],float(m[2]),m[3]; t0=t0 or t
-    if x.startswith("execve(") and "ENOENT" not in x:
-        a=re.findall(r'"((?:[^"\\]|\\.)*)"',x); S.setdefault(p,[]).append((t-t0,a))
-    if "exited with" in x: E[p]=t-t0
-R=[]
-for p,v in S.items():
-    t,a=v[-1]; n=a[0].split("/")[-1] if a else "?"
-    o=a[a.index("-o")+1].split("/")[-1] if "-o" in a else ""
-    R.append((v[0][0],E.get(p,0),n,o,len(v)))
-R.sort(); tot=collections.Counter()
-for s,e,n,o,k in R: tot[n]+=e-s
-print("total",round(max(e for _,e,*_ in R),3),{k:round(v,2) for k,v in tot.most_common(8)})
-for s,e,n,o,k in R:
-    if o or n.startswith("supercov"): print(f"{s*1000:7.0f} {e*1000:7.0f} {(e-s)*1000:6.0f} {n} {o}")
-P
-for v in native sc; do D=$T/$v; [ $v = sc ] && D=$W; cd $D; touch cJSON.c; strace -f -ttt -s 300 -e trace=execve -e signal=none -o $T/$v.ex cmake --build build -j4 >/dev/null 2>&1; echo "== $v"; python3 $T/tl.py $T/$v.ex; done
-cd $W; touch cJSON.c; strace -f -ttt -T -s 200 -e trace=flock,fcntl,futex,nanosleep,clock_nanosleep,poll -e signal=none -o $T/w.ex cmake --build build -j4 >/dev/null 2>&1; echo "== long waits"; python3 - $T/w.ex <<'P'
-import re,sys
-n=0
+c=collections.Counter();n=collections.Counter();big=[]
 for l in open(sys.argv[1],errors="replace"):
-    m=re.search(r"<([\d.]+)>$",l.strip())
-    if m and float(m[1])>0.01 and n<60: n+=1; print(l.strip()[:220])
+    m=re.match(r"\d+ +(?:<\.\.\. )?(\w+).*<([\d.]+)>$",l.strip())
+    if m: c[m[1]]+=float(m[2]); n[m[1]]+=1; big.append((float(m[2]),l.strip()[:170]))
+print([(k,n[k],round(v,3)) for k,v in c.most_common(14)])
+for b in sorted(big,reverse=True)[:12]: print("  ",b)
 P
+done
+echo "== without the launcher"; cd $W; grep -rl supercov-compiler build --include=build.make | xargs sed -i 's#[^ ]*/tools/supercov-compiler ##'; mk sc nolauncher
