@@ -74,6 +74,6 @@ P
 cp $R $T/bin/stripped; strip $T/bin/stripped
 printf 'int main(){return 0;}' > $T/s.c; clang -o $T/small $T/s.c
 for n in 5 20 50; do cp $T/small $T/pad$n; head -c ${n}000000 /dev/urandom >> $T/pad$n; done
-ln -s $R $T/linked; mkdir -p $T/hid && cp $R $T/hid/supercov
-python3 $T/st.py true=/usr/bin/true small=$T/small pad5=$T/pad5 pad20=$T/pad20 pad50=$T/pad50 "supercov=$R --version" "link=$T/linked --version" "stripped=$T/bin/stripped --version" "clang=/usr/bin/clang --version"
-ls -l $(readlink -f /usr/bin/clang); ps aux | grep -i prov | head -3 | cut -c1-150
+echo "== version"; strace -f -r -s 100 $R --version 2>&1 | cut -c1-170
+echo "== launcher"; cd $W/build/tests; L=$T/sc/.supercov/workspaces/workspace/.sc.cpp/tools/supercov-compiler
+strace -r -s 160 $L /usr/bin/clang -DENABLE_LOCALES -o /tmp/o.o -c $W/tests/parse_number.c 2>&1 | cut -c1-230 | head -230
