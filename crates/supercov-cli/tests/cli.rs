@@ -3714,6 +3714,23 @@ fn rust_tests_started_before_cargo_answers_are_run_again_when_it_builds() {
             assert_eq!(run(None), first);
         }
     }
+    // Nothing to build, but not what was remembered: a build of other flags
+    // can be there from before.
+    let copies = project.root.join(".supercov/workspaces/workspace");
+    let remembered = std::fs::read_dir(copies)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|copy| copy.join(".supercov/rust-built-tests.json"))
+        .find(|file| file.is_file())
+        .unwrap();
+    let other = std::fs::read_to_string(&remembered).unwrap();
+    std::fs::write(
+        &remembered,
+        other.replace("\"target_libdir\":\"", "\"target_libdir\":\"/other"),
+    )
+    .unwrap();
+    assert_eq!(run(None).0, "sweet\nsweet\n");
+    assert_eq!(run(None), first);
     let built = run(Some("1"));
     assert_eq!(built.0, "sweet\nsour\n");
     assert_ne!(built.1, first.1);
