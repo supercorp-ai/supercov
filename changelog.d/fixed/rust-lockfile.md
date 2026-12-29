@@ -1,0 +1,1 @@
+- A Rust project without a `Cargo.lock` keeps the versions its last run used, as it does under plain Cargo. After every edit, Supercov had Cargo ask the registry for each dependency again, which took 0.2 s for the `url` crate and could pick another version.

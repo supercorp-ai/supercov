@@ -3939,6 +3939,51 @@ fn rust_runs_without_a_file_cache_when_the_write_fails() {
     }
 }
 
+/// A project with no lockfile keeps the one Cargo wrote in the copy from run
+/// to run, as it would beside plain Cargo: every edit asked the registry for
+/// every dependency again. One the project had and lost is not kept.
+#[test]
+fn rust_keeps_the_lockfile_cargo_wrote_for_a_project_without_one() {
+    let project = Project::empty("rust-lockfile");
+    small_crate(&project);
+    project.git(&["init", "-q"]);
+    let name = project.root.file_name().unwrap().to_owned();
+    let copied = project
+        .root
+        .join(".supercov/workspaces/workspace")
+        .join(name)
+        .join("Cargo.lock");
+    // Told apart by its time: Cargo writes the same text again.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let age = |lock: &std::path::Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    let is_kept = |edit: &str| {
+        let source = project.read("src/lib.rs");
+        project.write("src/lib.rs", &format!("{source}// {edit}\n"));
+        project
+            .supercov(&["--", "cargo", "test", "--lib"])
+            .succeeds();
+        std::fs::metadata(&copied).unwrap().modified().unwrap() == old
+    };
+    assert!(!is_kept("the first run"));
+    age(&copied);
+    assert!(is_kept("the lockfile stays"));
+    assert!(is_kept("and stays"));
+    assert!(!project.root.join("Cargo.lock").exists());
+    let own = project.root.join("Cargo.lock");
+    std::fs::copy(&copied, &own).unwrap();
+    is_kept("the project has one");
+    std::fs::remove_file(&own).unwrap();
+    age(&copied);
+    assert!(!is_kept("and no longer"));
+}
+
 #[test]
 fn rust_reuses_unchanged_files_while_the_numbering_holds() {
     let project = Project::empty("rust-reuse-files");
