@@ -706,7 +706,7 @@ impl Obligations {
     fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Hits {
         let mut reached = Marks::new(self.ids.len());
         probes
-            .filter_map(|probe| *self.of_probe.get(*probe as usize)?)
+            .filter_map(|probe| self.of_probe.get(*probe as usize).copied().flatten())
             .for_each(|place| reached.mark(place));
         Hits::at(&self.ids, reached.ordered())
     }

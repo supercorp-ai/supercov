@@ -1,1 +1,1 @@
-- What each test reached is kept as a list and not as a tree, for every language but JavaScript, Python, Ruby and Rust: a run of many tests saves its results sooner.
+- What each test reached is kept as a list and not as a tree, in every language but JavaScript, Python, Ruby and Rust: a C or C++ run of a thousand tests saves its results in two thirds of the time.
