@@ -404,7 +404,9 @@ class _Hits(mmap.mmap):
     context, and the file it maps.
     """
 
-    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared")
+    # `own` is the slot: what a function that stores more than once fetches,
+    # whether its context has a slot or the reservation of one.
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "own")
 
 
 class _LazyHits:
@@ -445,6 +447,10 @@ class _Sink(bytearray):
     be mapped: nothing it holds is recorded."""
 
     __slots__ = ("context", "states")
+
+    @property
+    def own(self):
+        return self
 
 
 class _DecisionState:
@@ -543,6 +549,7 @@ class Runtime:
         self.loaded_decisions: dict[int, _Decision] = {}
         self.regions = index.regions
         self.slot_header = supercov_probes.SLOT_HEADER
+        self.fetched = supercov_probes.FETCHED
         self.slot_bytes = index.slot_bytes
         # What a harvest stores over what it copied of a free slot.
         self.slot_zeros = memoryview(bytes(HARVEST_BLOCK if self.slot_bytes > HARVEST_WHOLE_BYTES else self.slot_bytes))
@@ -553,8 +560,8 @@ class Runtime:
         self.next_slot = 0
         # How many references `_holders` sees to an object only the slot
         # list holds: taken through the same code, so it is right whatever
-        # the interpreter counts along the way.
-        self.free_refs = self._holders([object()], 0)
+        # the interpreter counts along the way. A slot's `own` is one more.
+        self.free_refs = self._holders([object()], 0) + 1
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -1289,6 +1296,7 @@ class Runtime:
         slot.path = path
         slot.descriptor = descriptor
         slot.shared = None
+        slot.own = slot
         return slot
 
     def _create_shared_slot(self, stem: str) -> _Hits:
@@ -1316,6 +1324,7 @@ class Runtime:
         slot.path = path
         slot.descriptor = descriptor
         slot.shared = name
+        slot.own = slot
         return slot
 
     def _sink(self, context: int) -> _Sink:
@@ -1385,8 +1394,24 @@ class Runtime:
         self.background_hits.resolved = None
         try:
             self.hits_var.set(self._new_hits(current.context))
+            self._refetch(sys._getframe(1))
         except Exception:  # noqa: BLE001 - never break the child
             pass
+
+    def _refetch(self, frame) -> None:
+        """Give each function a forked child is in the middle of the child's
+        own slot: what it fetched as it began is the parent's."""
+        hits = self.hits_var.get()
+        while frame is not None:
+            for name in frame.f_code.co_varnames:
+                if name.startswith("_scv_") and name.endswith(self.fetched) and name in frame.f_locals:
+                    frame.f_locals[name] = hits
+                    if sys.version_info < (3, 13):
+                        # There `f_locals` is a copy.
+                        import ctypes
+
+                        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
+            frame = frame.f_back
 
     def _harvest(self, slot: _Hits, free: bool = False) -> None:
         """Hand what a slot holds to the transport, and clear one that is

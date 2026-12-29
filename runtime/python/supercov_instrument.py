@@ -15,7 +15,11 @@ import ast
 import copy
 import re
 
-from supercov_probes import PROBE_NAMES, FileProbes, SiteProbes
+from supercov_probes import FETCHED, PROBE_NAMES, FileProbes, SiteProbes
+
+# A function whose statements are in more blocks than this keeps its probes'
+# own fetches: the compiler allows twenty, and one more is needed for theirs.
+MOST_BLOCKS = 16
 
 def _key(node: ast.stmt) -> tuple[int, int]:
     decorators = getattr(node, "decorator_list", None)
@@ -180,6 +184,14 @@ class _Inserter(ast.NodeTransformer):
         # its name, by the decision. `None` outside a function, where a local
         # would be a name of the module's or the class's.
         self.vectors: dict[int, str] | None = None
+        # The stores of the function being visited, which can share one fetch
+        # of the array, or `None` where each is to fetch it: outside a
+        # function, and in one that can be left and entered again in another
+        # context (a generator, a coroutine) or that looks at its locals.
+        self.stores: list | None = None
+        # How many blocks the statement being visited is in, and the most a
+        # statement of its function is: the compiler allows twenty.
+        self.blocks = self.deepest = 0
         # (limitation id, reason, obligation id): what this file's probes
         # cannot observe, for the runtime to declare.
         self.limitations: list = []
@@ -304,6 +316,8 @@ class _Inserter(ast.NodeTransformer):
         hits = ast.Name(id=self.hits, ctx=_LOAD, **at)
         slot = ast.Call(func=hits, args=[], keywords=[], **at)
         byte = ast.Subscript(value=slot, slice=ast.Constant(value=k, **at), ctx=_STORE, **at)
+        if self.stores is not None:
+            self.stores.append(byte)
         node = ast.Assign(targets=[byte], value=ast.Constant(value=1, **at), **at)
         # Which byte it stores: a structural probe right before its head's
         # probe is left out, the head standing for both.
@@ -399,7 +413,26 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     visit_If = _branches
-    visit_While = _branches
+
+    def _in_block(self, visit, node: ast.AST, blocks: int = 1):
+        self.blocks += blocks
+        self.deepest = max(self.deepest, self.blocks)
+        try:
+            return visit(node)
+        finally:
+            self.blocks -= blocks
+
+    def visit_While(self, node: ast.While):
+        return self._in_block(self._branches, node)
+
+    def visit_With(self, node: ast.With):
+        return self._in_block(self.generic_visit, node)
+
+    def visit_Yield(self, node: ast.AST) -> ast.AST:
+        self.stores = None
+        return self.generic_visit(node)
+
+    visit_YieldFrom = visit_Yield
 
     # -- loops ---------------------------------------------------------------
 
@@ -423,21 +456,9 @@ class _Inserter(ast.NodeTransformer):
         if head is not None and getattr(first, "_scv_k", None) == head:
             node.body.pop(0)  # type: ignore[attr-defined]
             entered = head
-        mark = _at(
-            ast.Assign(
-                targets=[
-                    ast.Name(id=flag, ctx=ast.Store()),
-                    ast.Subscript(
-                        value=ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[]),
-                        slice=ast.Constant(value=entered),
-                        ctx=ast.Store(),
-                    ),
-                ],
-                value=ast.Constant(value=1),
-            ),
-            first.lineno,
-            first.col_offset,
-        )
+        mark = self._hit(entered, first.lineno, first.col_offset)
+        del mark._scv_k  # type: ignore[attr-defined]
+        mark.targets.insert(0, _at(ast.Name(id=flag, ctx=ast.Store()), first.lineno, first.col_offset))  # type: ignore[attr-defined]
         node.body.insert(0, mark)  # type: ignore[attr-defined]
         after = _at(
             ast.If(
@@ -448,7 +469,7 @@ class _Inserter(ast.NodeTransformer):
             line,
             column,
         )
-        self.inserted += 2
+        self.inserted += 1
         # A loop that never ran always takes its `else`, so the check goes
         # first there: after the statement, an `else` that returns or raises
         # left before it, and `for ...: ... else: return -1` never recorded
@@ -459,7 +480,9 @@ class _Inserter(ast.NodeTransformer):
             return [reset, node]
         return [reset, node, after]
 
-    visit_For = _loop
+    def visit_For(self, node: ast.For):
+        return self._in_block(self._loop, node)
+
     visit_AsyncFor = _loop
 
     def visit_comprehension(self, node: ast.comprehension) -> ast.AST:
@@ -537,8 +560,11 @@ class _Inserter(ast.NodeTransformer):
             self.inserted += 1
         return node
 
-    visit_Try = _try
-    visit_TryStar = _try
+    def visit_Try(self, node: ast.AST):
+        # Its `finally`, its handlers, and what clears a handler's name.
+        return self._in_block(self._try, node, 3)
+
+    visit_TryStar = visit_Try
 
     # -- match ---------------------------------------------------------------
 
@@ -601,32 +627,74 @@ class _Inserter(ast.NodeTransformer):
             isinstance(inner, ast.Name) and inner.id in _LOCALS for inner in ast.walk(node)
         )
         self.vectors = None if looks else {}
+        around = self.stores, self.blocks, self.deepest
+        self.stores = None if looks or isinstance(node, ast.AsyncFunctionDef) else []
+        self.blocks = self.deepest = 0
         node = self.generic_visit(node)
         self.vectors = outer
+        body = node.body  # type: ignore[attr-defined]
+        # The entry probe is the first statement, after a docstring so
+        # `__doc__` is what the file says it is.
+        position = 1 if _is_docstring(body[0]) else 0
         if k is not None:
-            body = node.body  # type: ignore[attr-defined]
             first = body[0]
-            # The entry probe is the first statement, after a docstring so
-            # `__doc__` is what the file says it is.
-            position = 1 if _is_docstring(first) else 0
             anchor = body[position] if position < len(body) else first
             # The first statement's probe, right here, stands for the entry.
             head = self.probes.entry_heads.get(k)
             if not self._heads(anchor, head):
                 body.insert(position, self._hit(k, anchor.lineno, anchor.col_offset))
+        if self.stores and len(self.stores) > 1 and self.deepest <= MOST_BLOCKS:
+            self._fetch_once(body, position)
+        self.stores, self.blocks, self.deepest = around
         return node
 
+    def _fetch_once(self, body: list, position: int) -> None:
+        """Fetch the context's array as the function begins, for all of its
+        stores: the fetch was a third of what a probe costs.
+
+        A function that is not left in the middle runs in the context it was
+        called in. The local is deleted on the way out: an exception's
+        traceback keeps the frame, and a frame that holds a slot keeps it from
+        the tests after this one, and shows what the program does not have.
+        """
+        name = self.hits + FETCHED
+        line, column = body[position].lineno, body[position].col_offset
+        for store in self.stores:  # type: ignore[union-attr]
+            store.value = _at(ast.Name(id=name, ctx=ast.Load()), store.lineno, store.col_offset)
+        # A phase's first fetch gives the reservation of a slot: `own` is the
+        # slot itself.
+        slot = ast.Attribute(
+            value=ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[]),
+            attr="own",
+            ctx=ast.Load(),
+        )
+        fetch = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=slot)
+        clear = ast.Delete(targets=[ast.Name(id=name, ctx=ast.Del())])
+        inner = ast.Try(
+            body=body[position:],
+            handlers=[],
+            orelse=[],
+            finalbody=[_at(clear, line, column)],
+        )
+        inner.lineno, inner.col_offset = line, column
+        inner.end_lineno, inner.end_col_offset = body[-1].end_lineno, body[-1].end_col_offset
+        body[position:] = [_at(fetch, line, column), inner]
+
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
-        outer, self.vectors = self.vectors, None
+        outer = self.vectors, self.stores
+        self.vectors = self.stores = None
         node = self.generic_visit(node)  # type: ignore[assignment]
-        self.vectors = outer
+        self.vectors, self.stores = outer
         return node
 
     visit_FunctionDef = _function
     visit_AsyncFunctionDef = _function
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
+        stores = self.stores
         node = self.generic_visit(node)  # type: ignore[assignment]
+        # A `yield` in it is its own.
+        self.stores = stores
         k = self.probes.lambdas.get(
             (node.lineno, node.col_offset, node.end_lineno, node.end_col_offset)
         )
@@ -923,6 +991,7 @@ def _bindings(names: dict[str, str]) -> str:
     return (
         f"try:\n    {targets}, = {values},\nexcept NameError:\n"
         f"    class _scv_sink:\n        def __setitem__(self, key, value):\n            pass\n"
+        f"        own = property(lambda self: self)\n"
         f"        def __call__(self, *arguments):\n            return arguments[-1] if arguments else self\n"
         f"    _scv_sink = _scv_sink()\n{sinks}\n"
     )
