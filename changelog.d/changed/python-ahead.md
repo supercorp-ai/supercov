@@ -1,0 +1,1 @@
+- A Python run reads what its tests recorded while they still run, on a core they leave idle.
