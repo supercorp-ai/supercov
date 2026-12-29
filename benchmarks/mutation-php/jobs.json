@@ -1,10 +1,1 @@
-{
-  "projects": [
-    { "project": "psr7", "rounds": 3 },
-    { "project": "php-parser", "rounds": 3 },
-    { "project": "pennant", "rounds": 3 },
-    { "project": "diff", "rounds": 1 },
-    { "project": "termwind", "rounds": 3 },
-    { "project": "period", "rounds": 3 }
-  ]
-}
+{ "projects": [ { "project": "brick-math", "rounds": 1 } ] }

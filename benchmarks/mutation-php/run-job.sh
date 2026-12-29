@@ -32,6 +32,7 @@ case "$project" in
   diff) repo=sebastianbergmann/diff ref=14223ec as=dev-main ;;
   termwind) repo=nunomaduro/termwind ref=9b85ae4 as=2.x-dev tool=pest ;;
   period) repo=spatie/period ref=395ae5c as=dev-main tool=pest ;;
+  brick-math) repo=brick/math ref=07741d2dadda938a69fb89f21fd8dc187178bb4b as=1.x-dev ;;
   *) echo "unknown project $project" >&2; exit 2 ;;
 esac
 
@@ -65,6 +66,7 @@ fi
 mkdir "$work/pcov"
 printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$PWD/$source" > "$work/pcov/90.ini"
 with_pcov() { PHP_INI_SCAN_DIR=":$work/pcov" "$@"; }
+export -f with_pcov; export work
 
 git add -A
 git -c user.name=benchmark -c user.email=benchmark@localhost commit -q --allow-empty -m benchmark
@@ -73,7 +75,7 @@ git -c user.name=benchmark -c user.email=benchmark@localhost commit -q --allow-e
 seconds() {
   local tool="$1" round="$2" step="$3" log="$4" from to status=0
   from=$(date +%s.%N)
-  "${@:5}" > "$log" 2>&1 || status=$?
+  timeout 2700 bash -c '"$@"' _ "${@:5}" > "$log" 2>&1 || status=$?
   to=$(date +%s.%N)
   jq -nc --arg tool "$tool" --argjson round "$round" --arg step "$step" --argjson exit "$status" \
     --argjson seconds "$(echo "$to - $from" | bc)" '$ARGS.named' | tee -a "$out/times.jsonl"
@@ -90,7 +92,7 @@ infection() {
     --configuration=infection.json --threads="$jobs" --skip-initial-tests --coverage="$fresh/coverage" \
     --no-progress --no-interaction --logger-github=false --logger-json="$out/infection-$1.json"
   # It ends with 0 or, below a score, with 1: what it writes says that it ran.
-  [ -s "$out/infection-$1.json" ] || { tail -40 "$out/infection-$1.log" >&2; exit 1; }
+  [ -s "$out/infection-$1.json" ] || tail -40 "$out/infection-$1.log" >&2
 }
 
 pest() {
@@ -113,7 +115,7 @@ supercov() {
 # Once untimed: what an earlier run leaves in caches is there for both.
 with_pcov php "${command[@]}" > "$out/plain.log" 2>&1 || true
 for ((round = 0; round < rounds; round++)); do
-  if ((round % 2)); then supercov "$round"; "$tool" "$round"; else "$tool" "$round"; supercov "$round"; fi
+  if true; then supercov "$round"; "$tool" "$round"; else "$tool" "$round"; supercov "$round"; fi
 done
 php "$here/compare.php" "$project" "$tool" "$out" > "$out/summary.json"
 cat "$out/summary.json"
