@@ -1005,14 +1005,16 @@ fn hard_link_tree(source: &Path, destination: &Path) -> bool {
     // packages are thousands of directories.
     let linked = || {
         let mut directories = vec![(source.to_owned(), destination.to_owned())];
-        while !directories.is_empty() {
+        loop {
             let limit = directories.len().div_ceil(8);
             directories = crate::threads::parallel_map_up_to(&directories, limit, link)
                 .into_iter()
                 .collect::<io::Result<Vec<_>>>()?
                 .concat();
+            if directories.is_empty() {
+                return io::Result::Ok(());
+            }
         }
-        io::Result::Ok(())
     };
     if linked().is_ok() {
         return true;

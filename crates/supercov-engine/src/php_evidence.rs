@@ -116,13 +116,13 @@ impl Reached {
     fn read(frames: &[(u8, &[u8])], numbers: &PhpNumbers) -> Self {
         let mut probes = Vec::new();
         let mut vectors = Vec::new();
-        for (kind, content) in frames {
+        frames.iter().for_each(|(kind, content)| {
             if *kind == b'H' {
                 let content = content.as_chunks::<4>().0.iter();
                 let proven = content
                     .flat_map(|number| numbers.proven_by(u32::from_le_bytes(*number)).iter());
                 probes.extend(proven.map(|probe| (*probe, 1)));
-                continue;
+                return;
             }
             for number in content.as_chunks::<8>().0 {
                 let number = u64::from_le_bytes(*number);
@@ -131,7 +131,7 @@ impl Reached {
                     probes.push((range.arm(number) as u32, ARM_TAKEN));
                 }
             }
-        }
+        });
         vectors.sort_unstable();
         vectors.dedup();
         Self {

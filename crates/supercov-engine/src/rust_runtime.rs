@@ -379,20 +379,19 @@ fn marked_parts(
     };
     let mut parts = Vec::<std::ops::Range<usize>>::new();
     let tail = header.cfgs_at.min(length);
-    for (page, start) in (header.body_at..tail).step_by(REGION_PAGE).enumerate() {
-        // Past the head, a page's mark is not known yet: it is read.
-        if head
-            .get(REGION_HEADER + page / 8)
-            .is_some_and(|byte| byte & (1 << (page % 8)) == 0)
-        {
-            continue;
-        }
+    let pages = (header.body_at..tail).step_by(REGION_PAGE).enumerate();
+    // Past the head, a page's mark is not known yet: it is read.
+    let marked = pages.filter(|(page, _)| {
+        head.get(REGION_HEADER + page / 8)
+            .is_none_or(|byte| byte & (1 << (page % 8)) != 0)
+    });
+    marked.for_each(|(_, start)| {
         let end = start + REGION_PAGE + ENTRY;
         match parts.last_mut() {
             Some(last) if last.end >= start => last.end = end,
             _ => parts.push(start..end),
         }
-    }
+    });
     parts.push(REGION_HEAD..header.body_at.max(REGION_HEAD));
     parts.push(tail..length);
     parts
