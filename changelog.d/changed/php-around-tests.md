@@ -1,1 +1,1 @@
-- PHP: less time goes on work around the tests. The sources are read and parsed while the project is copied, and what each test reached is read on every core.
+- PHP: less time goes on work around the tests. The sources are read and parsed while the project is copied, installed packages are linked on several cores, and what each test reached is read on every core.
