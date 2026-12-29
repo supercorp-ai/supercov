@@ -82,6 +82,10 @@ pub struct GoProbe {
     pub target: GoProbeTarget,
     /// Byte offset the probe observes, for the rewriter that comes next.
     pub at: usize,
+    /// The probes whose stores say this one was reached, where it has none of
+    /// its own: any of them (`owned_evidence::read_ends`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -441,6 +445,8 @@ struct Collector<'a> {
     branches: Vec<BranchMeta>,
     decisions: Vec<DecisionMeta>,
     probes: BTreeMap<u64, GoProbe>,
+    /// The probes a statement's own store says, by where it starts.
+    said_at: std::collections::HashMap<usize, Vec<u64>>,
     limitations: Vec<serde_json::Value>,
     widths: Vec<u8>,
     /// How many decisions the module already numbered before this file. The
@@ -470,12 +476,9 @@ struct Collector<'a> {
     facts: Option<&'a std::collections::HashMap<usize, SiteFacts>>,
 }
 
-/// A branch whose condition is a single operand needs no independence
-/// obligation; the runtime's sentinel says so.
-/// The wrapper a branch needs. A single-operand condition has no independence
-/// obligation, so it gets the form with no decision argument — which is the
-/// one small enough for Go to inline, and the majority of branches in real
-/// code.
+/// The wrapper the condition of a branch needs. A single operand is a loop's,
+/// which has no arm for its end: `F` records it. An `if` of one has no use for
+/// a wrapper, since its arms say which way it went.
 ///
 /// The condition goes in converted, `bool(c)`: a named boolean type (`type
 /// Flag bool`) is not assignable to `bool`, and a condition of one stopped the
@@ -491,7 +494,7 @@ fn branch_wrapper(alias: &str, arms: &[u64], decision: Observed) -> (String, &'s
             format!("{alias}.BD({when_true}, {when_false}, {index}, bool("),
             "))",
         ),
-        Observed::Outcome => (format!("{alias}.B({when_true}, {when_false}, bool("), "))"),
+        Observed::Outcome => (format!("{alias}.F({when_false}, bool("), "))"),
     }
 }
 
@@ -591,6 +594,128 @@ pub(crate) fn in_statement_position(node: Node) -> bool {
         .is_some_and(|parent| parent.kind() == "statement_list")
 }
 
+/// The statement a block or a clause starts with, where that one has a probe
+/// of its own: reached exactly when the block is entered.
+fn first_probed(holder: Node) -> Option<Node> {
+    let list = holder
+        .children(&mut holder.walk())
+        .find(|child| child.kind() == "statement_list")?;
+    list.named_children(&mut list.walk())
+        .find(|child| child.kind() != "comment")
+        .filter(|first| is_statement(first.kind()))
+}
+
+/// The statement that runs after `node` whatever happens, where it has a
+/// probe of its own. None for a labeled one, which a `goto` reaches too.
+fn next_probed(node: Node) -> Option<Node> {
+    std::iter::successors(node.next_named_sibling(), Node::next_named_sibling)
+        .find(|next| next.kind() != "comment")
+        .filter(|next| is_statement(next.kind()) && next.kind() != "labeled_statement")
+}
+
+/// Whether nothing after the block runs once it is entered: it ends by
+/// returning or by a jump.
+fn always_leaves(block: Node) -> bool {
+    block
+        .children(&mut block.walk())
+        .find(|child| child.kind() == "statement_list")
+        .and_then(|list| {
+            list.named_children(&mut list.walk())
+                .filter(|child| child.kind() != "comment")
+                .last()
+        })
+        .is_some_and(|last| {
+            matches!(
+                last.kind(),
+                "return_statement" | "break_statement" | "continue_statement" | "goto_statement"
+            )
+        })
+}
+
+/// Whether evaluating the expression can only give a value: it calls nothing,
+/// waits for nothing and cannot panic.
+fn only_a_value(node: Node, source: &str) -> bool {
+    let all = |node: Node| {
+        node.named_children(&mut node.walk())
+            .filter(|child| child.kind() != "comment")
+            .all(|child| only_a_value(child, source))
+    };
+    match node.kind() {
+        "identifier"
+        | "func_literal"
+        | "float_literal"
+        | "imaginary_literal"
+        | "int_literal"
+        | "interpreted_string_literal"
+        | "raw_string_literal"
+        | "rune_literal"
+        | "true"
+        | "false"
+        | "nil"
+        | "iota" => true,
+        "expression_list" | "literal_value" | "literal_element" | "parenthesized_expression" => {
+            all(node)
+        }
+        // A keyed one may be a map, whose key can be one Go cannot hash.
+        "composite_literal" => only_a_value(field(node, "body"), source),
+        "unary_expression" => {
+            matches!(
+                &source[field(node, "operator").byte_range()],
+                "!" | "-" | "+" | "&" | "^"
+            ) && only_a_value(field(node, "operand"), source)
+        }
+        // Two interfaces that hold what Go cannot compare panic, so for `==`
+        // one side has to be something else.
+        "binary_expression" => {
+            let (left, right) = (field(node, "left"), field(node, "right"));
+            let constant = |side: Node| {
+                side.kind() == "nil"
+                    || side.kind().ends_with("_literal") && side.kind() != "composite_literal"
+            };
+            let compares = match &source[field(node, "operator").byte_range()] {
+                "<" | "<=" | ">" | ">=" => true,
+                "==" | "!=" => constant(left) || constant(right),
+                _ => false,
+            };
+            compares && only_a_value(left, source) && only_a_value(right, source)
+        }
+        _ => false,
+    }
+}
+
+/// Whether what follows the statement runs whenever it does: it gives names
+/// their values, and nothing in it can panic, wait or leave.
+fn always_goes_on(node: Node, source: &str) -> bool {
+    match node.kind() {
+        "const_declaration" => true,
+        "var_declaration" => {
+            let mut stack = vec![node];
+            std::iter::from_fn(|| {
+                let next = stack.pop()?;
+                if next.kind() != "var_spec" {
+                    stack.extend(next.named_children(&mut next.walk()));
+                }
+                Some(next)
+            })
+            .filter_map(|next| next.child_by_field_name("value"))
+            .all(|value| only_a_value(value, source))
+        }
+        "short_var_declaration" => only_a_value(field(node, "right"), source),
+        "assignment_statement" => {
+            let left = field(node, "left");
+            &source[field(node, "operator").byte_range()] == "="
+                && left
+                    .named_children(&mut left.walk())
+                    .all(|name| name.kind() == "identifier")
+                && only_a_value(field(node, "right"), source)
+        }
+        "inc_statement" | "dec_statement" => node
+            .named_child(0)
+            .is_some_and(|name| name.kind() == "identifier"),
+        _ => false,
+    }
+}
+
 /// The condition of a `for` loop, when it has one. A `range` clause and a bare
 /// `for {}` have none.
 /// A `for ... range` loop, as opposed to a bare `for {}`.
@@ -649,7 +774,15 @@ impl<'a> Collector<'a> {
     fn probe(&mut self, target: GoProbeTarget, at: usize) -> u64 {
         *self.next_probe += 1;
         let id = *self.next_probe;
-        self.probes.insert(id, GoProbe { id, target, at });
+        self.probes.insert(
+            id,
+            GoProbe {
+                id,
+                target,
+                at,
+                by: Vec::new(),
+            },
+        );
         id
     }
 
@@ -661,6 +794,53 @@ impl<'a> Collector<'a> {
     /// probe never changes which line a statement reports as its own.
     fn call_before(&mut self, at: usize, call: String) {
         self.edit(at, 100, format!("{call}; "));
+    }
+
+    /// The store a probe is: into an array of a constant size, not a call that
+    /// would have to find it first. One move instruction, and no bounds check
+    /// to compile.
+    fn store(&self, probe: u64) -> String {
+        format!("{}.{HITS_VARIABLE}[{probe}] = 2", self.alias)
+    }
+
+    /// Has `probe` say that `holder`, a block or a clause, was entered: by the
+    /// store of the statement it starts with, which runs with it, or its own.
+    fn enter(&mut self, holder: Node, at: usize, probe: u64) {
+        match first_probed(holder) {
+            Some(first) => self
+                .said_at
+                .entry(first.start_byte())
+                .or_default()
+                .push(probe),
+            None => self.call_before(at, self.store(probe)),
+        }
+    }
+
+    /// Records the arms of an `if` where they start. Without an `else`, the
+    /// statement after one whose body always leaves says it was passed by; any
+    /// other gains an `else`, on the line its body ends.
+    fn enter_arms(&mut self, node: Node, arms: &[u64]) {
+        let body = field(node, "consequence");
+        self.enter(body, body.start_byte() + 1, arms[0]);
+        let passed_by = self.store(arms[1]);
+        match node.child_by_field_name("alternative") {
+            None => match next_probed(node).filter(|_| always_leaves(body)) {
+                Some(next) => self
+                    .said_at
+                    .entry(next.start_byte())
+                    .or_default()
+                    .push(arms[1]),
+                None => self.edit(body.end_byte(), 100, format!(" else {{ {passed_by} }}")),
+            },
+            Some(other) if other.kind() == "block" => {
+                self.enter(other, other.start_byte() + 1, arms[1]);
+            }
+            // `else if`: a block of the store and that `if`.
+            Some(other) => {
+                self.edit(other.start_byte(), 100, format!("{{ {passed_by}; "));
+                self.edit(other.end_byte(), 100, " }".to_owned());
+            }
+        }
     }
 
     /// Line and column are one-based, matching every other frontend.
@@ -683,7 +863,8 @@ impl<'a> Collector<'a> {
         self.source[node.byte_range()].trim().to_owned()
     }
 
-    fn add_point(&mut self, node: Node, kind: PointKind, label: Option<String>) {
+    /// `arms` are the probes of an `if`'s arms, where it always gets to one.
+    fn add_point(&mut self, node: Node, kind: PointKind, label: Option<String>, arms: &[u64]) {
         let (line, column) = self.position(node);
         let id = self.id(
             node,
@@ -706,11 +887,30 @@ impl<'a> Collector<'a> {
             PointKind::Statement => node.start_byte(),
         };
         let probe = self.probe(target, at);
-        // A direct store into an array of a constant size, not a call that
-        // would have to find it first: one move instruction, and no bounds
-        // check to compile.
-        let alias = self.alias;
-        self.call_before(at, format!("{alias}.{HITS_VARIABLE}[{probe}] = 2"));
+        match kind {
+            PointKind::Function => self.enter(field(node, "body"), at, probe),
+            PointKind::Statement => {
+                for said in self.said_at.remove(&at).unwrap_or_default() {
+                    self.probes
+                        .get_mut(&said)
+                        .expect("numbered before the statement")
+                        .by
+                        .push(probe);
+                }
+                if !arms.is_empty() {
+                    self.probes.get_mut(&probe).expect("just numbered").by = arms.to_vec();
+                } else if let Some(next) =
+                    next_probed(node).filter(|_| always_goes_on(node, self.source))
+                {
+                    self.said_at
+                        .entry(next.start_byte())
+                        .or_default()
+                        .push(probe);
+                } else {
+                    self.call_before(at, self.store(probe));
+                }
+            }
+        }
         self.points.push(PointMeta {
             id,
             kind,
@@ -1017,6 +1217,7 @@ impl<'a> Collector<'a> {
 
     fn walk(&mut self, node: Node) {
         let alias = self.alias.to_owned();
+        let mut arms = Vec::new();
         if self.comparisons && crate::go_mutants::comparison_probe(node, self.source) {
             self.probe_comparison(node);
         }
@@ -1028,7 +1229,7 @@ impl<'a> Collector<'a> {
                 let label = node
                     .child_by_field_name("name")
                     .map(|name| self.source[name.byte_range()].to_owned());
-                self.add_point(node, PointKind::Function, label);
+                self.add_point(node, PointKind::Function, label, &[]);
             }
             // Their own statement point is added below. A condition is still
             // one, so `&&` in it is no value.
@@ -1048,14 +1249,24 @@ impl<'a> Collector<'a> {
                 let bare = unparenthesized(condition);
                 self.conditions.insert((bare.start_byte(), bare.end_byte()));
                 // An `if` without an else still has two outcomes: the body
-                // ran, or control passed it by. Wrapping the condition
-                // records the arm that was *not* taken by never setting its
-                // bit, which is what makes an untested guard visible.
+                // ran, or control passed it by. The arm that was *not* taken
+                // never sets its bit, which is what makes an untested guard
+                // visible.
                 let probes = self.add_outcomes(node, condition, "if");
                 let decision = self.add_decision(condition, "if", &probes);
-                let (open, close) = branch_wrapper(&alias, &probes, decision);
-                self.edit(condition.start_byte(), 5, open);
-                self.edit(condition.end_byte(), 5, close.to_owned());
+                if decision == Observed::Outcome {
+                    self.enter_arms(node, &probes);
+                    let goes_on = node
+                        .child_by_field_name("initializer")
+                        .is_none_or(|first| always_goes_on(first, self.source));
+                    if goes_on && only_a_value(condition, self.source) {
+                        arms = probes;
+                    }
+                } else {
+                    let (open, close) = branch_wrapper(&alias, &probes, decision);
+                    self.edit(condition.start_byte(), 5, open);
+                    self.edit(condition.end_byte(), 5, close.to_owned());
+                }
             }
             "for_statement" => {
                 // A `for` with a condition branches on it. A `range` loop and a
@@ -1069,6 +1280,10 @@ impl<'a> Collector<'a> {
                         if self.branches_measured {
                             let probes = self.add_outcomes(node, condition, "loop");
                             let decision = self.add_decision(condition, "loop", &probes);
+                            if decision == Observed::Outcome {
+                                let body = field(node, "body");
+                                self.enter(body, body.start_byte() + 1, probes[0]);
+                            }
                             let (open, close) = branch_wrapper(&alias, &probes, decision);
                             self.edit(condition.start_byte(), 5, open);
                             self.edit(condition.end_byte(), 5, close.to_owned());
@@ -1094,19 +1309,11 @@ impl<'a> Collector<'a> {
                                 .unwrap_or(node);
                             self.edit(statement.start_byte(), 90, format!("var {flag} bool; "));
                             let body = field(node, "body");
-                            self.edit(
-                                body.start_byte() + 1,
-                                100,
-                                format!(
-                                    " if !{flag} {{ {flag} = true; {alias}.A({}) }};",
-                                    probes[1]
-                                ),
-                            );
-                            self.edit(
-                                node.end_byte(),
-                                100,
-                                format!("; if !{flag} {{ {alias}.A({}) }}", probes[0]),
-                            );
+                            let start = body.start_byte() + 1;
+                            self.edit(start, 100, format!(" {flag} = true;"));
+                            self.enter(body, start, probes[1]);
+                            let none = self.store(probes[0]);
+                            self.edit(node.end_byte(), 100, format!("; if !{flag} {{ {none} }}"));
                         }
                     }
                     None => {
@@ -1190,6 +1397,7 @@ impl<'a> Collector<'a> {
                     });
                 }
                 for (index, (probe, (_, clause))) in probes.iter().zip(cases.iter()).enumerate() {
+                    let matched = self.store(*probe);
                     match clause {
                         Some(clause) => {
                             let at = clause
@@ -1201,10 +1409,12 @@ impl<'a> Collector<'a> {
                                 self.edit(
                                     at,
                                     100,
-                                    format!("if {flag} {{ {flag} = false }} else {{ {alias}.A({probe}) }}; "),
+                                    format!(
+                                        "if {flag} {{ {flag} = false }} else {{ {matched} }}; "
+                                    ),
                                 );
                             } else {
-                                self.call_before(at, format!("{alias}.A({probe})"));
+                                self.enter(*clause, at, *probe);
                             }
                         }
                         None => {
@@ -1221,7 +1431,7 @@ impl<'a> Collector<'a> {
                                 at,
                                 100,
                                 format!(
-                                    "{}default: {alias}.A({probe}) ",
+                                    "{}default: {matched} ",
                                     if after_a_clause { "; " } else { "" }
                                 ),
                             );
@@ -1277,7 +1487,7 @@ impl<'a> Collector<'a> {
                 }
             }
             kind if is_statement(kind) && in_statement_position(node) => {
-                self.add_point(node, PointKind::Statement, None);
+                self.add_point(node, PointKind::Statement, None, &[]);
             }
             _ => {}
         }
@@ -1294,7 +1504,7 @@ impl<'a> Collector<'a> {
                 | "select_statement"
         ) && in_statement_position(node)
         {
-            self.add_point(node, PointKind::Statement, None);
+            self.add_point(node, PointKind::Statement, None, &arms);
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -1659,6 +1869,7 @@ pub(crate) fn build_go_obligations_in(
         branches: Vec::new(),
         decisions: Vec::new(),
         probes: BTreeMap::new(),
+        said_at: std::collections::HashMap::new(),
         limitations: Vec::new(),
         widths: Vec::new(),
         generics,
@@ -1689,6 +1900,7 @@ pub(crate) fn build_go_obligations_in(
         }));
     }
     *next_decision += collector.widths.len() as u32;
+    say_the_stores(&mut collector.probes);
     let mut edits = collector.edits;
     // Only for a file that has a probe: Go rejects an unused import.
     let calls_runtime = edits
@@ -1713,6 +1925,35 @@ pub(crate) fn build_go_obligations_in(
         edits,
         decision_widths: collector.widths,
         removed: collector.removed,
+    }
+}
+
+/// Names the probes that store wherever one is said by another that is said
+/// itself.
+fn say_the_stores(probes: &mut BTreeMap<u64, GoProbe>) {
+    // One is said by a probe numbered after it, except an `if` by its arms,
+    // numbered just before it and said by what is in them, so after it.
+    let mut stores = BTreeMap::<u64, Vec<u64>>::new();
+    let by = probes
+        .iter()
+        .filter(|(_, probe)| !probe.by.is_empty())
+        .map(|(id, probe)| (*id, probe.by.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (id, said) in by.iter().rev() {
+        let mut found = said
+            .iter()
+            .flat_map(|other| match by.get(other).filter(|_| other < id) {
+                Some(inside) => inside.clone(),
+                None => vec![*other],
+            })
+            .flat_map(|other| stores.get(&other).cloned().unwrap_or_else(|| vec![other]))
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        found.dedup();
+        stores.insert(*id, found);
+    }
+    for (id, by) in stores {
+        probes.get_mut(&id).expect("read from it").by = by;
     }
 }
 
@@ -2527,10 +2768,10 @@ mod strong_tests {
             .split("/*line ")
             .map(|part| part.split_once("*/").map_or(part, |(_, rest)| rest))
             .collect::<String>();
-        // Inside the branch's wrapper and the condition's, the operator a
-        // comma between the operands.
+        // Where the condition is, and inside a wrapper, the operator a comma
+        // between the operands.
         assert!(
-            plain.contains("rt.B(2, 3, bool((rt.Cmp(5, 0, a, b) == true)))"),
+            plain.contains("if (rt.Cmp(5, 0, a, b) == true) {"),
             "{plain}"
         );
         assert!(
@@ -3266,16 +3507,133 @@ func classify(a int, b bool) string {
         }
     }
 
+    /// Each of a function's probes that stores, and those it says.
+    fn stores(source: &str) -> (String, BTreeMap<u64, Vec<u64>>) {
+        let go = obligations(source);
+        let text = rewrite(source, &go.edits);
+        parse(&text).expect("rewritten Go parses");
+        let text = text
+            .split("/*line ")
+            .map(|part| part.split_once("*/").map_or(part, |(_, rest)| rest))
+            .collect::<String>()
+            .replace("__supercov.Hits", "H");
+        let mut said = BTreeMap::<u64, Vec<u64>>::new();
+        for (id, probe) in &go.probes {
+            let store = text.contains(&format!("H[{id}] = 2"))
+                || text.contains(&format!("({id}, "))
+                || text.contains(&format!(", {id}, "));
+            assert_ne!(store, !probe.by.is_empty(), "probe {id} in {text}");
+            for by in &probe.by {
+                said.entry(*by).or_default().push(*id);
+            }
+        }
+        (text, said)
+    }
+
     #[test]
-    fn a_single_condition_branch_uses_the_wrapper_that_inlines() {
-        // Most branches in real code have one operand and no independence
-        // obligation. They take the form with no decision argument, which is
-        // the one small enough for the Go compiler to inline.
-        let out = rewritten(
-            "package main\nfunc f(a int) bool {\n\tif a > 10 {\n\t\treturn true\n\t}\n\treturn false\n}\n",
-        );
-        assert!(out.contains(".B("), "{out}");
-        assert!(!out.contains(".BD("), "no decision here to close:\n{out}");
+    fn what_is_always_reached_together_is_one_store() {
+        for (body, expected, said) in [
+            // The function with its first statement, the arm with its own; the
+            // arm not taken, whose body leaves, with what follows; and an `if`
+            // whose condition cannot panic with either arm.
+            (
+                "if a > 1 {\n\t\treturn 1\n\t}\n\treturn g()",
+                "if a > 1 {\n\t\tH[5] = 2; return 1\n\t}\n\tH[6] = 2; return g()",
+                &[(5, &[1, 2, 4][..]), (6, &[1, 3, 4])][..],
+            ),
+            // One that can panic keeps its own.
+            (
+                "if *p > 1 {\n\t\treturn 1\n\t}\n\treturn g()",
+                "H[4] = 2; if *p > 1 {\n\t\tH[5] = 2; return 1\n\t}\n\tH[6] = 2; return g()",
+                &[(4, &[1]), (5, &[2]), (6, &[3])],
+            ),
+            // A body that goes on says nothing of what follows.
+            (
+                "if a == nil { g() }; g(); return a",
+                "if a == nil { H[5] = 2; g() } else { H[3] = 2 }; H[6] = 2; g(); H[7] = 2; return a",
+                &[(3, &[1, 4]), (5, &[1, 2, 4])],
+            ),
+            // An `else`, an empty body, and an `else if`.
+            (
+                "if g() {} else { g() }; g()",
+                "H[4] = 2; if g() {H[2] = 2; } else { H[5] = 2; g() }; H[6] = 2; g()",
+                &[(4, &[1]), (5, &[3])],
+            ),
+            (
+                "if g() { g() } else if a > 1 { g() }",
+                "H[4] = 2; if g() { H[5] = 2; g() } else { H[3] = 2; if a > 1 { H[8] = 2; g() } else { H[7] = 2 } }",
+                &[(4, &[1]), (5, &[2]), (8, &[6])],
+            ),
+            // Values given to names, with whatever comes after them.
+            (
+                "x := 1; var y, z int; y = -x; z++; /* so */ g()",
+                "x := 1; var y, z int; y = -x; z++; /* so */ H[6] = 2; g()",
+                &[(6, &[1, 2, 3, 4, 5])],
+            ),
+            // A label is reached by a jump too; the last has nothing after it.
+            (
+                "x := 1\nagain:\n\tx = 2",
+                "H[2] = 2; x := 1\nH[3] = 2; again:\n\tx = 2",
+                &[(2, &[1])],
+            ),
+            // A loop's end has no arm: its condition says it.
+            (
+                "for a < 3 { a++ }",
+                "H[4] = 2; for __supercov.F(3, bool(a < 3)) { H[5] = 2; a++ }",
+                &[(4, &[1]), (5, &[2])],
+            ),
+        ] {
+            let (text, says) = stores(&format!("package m\n\nfunc f(a, p T) int {{ {body} }}\n"));
+            assert!(text.contains(expected), "{expected}\n{text}");
+            let said = said
+                .iter()
+                .map(|(id, said)| (*id, said.to_vec()))
+                .collect::<BTreeMap<u64, Vec<u64>>>();
+            assert_eq!(says, said, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_statement_that_can_stop_is_not_said_by_the_one_after_it() {
+        for (statement, goes_on) in [
+            ("const c = 1", true),
+            ("var (\n\t\tc = 1\n\t\td int\n\t)", true),
+            ("var c = g()", false),
+            ("var c, d = 1, a[0]", false),
+            ("c := []T{}", true),
+            ("c := &T{1, {\"b\", nil}}", true),
+            ("c := map[any]int{a: 1}", false),
+            ("c := func() { g() }", true),
+            ("c, d := (a), !b", true),
+            ("c := a / b", false),
+            ("c := *a", false),
+            ("c := -g()", false),
+            ("c := a == T{}", false),
+            // A block has no probe of its own to say it.
+            ("c := 1\n\t{\n\t\tg()\n\t}", false),
+            ("c := <-a", false),
+            ("c := a.b", false),
+            ("c := a == b", false),
+            ("c := a == 1", true),
+            ("c := nil != a", true),
+            ("c := a < b", true),
+            ("c := a < b()", false),
+            ("a = b", true),
+            ("a += b", false),
+            ("a.b = 1", false),
+            ("a++", true),
+            ("a[0]--", false),
+            ("g()", false),
+        ] {
+            let source = format!("package m\n\nfunc f() {{\n\t{statement}\n\tg()\n}}\n");
+            let go = obligations(&source);
+            let probe = go
+                .probes
+                .values()
+                .find(|probe| matches!(probe.target, GoProbeTarget::Statement { .. }))
+                .expect("it is one");
+            assert_eq!(!probe.by.is_empty(), goes_on, "{statement}");
+        }
     }
 
     #[test]
@@ -3909,8 +4267,8 @@ func classify(a int, b bool) string {
             .collect::<Vec<_>>();
         assert_eq!(loops, ["for x < n {", "for i := 0; ok; i++ {"]);
         let rewritten = rewrite(source, &obligations.edits);
-        assert!(rewritten.contains("for __supercov.B("), "{rewritten}");
-        assert!(rewritten.contains("i := 0; __supercov.B("), "{rewritten}");
+        assert!(rewritten.contains("for __supercov.F("), "{rewritten}");
+        assert!(rewritten.contains("i := 0; __supercov.F("), "{rewritten}");
         parse(&rewritten).expect("rewritten Go parses");
         // The bare loop, a comment and all, is still one with nothing to test.
         assert_eq!(obligations.manifest.limitations.len(), 1);
@@ -3949,7 +4307,7 @@ func classify(a int, b bool) string {
             rewritten.starts_with("package m; import rt "),
             "{rewritten}"
         );
-        assert!(rewritten.contains("if rt.B("), "{rewritten}");
+        assert!(rewritten.contains("if (a) {"), "{rewritten}");
         // Before generics the value is declared once for the file instead.
         let declared = build(false);
         assert!(declared.manifest.decisions.is_empty());

@@ -75,7 +75,7 @@ func TestGoroutinesRunOneLineAtTheSameTime(t *testing.T) {
 			for i := 0; i < 300; i++ {
 				Hits[0] = 1
 				if BD(1, 2, 0, C(0, 0, i%2 == 0) && C(0, 1, n%2 == 0)) {
-					A(3)
+					P(3)
 				}
 				if B(4, 5, i > 100) && CV(1, 0, n > 2) {
 					BDV(1, 2, 1, CV(1, 1, i > 200))

@@ -194,10 +194,11 @@ const languages = {
     });
     // And what the command writes is in the project when it ends: the
     // coverage profile stayed in Supercov's copy, and a step after the
-    // tests that reads it found none.
+    // tests that reads it found none. Go 1.27 starts a function's block at its
+    // first statement, an older one at its brace.
     const profiled = spawnSync(binary, ['--', 'go', 'test', '-coverprofile=cover.out', '-run', 'TestSealsABody', './...'], { cwd: root, encoding: 'utf8' });
     assert.equal(profiled.status, 0, `${profiled.stdout}${profiled.stderr}`);
-    assert.match(readFileSync(resolve(root, 'cover.out'), 'utf8'), /^mode: set\nexample\.com\/shop\/crypto\.go:8\./u);
+    assert.match(readFileSync(resolve(root, 'cover.out'), 'utf8'), /^mode: set\nexample\.com\/shop\/crypto\.go:[89]\./u);
     console.log('[failure-output] go test leaves its coverage profile in the project');
     // A project that does not compile: Go names the file from where it runs
     // and by line and column. It read `../../../../crypto.go:4:38` for
