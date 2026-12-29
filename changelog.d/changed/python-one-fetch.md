@@ -1,1 +1,0 @@
-- **Python: tests that loop a lot take less time.** A probe in a loop first looks up whether the current test has been there, and stores only once. Python-Markdown's tests take 0.8 seconds less.

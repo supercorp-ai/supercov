@@ -1,5 +1,14 @@
 # Changelog
 
+## 5.4.2
+
+**Changed**
+
+- **PHP: less time goes on work around the tests.** The sources are read and parsed while the project is copied, installed packages are linked on several cores, and what each test reached is read on every core.
+- **Python: tests that loop a lot take less time.** A probe in a loop first looks up whether the current test has been there, and stores only once. Python-Markdown's tests take 0.8 seconds less.
+- **Rust: repeat runs are faster, by half a second on ripgrep.** Supercov reads only the parts of its evidence that tests wrote, and no longer waits for the disk to take what it is about to discard. ripgrep's evidence takes 9 MB instead of 34 MB.
+- **Rust: small suites start sooner on a repeat run**, 20 to 50 milliseconds on the crates measured. Tests start while Cargo is still finding that nothing is to be built, and run again if Cargo builds something after all. Test binaries that nothing has written to are not hashed again.
+
 ## 5.4.1
 
 **Added**

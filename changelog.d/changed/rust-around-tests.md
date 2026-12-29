@@ -1,1 +1,0 @@
-- **Rust: repeat runs are faster, by half a second on ripgrep.** Supercov reads only the parts of its evidence that tests wrote, and no longer waits for the disk to take what it is about to discard. ripgrep's evidence takes 9 MB instead of 34 MB.
