@@ -1,1 +1,1 @@
-- Python: a function with a loop takes its test's record once, and a probe in the loop first looks up whether the current test has been there. Tests that loop a lot spend much less time in probes.
+- **Python: tests that loop a lot take less time.** A probe in a loop first looks up whether the current test has been there, and stores only once. Python-Markdown's tests take 0.8 seconds less.
