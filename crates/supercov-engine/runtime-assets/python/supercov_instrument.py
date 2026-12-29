@@ -20,9 +20,9 @@ from supercov_probes import LAST, MARK, OWN, PROBE_NAMES, FileProbes, SiteProbes
 # A function whose statements are in more blocks than this keeps its
 # hits as they are: the compiler allows twenty, and one more is needed for theirs.
 MOST_BLOCKS = 16
-# How many hits a function has, outside loops and in them, for which taking
-# its slot once costs less than fetching it for each.
-FEWEST_HITS, FEWEST_REPEATED = 4, 2
+# How many hits a function has in its loops for which taking its slot once
+# costs less than fetching it for each.
+FEWEST_REPEATED = 2
 # `match` is newer than the oldest interpreter.
 _CASE = getattr(ast, "match_case", ast.ExceptHandler)
 
@@ -659,12 +659,13 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def _hold(self, body: list, position: int) -> None:
-        """Have a function take its slot once, `own = hits().own`, for its
-        hits to store into: fetching it, a call, is most of what a store
-        costs. One in a loop first asks whether its byte was last stored for
-        this very slot, `if last[k] is not mark: own[k] = 1; last[k] = mark`:
-        a loop stores the same few bytes over and over, and a look into a list
-        costs a quarter of a store.
+        """Have a function with a loop take its slot once, `last, mark, own =
+        hits().seen`, for its hits to store into: fetching it, a call, is most
+        of what a store costs. One in a loop first asks whether its byte was
+        last stored for this very slot, `if last[k] is not mark: own[k] = 1;
+        last[k] = mark`: a loop stores the same few bytes over and over, and a
+        look into a list costs a quarter of a store. A function without a loop
+        does each store once, and gains nothing.
 
         A byte is in the slot as soon as anything has reached it, as ever: a
         process that is killed keeps it. Nothing is cleared between tests:
@@ -677,9 +678,7 @@ class _Inserter(ast.NodeTransformer):
         repeated: list = []
         self._hits_of(body, once, repeated)
         if len(repeated) < FEWEST_REPEATED:
-            once, repeated = once + repeated, []
-            if len(once) < FEWEST_HITS:
-                return
+            return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
         line, column = body[position].lineno, body[position].col_offset
 
@@ -698,12 +697,12 @@ class _Inserter(ast.NodeTransformer):
             other = ast.Compare(left=asked(ast.Load()), ops=[ast.IsNot()], comparators=[name(mark, ast.Load())])
             kept = ast.Assign(targets=[asked(ast.Store())], value=name(mark, ast.Load()))
             statements[index] = _at(ast.If(test=other, body=[hit, kept], orelse=[]), hit.lineno, hit.col_offset)
-        names = (last, mark, own) if repeated else (own,)
+        names = last, mark, own
         targets = [name(of, ast.Store()) for of in names]
         slot = ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[])
         fetch = ast.Assign(
-            targets=[ast.Tuple(elts=targets, ctx=ast.Store()) if repeated else targets[0]],
-            value=ast.Attribute(value=slot, attr="seen" if repeated else "own", ctx=ast.Load()),
+            targets=[ast.Tuple(elts=targets, ctx=ast.Store())],
+            value=ast.Attribute(value=slot, attr="seen", ctx=ast.Load()),
         )
         clear = ast.Delete(targets=[name(of, ast.Del()) for of in names])
         inner = ast.Try(body=body[position:], handlers=[], orelse=[], finalbody=[_at(clear, line, column)])
@@ -1041,7 +1040,7 @@ def _bindings(names: dict[str, str]) -> str:
         f"try:\n    {targets}, = {values},\nexcept NameError:\n"
         f"    class _scv_none:\n        def __getitem__(self, key):\n            return None\n"
         f"    class _scv_sink:\n        def __setitem__(self, key, value):\n            pass\n"
-        f"        own = property(lambda self: self)\n        seen = property(lambda self: (_scv_none(), None, self))\n"
+        f"        seen = property(lambda self: (_scv_none(), None, self))\n"
         f"        def __call__(self, *arguments):\n            return arguments[-1] if arguments else self\n"
         f"    _scv_sink = _scv_sink()\n{sinks}\n"
     )

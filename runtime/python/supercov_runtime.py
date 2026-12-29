@@ -404,11 +404,10 @@ class _Hits(mmap.mmap):
     context, and the file it maps.
     """
 
-    # What a function takes of its context's slot as it begins: `own` is the
-    # slot itself, whether it was reserved or is there, and `seen` the list of
+    # What a function takes of its context's slot as it begins: the list of
     # which mark each byte was last stored for, this context's mark, and the
-    # slot.
-    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "own", "seen")
+    # slot itself.
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "seen")
 
 
 class _LazyHits:
@@ -478,10 +477,6 @@ class _Sink(bytearray):
     be mapped: nothing it holds is recorded."""
 
     __slots__ = ("context", "states")
-
-    @property
-    def own(self):
-        return self
 
     @property
     def seen(self):
@@ -596,12 +591,16 @@ class Runtime:
         # How many references `_holders` sees to an object only the slot
         # list holds: taken through the same code, so it is right whatever
         # the interpreter counts along the way.
-        # A slot holds itself twice more, as `own` and in `seen`.
-        self.free_refs = self._holders([object()], 0) + 2
+        # A slot holds itself once more, in `seen`.
+        self.free_refs = self._holders([object()], 0) + 1
         # Which mark each byte was last stored for, in the whole process: a
         # context that stores between two hits of another only has the second
         # stored again.
         self.last: list = [None] * self.slot_bytes
+        self.last_refs = _getrefcount(self.last)
+        # The locals to replace in a function that goes on in another context,
+        # by its code: most have none.
+        self.held_names: dict = {}
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -870,11 +869,12 @@ class Runtime:
                 self._record_payload(b'{"at":%d,"ctx":%d,"phase":%s%s' % (_now_ms(), context, text(stored["phase"]), shared))
             # Usually the last reference to the slot of the phase it leaves,
             # which is harvested and free again below.
-            left = self.hits_var.get().context
             self.hits_var.set(self._new_hits(context))
             self._reclaim()
-            if self._is_held(left):
-                self._leave_slots(sys._getframe(1))
+            # What holds it beside the slots is each function still running.
+            holding = _getrefcount(self.last) - self.last_refs - len(self.live_slots)
+            if holding > 0:
+                self._leave_slots(sys._getframe(1), holding)
                 self._reclaim()
             self.context.set(context)
             if self.pending_values:
@@ -1393,7 +1393,6 @@ class Runtime:
         slot.recorded = b""
         slot.states = [None] * len(self.probe_decisions)
         slot[0:8] = context.to_bytes(8, "little")
-        slot.own = slot
         slot.seen = (self.last, object(), slot)
         self.live_slots.append(slot)
         return slot
@@ -1402,36 +1401,35 @@ class Runtime:
     def _holders(items: list, index: int) -> int:
         return _getrefcount(items[index])
 
-    def _is_held(self, context: int) -> bool:
-        """Whether something holds the slot of `context`, which was just left:
-        a function that began in it and is still running, a thread, a task.
-        The background's is held by its reservation."""
-        live = self.live_slots
-        for index in range(len(live)):
-            if live[index].context == context:
-                reserved = live[index] is self.background_hits.resolved
-                return self._holders(live, index) > self.free_refs + reserved
-        return False
-
-    def _leave_slots(self, frame) -> None:
-        """Have the functions that are running here fetch the slot for every
-        hit from now on: the one each took as it began is that of the context
-        it began in, and their next hits are another's."""
+    def _leave_slots(self, frame, holding: int) -> None:
+        """Have the functions that are running here, `holding` of them at most,
+        fetch the slot for every hit from now on: the one each took as it
+        began is that of the context it began in, and their next hits are
+        another's."""
         import supercov_probes
 
         stands_in = {supercov_probes.OWN: _Current(self.hits_var.get), supercov_probes.LAST: _Always()}
-        while frame is not None:
-            for name in frame.f_code.co_varnames:
-                if not name.startswith("_scv_"):
-                    continue
-                new = stands_in.get(name[name.rfind("_") :])
-                if new is not None and name in frame.f_locals:
-                    frame.f_locals[name] = new
-                    if sys.version_info < (3, 13):
-                        # There `f_locals` is a copy.
-                        import ctypes
+        while frame is not None and holding > 0:
+            code = frame.f_code
+            names = self.held_names.get(code)
+            if names is None:
+                names = tuple(
+                    (name, name[name.rfind("_") :])
+                    for name in code.co_varnames
+                    if name.startswith("_scv_") and name.endswith(tuple(stands_in))
+                )
+                self.held_names[code] = names
+            if names:
+                held = frame.f_locals
+                for name, end in names:
+                    if name in held:
+                        holding -= held[name] is self.last
+                        held[name] = stands_in[end]
+                if sys.version_info < (3, 13):
+                    # There `f_locals` is a copy.
+                    import ctypes
 
-                        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
+                    ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
             frame = frame.f_back
 
     def _reclaim(self) -> None:
@@ -1443,7 +1441,7 @@ class Runtime:
             if self._holders(live, index) <= self.free_refs:
                 slot = live.pop(index)
                 self._harvest(slot, free=True)
-                slot.own = slot.seen = None
+                slot.seen = None
                 self.free_slots.append(slot)
             else:
                 index += 1
@@ -1471,7 +1469,7 @@ class Runtime:
         self.background_hits.resolved = None
         try:
             self.hits_var.set(self._new_hits(current.context))
-            self._leave_slots(sys._getframe(1))
+            self._leave_slots(sys._getframe(1), sys.maxsize)
         except Exception:  # noqa: BLE001 - never break the child
             pass
 
