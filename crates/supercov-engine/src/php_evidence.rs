@@ -16,7 +16,7 @@ use supercov_contracts::{
 use crate::coverage_report::{CoverageModelDeclaration, RawTestResult};
 use crate::fault_fs as fs;
 use crate::owned_evidence::{
-    ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, ended,
+    ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, Probes, ended,
     exact_per_test, owned_attribution_limitations, read_ends,
 };
 use crate::php_project::{PhpFiles, PhpNumbers, PreparedPhpProject};
@@ -95,8 +95,9 @@ pub fn php_coverage_model() -> CoverageModelDeclaration {
 /// The probes reached, and the vectors decisions had.
 #[derive(Default)]
 struct Reached {
-    probes: BTreeMap<u32, u32>,
-    vectors: BTreeSet<(u32, u64)>,
+    probes: Probes,
+    /// In order, each once.
+    vectors: Vec<(u32, u64)>,
 }
 
 impl Reached {
@@ -105,10 +106,38 @@ impl Reached {
     }
 
     fn add(&mut self, other: Self) {
-        for (probe, bits) in other.probes {
-            *self.probes.entry(probe).or_default() |= bits;
-        }
+        self.probes.merge(other.probes);
         self.vectors.extend(other.vectors);
+        self.vectors.sort_unstable();
+        self.vectors.dedup();
+    }
+
+    /// What `frames` of numbers say was reached.
+    fn read(frames: &[(u8, &[u8])], numbers: &PhpNumbers) -> Self {
+        let mut probes = Vec::new();
+        let mut vectors = Vec::new();
+        for (kind, content) in frames {
+            if *kind == b'H' {
+                let content = content.as_chunks::<4>().0.iter();
+                let proven = content
+                    .flat_map(|number| numbers.proven_by(u32::from_le_bytes(*number)).iter());
+                probes.extend(proven.map(|probe| (*probe, 1)));
+                continue;
+            }
+            for number in content.as_chunks::<8>().0 {
+                let number = u64::from_le_bytes(*number);
+                if let Some(range) = numbers.range_of(number) {
+                    vectors.push((range.decision, range.vector(number)));
+                    probes.push((range.arm(number) as u32, ARM_TAKEN));
+                }
+            }
+        }
+        vectors.sort_unstable();
+        vectors.dedup();
+        Self {
+            probes: probes.into_iter().collect(),
+            vectors,
+        }
     }
 }
 
@@ -221,6 +250,9 @@ fn beginning(content: &[u8]) -> (Option<(String, u32)>, String) {
 fn read_process(bytes: &[u8], numbers: &PhpNumbers) -> Process {
     let mut process = Process::default();
     let mut place = String::new();
+    // What each unit reached is read once all of its frames are found: most
+    // suites run in one process, and what a test reached is most of its file.
+    let mut told = BTreeMap::<Option<u32>, Vec<(u8, &[u8])>>::new();
     for (kind, content) in frames(bytes) {
         process.ended = kind == b'Z';
         if kind == b'P' {
@@ -251,24 +283,15 @@ fn read_process(bytes: &[u8], numbers: &PhpNumbers) -> Process {
             }
             continue;
         }
-        let reached = unit.map_or(&mut process.rest, |unit| &mut unit.reached);
-        if kind == b'H' {
-            for number in content.as_chunks::<4>().0 {
-                for probe in numbers.proven_by(u32::from_le_bytes(*number)) {
-                    reached.probes.insert(*probe, 1);
-                }
-            }
-            continue;
-        }
-        for number in content.as_chunks::<8>().0 {
-            let number = u64::from_le_bytes(*number);
-            if let Some(range) = numbers.range_of(number) {
-                let vector = range.vector(number);
-                reached.vectors.insert((range.decision, vector));
-                reached.probes.insert(range.arm(number) as u32, ARM_TAKEN);
-            }
-        }
+        let owner = unit.map(|_| owner);
+        told.entry(owner).or_default().push((kind, content));
     }
+    let told = told.into_iter().collect::<Vec<_>>();
+    let reached = crate::threads::parallel_map(&told, |(_, frames)| Reached::read(frames, numbers));
+    told.iter().zip(reached).for_each(|((owner, _), reached)| {
+        let unit = owner.and_then(|owner| process.units.get_mut(&owner));
+        *unit.map_or(&mut process.rest, |unit| &mut unit.reached) = reached;
+    });
     process
 }
 
@@ -494,7 +517,7 @@ fn assemble(
                 runner: runner.to_owned(),
                 tags: record.groups,
                 unattributed: false,
-                probes: record.reached.probes.into_iter().collect(),
+                probes: record.reached.probes,
                 vectors: vectors
                     .map(|(decision, key)| PackedVector { decision, key })
                     .collect(),

@@ -1,0 +1,1 @@
+- PHP: less time goes on work around the tests. The sources are read and parsed while the project is copied, and what each test reached is read on every core.

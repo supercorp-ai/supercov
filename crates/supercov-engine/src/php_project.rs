@@ -721,12 +721,46 @@ pub(crate) fn loading(workspace: &Path, file: &str) -> String {
     )
 }
 
+/// A project's sources read, and not yet written with their probes: that
+/// takes the place of the copy they are for.
+pub(crate) struct ReadPhpProject {
+    project: PreparedPhpProject,
+    /// Each file's text, what is measured in it, and where its numbers begin.
+    texts: Vec<(String, Vec<u8>, PhpFileObligations, (u64, u64))>,
+}
+
+impl ReadPhpProject {
+    /// The project whose copy is `workspace`.
+    pub(crate) fn written_for(self, workspace: &Path) -> PreparedPhpProject {
+        let instrumented =
+            crate::threads::parallel_map(&self.texts, |(file, source, obligations, before)| {
+                let (numbers, sums) = *before;
+                let runtime = loading(workspace, file);
+                let written = obligations.render(source, &runtime, numbers, sums);
+                (file.clone(), written)
+            });
+        PreparedPhpProject {
+            instrumented,
+            ..self.project
+        }
+    }
+}
+
 /// `workspace`'s sources, those of `files`, each read and given its probes.
 pub fn prepare_php_project(
     workspace: &Path,
-    mut files: PhpFiles,
+    files: PhpFiles,
     roots: Option<&ExplicitSourceRoots>,
 ) -> Result<PreparedPhpProject, String> {
+    Ok(read_php_project(workspace, files, roots)?.written_for(workspace))
+}
+
+/// The sources below `root` that are of `files`, each read and parsed.
+pub(crate) fn read_php_project(
+    root: &Path,
+    mut files: PhpFiles,
+    roots: Option<&ExplicitSourceRoots>,
+) -> Result<ReadPhpProject, String> {
     if let Some(roots) = roots {
         roots.narrow(&mut files.sources, &mut files.excluded, String::as_str);
         roots.refuse_if_empty(files.sources.len(), "PHP")?;
@@ -739,7 +773,7 @@ pub fn prepare_php_project(
     }
     let read = crate::threads::parallel_map(&files.sources, |file| {
         // fault-site: php-project.prepare.read
-        let source = fs::read(workspace.join(file)).map_err(|error| error.to_string())?;
+        let source = fs::read(root.join(file)).map_err(|error| error.to_string())?;
         let obligations =
             build_php_obligations(file, &source).map_err(|error| error.to_string())?;
         Ok::<_, String>((source, obligations))
@@ -751,7 +785,7 @@ pub fn prepare_php_project(
     read.for_each(|(file, read)| match read {
         Ok((source, mut obligations)) => {
             let before = project.add(&mut obligations);
-            texts.push((file, source, obligations, before));
+            texts.push((file.clone(), source, obligations, before));
         }
         Err(reason) => {
             let limitation = unparseable_limitation(file, &reason);
@@ -759,12 +793,6 @@ pub fn prepare_php_project(
             unparseable.push((file.clone(), reason));
         }
     });
-    let instrumented =
-        crate::threads::parallel_map(&texts, |(file, source, obligations, (numbers, sums))| {
-            let runtime = loading(workspace, file);
-            let written = obligations.render(source, &runtime, *numbers, *sums);
-            ((*file).clone(), written)
-        });
     let Merged {
         mut manifest,
         probes,
@@ -801,15 +829,16 @@ pub fn prepare_php_project(
         }
     };
     manifest.scope = Some(serde_json::to_value(scope).expect("plain data serializes"));
-    Ok(PreparedPhpProject {
+    let project = PreparedPhpProject {
         files,
         manifest,
         probes,
         decision_widths,
         numbers,
-        instrumented,
+        instrumented: Vec::new(),
         unparseable,
-    })
+    };
+    Ok(ReadPhpProject { project, texts })
 }
 
 #[cfg(test)]
