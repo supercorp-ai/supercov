@@ -25,7 +25,7 @@ use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_pla
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
 use crate::php_evidence::{name_kinds, php_coverage_model, php_declaration, read_php_evidence};
 use crate::php_project::{
-    PhpFiles, RUNTIME, discover_php_files, php_integrity_inputs, prepare_php_project,
+    PhpFiles, RUNTIME, discover_php_files, php_integrity_inputs, read_php_project,
 };
 use crate::php_workspace::Purpose;
 use crate::process_supervision::{CommandSpec, SupervisionOptions};
@@ -167,8 +167,6 @@ pub fn run_direct_php(
         let source_roots = configured_source_roots(&ambient);
         let files = discovered(&root, &request.command, source_roots.as_deref())?;
         let paths = php_integrity_inputs(&files, &request.command).assertion_paths();
-        let source_inputs = crate::source_capture::capture(&root, "php", paths)?;
-        let integrity = integrity_of(&root, &files, &request.command, source_roots.as_deref())?;
 
         let workspace_started = Instant::now();
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
@@ -177,13 +175,28 @@ pub fn run_direct_php(
             linked: &linked,
             kept: &kept,
         };
-        let workspace =
-            prepare_workspace_as_asked(&root, &lock, asked).map_err(|error| error.to_string())?;
-        let workspace_preparation_ms = elapsed_ms(workspace_started);
-
-        let roots = ExplicitSourceRoots::from_environment_in(&root, &workspace, &ambient)
-            .map_err(|error| error.to_string())?;
-        let mut project = prepare_php_project(&workspace, files, roots.as_ref())?;
+        // The copy is most of this, and nothing else needs it: the sources are
+        // read, fingerprinted and parsed where they are meanwhile.
+        let (read, copied) = crate::threads::both(
+            || {
+                let (captured, integrity) = crate::threads::both(
+                    || crate::source_capture::capture(&root, "php", paths),
+                    || integrity_of(&root, &files, &request.command, source_roots.as_deref()),
+                );
+                let roots = ExplicitSourceRoots::from_environment_in(&root, &root, &ambient)
+                    .map_err(|error| error.to_string())?;
+                let project = read_php_project(&root, files.clone(), roots.as_ref())?;
+                Ok::<_, String>((captured?, integrity?, project))
+            },
+            || {
+                let copied = prepare_workspace_as_asked(&root, &lock, asked);
+                (copied, elapsed_ms(workspace_started))
+            },
+        );
+        let (workspace, workspace_preparation_ms) = copied;
+        let workspace = workspace.map_err(|error| error.to_string())?;
+        let (source_inputs, integrity, project) = read?;
+        let mut project = project.written_for(&workspace);
         for (file, reason) in &project.unparseable {
             let _ = writeln!(
                 diagnostics,

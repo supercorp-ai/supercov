@@ -60,9 +60,35 @@ fn result_path(index: usize) -> String {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RustEventRuns<'a> {
-    hits: &'a Hits,
+    hits: RecordedHits<'a>,
     comparisons: &'a [crate::coverage_report::ComparisonSnapshot],
     event_runs: RustEventData<'a>,
+}
+
+/// A test's hits by name, or as the ids the archive holds once.
+#[derive(Clone, Copy)]
+struct Packing<'a> {
+    packer: &'a crate::result_ids::Packer<'a>,
+    previous: &'a std::cell::Cell<i64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RecordedHits<'a> {
+    Named(&'a Hits),
+    Packed(crate::result_ids::PackedHits<'a>),
+}
+
+impl<'a> RecordedHits<'a> {
+    fn of(hits: &'a Hits, packing: Option<Packing<'a>>) -> Self {
+        packing.map_or(Self::Named(hits), |Packing { packer, previous }| {
+            Self::Packed(crate::result_ids::PackedHits {
+                hits,
+                packer,
+                previous,
+            })
+        })
+    }
 }
 
 #[derive(serde::Serialize, Default)]
@@ -79,6 +105,7 @@ fn rust_event_runs<'a>(
     snapshot: &'a RuntimeSnapshot,
     phases: &'a [CoveragePhase],
     witnessed: &[EventRef],
+    packing: Option<Packing<'a>>,
 ) -> Option<RustEventRuns<'a>> {
     if !snapshot.logicals.is_empty() || snapshot.phase_id.is_some() {
         return None;
@@ -120,7 +147,7 @@ fn rust_event_runs<'a>(
                 }));
             });
         return Some(RustEventRuns {
-            hits: &snapshot.hits,
+            hits: RecordedHits::of(&snapshot.hits, packing),
             comparisons: &snapshot.comparisons,
             event_runs: runs,
         });
@@ -161,22 +188,34 @@ fn rust_event_runs<'a>(
         previous = event.timestamp_ms;
     }
     Some(RustEventRuns {
-        hits: &snapshot.hits,
+        hits: RecordedHits::of(&snapshot.hits, packing),
         comparisons: &snapshot.comparisons,
         event_runs: runs,
     })
 }
 
-fn rust_archive_result(raw: &RawTestResult, witnessed: &[EventRef]) -> Vec<u8> {
+fn rust_archive_result(
+    raw: &RawTestResult,
+    witnessed: &[EventRef],
+    packer: Option<&crate::result_ids::Packer<'_>>,
+) -> Vec<u8> {
+    let previous = std::cell::Cell::new(0);
+    let packing = packer.map(|packer| Packing {
+        packer,
+        previous: &previous,
+    });
     let Some(runtime) = raw
         .runtime
         .iter()
-        .map(|snapshot| rust_event_runs(snapshot, &raw.phases, witnessed))
+        .map(|snapshot| rust_event_runs(snapshot, &raw.phases, witnessed, packing))
         .collect::<Option<Vec<_>>>()
     else {
         // Native attempts with a wide vector already have their events
         // expanded by dense_regions. Public callers always supply full events.
-        return serde_json::to_vec(raw).expect("plain data serializes");
+        return packer.map_or_else(
+            || serde_json::to_vec(raw).expect("plain data serializes"),
+            |packer| packer.pack_result(raw),
+        );
     };
     let result = crate::coverage_report::TestResultRecord {
         runtime,
@@ -198,7 +237,10 @@ fn rust_archive_result(raw: &RawTestResult, witnessed: &[EventRef]) -> Vec<u8> {
         span: raw.span,
         duration_ms: raw.duration_ms,
     };
-    serde_json::to_vec(&result).expect("plain data serializes")
+    packer.map_or_else(
+        || serde_json::to_vec(&result).expect("plain data serializes"),
+        |packer| packer.pack(&result, &previous),
+    )
 }
 
 impl RustFrontendRun {
@@ -229,8 +271,19 @@ impl RustFrontendRun {
                     .expect("plain data serializes"),
             },
         ];
-        let records = crate::threads::parallel_map(&self.request.raw_results, |raw| {
-            rust_archive_result(raw, events.of(raw))
+        // Where the tests name the same ids over and over, the archive holds
+        // each once: ripgrep's thousand tests wrote theirs a million times.
+        let results = &self.request.raw_results;
+        let ids = crate::result_ids::repeated(&self.request.manifest, results);
+        let packer = ids
+            .as_deref()
+            .map(|ids| crate::result_ids::Packer::new(ids, results));
+        entries.extend(ids.as_ref().map(|ids| EvidenceArchiveEntry {
+            path: crate::result_ids::RESULT_IDS_ENTRY.into(),
+            contents: serde_json::to_vec(ids).expect("plain data serializes"),
+        }));
+        let records = crate::threads::parallel_map(results, |raw| {
+            rust_archive_result(raw, events.of(raw), packer.as_ref())
         });
         entries.extend(records.into_iter().enumerate().map(|(index, contents)| {
             EvidenceArchiveEntry {
@@ -1583,20 +1636,48 @@ pub(crate) struct RustEvidence {
 /// The manifest and the probe layout stay fixed while a batch of tests
 /// is read. Share their lookups, keeping observations local to each attempt.
 pub(crate) struct EvidenceIndex<'a> {
-    points: FastSet<&'a str>,
+    /// What a test can hit, in order: a test's hits are places in this list.
+    names: std::sync::Arc<[String]>,
+    /// The place of each point and branch alternative.
+    places: FastMap<&'a str, u32>,
     asserting: FastMap<&'a str, &'a crate::coverage_report::PointMeta>,
-    alternatives: FastSet<&'a str>,
-    decisions: FastMap<&'a str, &'a crate::coverage_report::DecisionMeta>,
+    decisions: FastMap<&'a str, IndexedDecision<'a>>,
+}
+
+struct IndexedDecision<'a> {
+    meta: &'a crate::coverage_report::DecisionMeta,
+    /// The places of its outcomes, false and true.
+    outcomes: [u32; 2],
 }
 
 impl<'a> EvidenceIndex<'a> {
     pub(crate) fn new(manifest: &'a CoverageManifest) -> Self {
+        let known = manifest.points.iter().map(|point| point.id.as_str());
+        let known = known.chain(manifest_alternatives(manifest));
+        let outcome = |id: &str, outcome| format!("{id}:outcome:{outcome}");
+        let mut names = known
+            .clone()
+            .map(str::to_owned)
+            .chain(
+                manifest
+                    .decisions
+                    .iter()
+                    .flat_map(|decision| [false, true].map(|value| outcome(&decision.id, value))),
+            )
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let by_name = names.iter().map(String::as_str).zip(0..);
+        let by_name = by_name.collect::<FastMap<_, u32>>();
+        let places = known.map(|id| (id, by_name[id])).collect();
+        let decisions = manifest.decisions.iter().map(|meta| {
+            let outcomes = [false, true].map(|value| by_name[outcome(&meta.id, value).as_str()]);
+            (meta.id.as_str(), IndexedDecision { meta, outcomes })
+        });
+        let decisions = decisions.collect();
         Self {
-            points: manifest
-                .points
-                .iter()
-                .map(|point| point.id.as_str())
-                .collect(),
+            names: names.into(),
+            places,
             // An assertion in test code names a site outside the measured points.
             asserting: manifest
                 .points
@@ -1604,12 +1685,7 @@ impl<'a> EvidenceIndex<'a> {
                 .chain(&manifest.assertion_sites)
                 .map(|point| (point.id.as_str(), point))
                 .collect(),
-            alternatives: manifest_alternatives(manifest),
-            decisions: manifest
-                .decisions
-                .iter()
-                .map(|decision| (decision.id.as_str(), decision))
-                .collect(),
+            decisions,
         }
     }
 }
@@ -1633,17 +1709,13 @@ pub(crate) fn snapshot_reader(
 }
 
 /// Every branch alternative of `manifest`, by id.
-fn manifest_alternatives(manifest: &CoverageManifest) -> FastSet<&str> {
-    manifest
-        .branches
-        .iter()
-        .flat_map(|branch| {
-            branch
-                .alternatives
-                .iter()
-                .map(|alternative| alternative.id.as_str())
-        })
-        .collect()
+fn manifest_alternatives(manifest: &CoverageManifest) -> impl Iterator<Item = &str> + Clone {
+    manifest.branches.iter().flat_map(|branch| {
+        branch
+            .alternatives
+            .iter()
+            .map(|alternative| alternative.id.as_str())
+    })
 }
 
 /// A later match arm records a missed hit for earlier arms, even those
@@ -1656,18 +1728,28 @@ fn drop_settled_alternatives(
     measured: &CoverageManifest,
     settled: &CoverageManifest,
 ) {
-    let kept = manifest_alternatives(settled);
+    let kept = manifest_alternatives(settled).collect::<FastSet<_>>();
     let dropped = manifest_alternatives(measured)
-        .into_iter()
         .filter(|id| !kept.contains(id))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+        .collect::<FastSet<_>>();
     if dropped.is_empty() {
         return;
     }
-    for raw in results {
-        let mut witnessed = events.take(raw);
-        retain_measured(&mut raw.runtime[0], &mut witnessed, &dropped);
+    // A test's record, taken out, settled beside the others and put back.
+    let taken = results
+        .iter_mut()
+        .map(|raw| {
+            let snapshot = std::mem::take(&mut raw.runtime[0]);
+            std::sync::Mutex::new((snapshot, events.take(raw)))
+        })
+        .collect::<Vec<_>>();
+    crate::threads::parallel_map(&taken, |record| {
+        let (snapshot, witnessed) = &mut *record.lock().expect("no other holds it");
+        retain_measured(snapshot, witnessed, &dropped);
+    });
+    for (raw, record) in results.iter_mut().zip(taken) {
+        let (snapshot, witnessed) = record.into_inner().expect("settling panics nowhere");
+        raw.runtime[0] = snapshot;
         events.keep(raw, witnessed);
     }
 }
@@ -1678,18 +1760,18 @@ fn drop_settled_alternatives(
 fn retain_measured(
     snapshot: &mut RuntimeSnapshot,
     witnessed: &mut Vec<EventRef>,
-    dropped: &BTreeSet<String>,
+    dropped: &FastSet<&str>,
 ) {
     if !witnessed.is_empty() {
         let mut kept = 0;
         let mut numbers = Vec::new();
-        let mut keep = |id: &String| {
+        let mut keep = |id: &str| {
             let include = !dropped.contains(id);
             numbers.push(include.then_some(kept));
             kept += i64::from(include);
             include
         };
-        snapshot.hits.edit(|hits| hits.retain(&mut keep));
+        snapshot.hits.retain(&mut keep);
         witnessed.retain_mut(|EventRef { reference, .. }| {
             if *reference < 0 {
                 return true;
@@ -1701,20 +1783,18 @@ fn retain_measured(
             false
         });
     } else {
-        snapshot
-            .hits
-            .edit(|hits| hits.retain(|id| !dropped.contains(id)));
+        snapshot.hits.retain(|id| !dropped.contains(id));
     }
     snapshot
         .events
-        .retain(|event| event.event_type != "hit" || !dropped.contains(&event.id));
+        .retain(|event| event.event_type != "hit" || !dropped.contains(event.id.as_str()));
 }
 
 /// Each region retains its record order. The attempt names its assertion
 /// phases because every process numbers its own records from one.
-pub(crate) fn snapshot_regions(
+pub(crate) fn snapshot_regions<'r>(
     index: &EvidenceIndex<'_>,
-    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry<'r>>>,
     attempt: &str,
 ) -> Result<RustEvidence, RustTestRunnerError> {
     let (mut evidence, events) = dense_regions(index, regions, attempt)?;
@@ -1753,15 +1833,15 @@ fn expand_events(snapshot: &mut RuntimeSnapshot, phases: &[CoveragePhase], event
     ));
 }
 
-fn dense_regions(
+fn dense_regions<'r>(
     index: &EvidenceIndex<'_>,
-    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry>>,
+    regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry<'r>>>,
     attempt: &str,
 ) -> Result<(RustEvidence, Vec<EventRef>), RustTestRunnerError> {
     let EvidenceIndex {
-        points,
+        names,
+        places,
         asserting,
-        alternatives,
         decisions,
     } = index;
     // Hit order in the snapshot is lexical. Events keep observation order,
@@ -1796,10 +1876,10 @@ fn dense_regions(
                         .insert(outcome.to_owned());
                 }
                 RustProbeObservation::Hit { id } => {
-                    if !points.contains(id.as_str()) && !alternatives.contains(id.as_str()) {
-                        return Err(RustTestRunnerError::UnknownProbe(id));
-                    }
-                    hits.push((id, sequence));
+                    let Some(place) = places.get(id) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id.into()));
+                    };
+                    hits.push((*place, sequence));
                     pending.entry(thread).or_default().push(sequence);
                 }
                 RustProbeObservation::Decision {
@@ -1807,27 +1887,27 @@ fn dense_regions(
                     values,
                     outcome,
                 } => {
-                    let Some(meta) = decisions.get(id.as_str()) else {
-                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    let Some(IndexedDecision { meta, outcomes }) = decisions.get(id) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id.into()));
                     };
                     if values.len() != meta.conditions.len() {
                         return Err(RustTestRunnerError::InvalidVector {
-                            id,
+                            id: id.into(),
                             expected: meta.conditions.len(),
                             actual: values.len(),
                         });
                     }
                     // Outcome hits enter the test's set. The assertion
                     // witnesses the vector, not a second hit event.
-                    hits.push((format!("{}:outcome:{}", meta.id, outcome), 0));
+                    hits.push((outcomes[usize::from(outcome)], 0));
                     vectors.push((id, values, outcome, sequence));
                     pending.entry(thread).or_default().push(sequence);
                 }
                 RustProbeObservation::Assertion { id } => {
                     // The marker names the statement that asserts: a point
                     // of this manifest, or an assertion site in test code.
-                    let Some(point) = asserting.get(id.as_str()) else {
-                        return Err(RustTestRunnerError::UnknownProbe(id));
+                    let Some(point) = asserting.get(id) else {
+                        return Err(RustTestRunnerError::UnknownProbe(id.into()));
                     };
                     let witnessed = pending.remove(&thread).unwrap_or_default();
                     let phase_id = format!("{attempt}:assertion:{sequence}");
@@ -1855,11 +1935,11 @@ fn dense_regions(
     // Number hits and vectors as we produce the snapshot in lexical
     // order. Every occurrence has a position, including repeated hits in
     // different regions. Slot zero is unused by real sequence numbers.
-    hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    hits.sort_unstable();
     let mut distinct = Vec::with_capacity(hits.len());
-    for (id, sequence) in hits {
-        if distinct.last() != Some(&id) {
-            distinct.push(id);
+    for (place, sequence) in hits {
+        if distinct.last() != Some(&place) {
+            distinct.push(place);
         }
         references[sequence as usize] = (distinct.len() - 1) as i64;
     }
@@ -1869,7 +1949,7 @@ fn dense_regions(
     for (id, values, outcome, sequence) in vectors {
         if decision_snapshots.last().is_none_or(|d| d.id != id) {
             decision_snapshots.push(DecisionSnapshot {
-                id,
+                id: id.into(),
                 vectors: Vec::new(),
             });
         }
@@ -1894,7 +1974,7 @@ fn dense_regions(
         .collect();
     let mut snapshot = RuntimeSnapshot {
         decisions: decision_snapshots,
-        hits: distinct.into(),
+        hits: Hits::at(names, distinct),
         logicals: Vec::new(),
         comparisons: values
             .into_iter()
@@ -3575,7 +3655,18 @@ mod tests {
             }]
         })).unwrap();
         let verify = |raw: &RawTestResult, compact| {
-            let bytes = rust_archive_result(raw, &[]);
+            let bytes = rust_archive_result(raw, &[], None);
+            // With the ids an archive holds once, it reads back the same.
+            let ids = ["d", "e", "first", "last"];
+            let packer = crate::result_ids::Packer::new(&ids, &[]);
+            let packed = rust_archive_result(raw, &[], Some(&packer));
+            let held = serde_json::to_vec(&ids).unwrap();
+            let held = crate::result_ids::Ids::read(&held).unwrap();
+            assert_ne!(packed, bytes);
+            assert_eq!(
+                String::from_utf8(held.unpack(&packed).unwrap()).unwrap(),
+                String::from_utf8_lossy(&bytes)
+            );
             assert_eq!(
                 String::from_utf8_lossy(&bytes).contains("eventRuns"),
                 compact
@@ -5559,7 +5650,7 @@ mod tests {
         retain_measured(
             &mut snapshot,
             &mut refs,
-            &BTreeSet::from(["0:missed".into(), "b:missed".into()]),
+            &["0:missed", "b:missed"].into_iter().collect(),
         );
         assert_eq!(refs, [row(2, 0), row(3, -1)]);
         assert_eq!(snapshot.hits, ["a:missed"]);
@@ -5621,26 +5712,28 @@ mod tests {
             assertion_sites: Vec::new(),
             probe_tables: Default::default(),
         };
-        let entry = |thread: u64, observation: O| RustProbeEntry {
-            thread,
-            observation,
-        };
+        fn entry(thread: u64, observation: O<'_>) -> RustProbeEntry<'_> {
+            RustProbeEntry {
+                thread,
+                observation,
+            }
+        }
         let index = EvidenceIndex::new(&manifest);
         let read = |entries: Vec<RustProbeEntry>| snapshot_regions(&index, [entries], "attempt");
         for (entries, expected) in [
-            (vec![entry(1, O::Hit { id: "zzz".into() })], "zzz"),
+            (vec![entry(1, O::Hit { id: "zzz" })], "zzz"),
             (
                 vec![entry(
                     1,
                     O::Decision {
-                        id: "zzz".into(),
+                        id: "zzz",
                         values: vec![],
                         outcome: true,
                     },
                 )],
                 "zzz",
             ),
-            (vec![entry(1, O::Assertion { id: "zzz".into() })], "zzz"),
+            (vec![entry(1, O::Assertion { id: "zzz" })], "zzz"),
         ] {
             assert!(
                 matches!(read(entries), Err(RustTestRunnerError::UnknownProbe(id)) if id == expected)
@@ -5650,7 +5743,7 @@ mod tests {
             read(vec![entry(
                 1,
                 O::Decision {
-                    id: "d".into(),
+                    id: "d",
                     values: vec![Some(true)],
                     outcome: true
                 }
@@ -5662,16 +5755,16 @@ mod tests {
             })
         ));
         let evidence = read(vec![
-            entry(1, O::Hit { id: "alt".into() }),
+            entry(1, O::Hit { id: "alt" }),
             entry(
                 2,
                 O::Decision {
-                    id: "d".into(),
+                    id: "d",
                     values: vec![Some(true), Some(false)],
                     outcome: false,
                 },
             ),
-            entry(1, O::Assertion { id: "p".into() }),
+            entry(1, O::Assertion { id: "p" }),
         ]);
         let first = evidence.unwrap();
         assert_eq!(first.snapshot.hits, ["alt", "d:outcome:false"]);
@@ -5683,9 +5776,9 @@ mod tests {
         // set, while each witnessed occurrence keeps its phase and order.
         let region = || {
             vec![
-                entry(1, O::Hit { id: "p".into() }),
-                entry(1, O::Hit { id: "alt".into() }),
-                entry(1, O::Assertion { id: "p".into() }),
+                entry(1, O::Hit { id: "p" }),
+                entry(1, O::Hit { id: "alt" }),
+                entry(1, O::Assertion { id: "p" }),
             ]
         };
         let repeated = snapshot_regions(&index, [region(), region()], "helper").unwrap();
@@ -5708,12 +5801,8 @@ mod tests {
 
         // The second test uses the same lookup tables and thread number,
         // but cannot witness the first test's pending decision.
-        let second = snapshot_regions(
-            &index,
-            [vec![entry(2, O::Assertion { id: "p".into() })]],
-            "second",
-        )
-        .unwrap();
+        let second =
+            snapshot_regions(&index, [vec![entry(2, O::Assertion { id: "p" })]], "second").unwrap();
         assert_eq!(second.phases[0].id, "second:assertion:1");
         assert!(second.snapshot.hits.is_empty());
         assert!(second.snapshot.decisions.is_empty());

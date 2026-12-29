@@ -14,19 +14,19 @@ use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
-pub enum RustProbeObservation {
+pub enum RustProbeObservation<'a> {
     Hit {
-        id: String,
+        id: &'a str,
     },
     Decision {
-        id: String,
+        id: &'a str,
         values: Vec<Option<bool>>,
         outcome: bool,
     },
     /// Control passed a statement that asserts. A failing assertion panics,
     /// so reaching the marker means it held.
     Assertion {
-        id: String,
+        id: &'a str,
     },
 }
 
@@ -34,9 +34,9 @@ pub enum RustProbeObservation {
 /// back in execution order, but a test that spawns threads interleaves them:
 /// an assertion witnesses its own thread's records and no other's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RustProbeEntry {
+pub struct RustProbeEntry<'a> {
     pub thread: u64,
-    pub observation: RustProbeObservation,
+    pub observation: RustProbeObservation<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +291,9 @@ fn render(
         )
 }
 
+const REGION_HEADER: usize = 128;
+const REGION_PAGE: usize = 4096;
+
 struct RegionHeader {
     entries_per_decision: usize,
     body_at: usize,
@@ -309,7 +312,7 @@ fn region_header(
     token: &str,
     layout: &crate::rust_instrumenter::RustProbeLayout,
 ) -> Result<RegionHeader, RustProbeReadError> {
-    const HEADER: usize = 128;
+    const HEADER: usize = REGION_HEADER;
     let header = bytes
         .get(..HEADER)
         .ok_or(RustProbeReadError::InvalidHeader)?;
@@ -354,18 +357,58 @@ fn region_header(
     })
 }
 
+/// The first bytes read of a region's file: its header, and which pages were
+/// marked in any but the largest.
+const REGION_HEAD: usize = 4096;
+
+/// What a region's file must be read for beside its head: the pages marked,
+/// each with the entry that may run into the page after it, and the tail its
+/// gates and stamps are in. A test touches a few pages of a file that has
+/// room for every probe of the project, and read whole for each test, those
+/// files were a third of a second of ripgrep's run.
+fn marked_parts(
+    head: &[u8],
+    length: usize,
+    token: &str,
+    layout: &crate::rust_instrumenter::RustProbeLayout,
+) -> Vec<std::ops::Range<usize>> {
+    const ENTRY: usize = 32;
+    // A header that is not this run's is refused by whoever parses it.
+    let Ok(header) = region_header(head, token, layout) else {
+        return Vec::new();
+    };
+    let mut parts = Vec::<std::ops::Range<usize>>::new();
+    let tail = header.cfgs_at.min(length);
+    let pages = (header.body_at..tail).step_by(REGION_PAGE).enumerate();
+    // Past the head, a page's mark is not known yet: it is read.
+    let marked = pages.filter(|(page, _)| {
+        head.get(REGION_HEADER + page / 8)
+            .is_none_or(|byte| byte & (1 << (page % 8)) != 0)
+    });
+    marked.for_each(|(_, start)| {
+        let end = start + REGION_PAGE + ENTRY;
+        match parts.last_mut() {
+            Some(last) if last.end >= start => last.end = end,
+            _ => parts.push(start..end),
+        }
+    });
+    parts.push(REGION_HEAD..header.body_at.max(REGION_HEAD));
+    parts.push(tail..length);
+    parts
+}
+
 /// One region, read back as the records its process wrote, in the order it
 /// wrote them: each slot holds its first sighting's sequence and thread, and
 /// the overflow file beside it the decision combinations the region had no
 /// room for. Pages the bitmap says no probe touched are not read.
-pub fn parse_rust_region(
+pub fn parse_rust_region<'a>(
     bytes: &[u8],
     overflow: Option<&[u8]>,
     token: &str,
-    layout: &crate::rust_instrumenter::RustProbeLayout,
-) -> Result<Vec<RustProbeEntry>, RustProbeReadError> {
-    const HEADER: usize = 128;
-    const PAGE: usize = 4096;
+    layout: &'a crate::rust_instrumenter::RustProbeLayout,
+) -> Result<Vec<RustProbeEntry<'a>>, RustProbeReadError> {
+    const HEADER: usize = REGION_HEADER;
+    const PAGE: usize = REGION_PAGE;
     const ENTRY: usize = 32;
     // marked_slots yields only complete slots, including on a truncated page.
     let u64_at = |offset: usize| {
@@ -408,7 +451,7 @@ pub fn parse_rust_region(
         let value = u64_at(offset);
         (value != 0).then_some((value >> 32, value & 0xffff_ffff))
     };
-    let mut records = Vec::<(u64, RustProbeEntry)>::new();
+    let mut records = Vec::<(u64, RustProbeEntry<'a>)>::new();
     let hits_at = body_at;
     for ordinal in marked_slots(hits_at, 8, layout.hits.len()) {
         let id = &layout.hits[ordinal];
@@ -417,7 +460,7 @@ pub fn parse_rust_region(
                 sequence,
                 RustProbeEntry {
                     thread,
-                    observation: RustProbeObservation::Hit { id: id.clone() },
+                    observation: RustProbeObservation::Hit { id },
                 },
             ));
         }
@@ -430,7 +473,7 @@ pub fn parse_rust_region(
                 sequence,
                 RustProbeEntry {
                     thread,
-                    observation: RustProbeObservation::Assertion { id: id.clone() },
+                    observation: RustProbeObservation::Assertion { id },
                 },
             ));
         }
@@ -470,7 +513,7 @@ pub fn parse_rust_region(
             RustProbeEntry {
                 thread: first & 0xffff_ffff,
                 observation: RustProbeObservation::Decision {
-                    id: id.clone(),
+                    id,
                     values: vector(values, width),
                     outcome,
                 },
@@ -513,7 +556,7 @@ pub fn parse_rust_region(
             RustProbeEntry {
                 thread: thread.parse().map_err(|_| invalid())?,
                 observation: RustProbeObservation::Decision {
-                    id: id.clone(),
+                    id,
                     values,
                     outcome: *outcome == "1",
                 },
@@ -584,8 +627,14 @@ fn settle_under(
             && name.ends_with(".region")
         {
             // fault-site: rust-runtime.settle-under.read-file
-            let bytes = fs::read(entry.path())
-                .map_err(|error| RustProbeReadError::Io(error.to_string()))?;
+            let bytes = fs::read_parts(entry.path(), REGION_HEAD, |head, length| {
+                // The gates and the stamps are all of it this reads.
+                region_header(head, token, layout)
+                    .map(|header| header.cfgs_at..length)
+                    .into_iter()
+                    .collect()
+            })
+            .map_err(|error| RustProbeReadError::Io(error.to_string()))?;
             // Both as long as the layout's cfgs, which are some.
             settled
                 .iter_mut()
@@ -600,11 +649,11 @@ fn settle_under(
 /// directory -- one per process the test ran -- read back as records, by
 /// file name. A region another instrumentation wrote (a fixture instrumented
 /// on its own inside the workspace) is not this run's and is left out.
-pub fn read_rust_region_directory(
+pub fn read_rust_region_directory<'a>(
     directory: &Path,
     token: &str,
-    layout: &crate::rust_instrumenter::RustProbeLayout,
-) -> Result<Vec<(String, Vec<RustProbeEntry>)>, RustProbeReadError> {
+    layout: &'a crate::rust_instrumenter::RustProbeLayout,
+) -> Result<Vec<(String, Vec<RustProbeEntry<'a>>)>, RustProbeReadError> {
     let mut files = Vec::new();
     // fault-site: rust-runtime.read-rust-region-directory
     let entries = match fs::read_dir(directory) {
@@ -630,8 +679,10 @@ pub fn read_rust_region_directory(
     files.sort();
     let mut read = Vec::new();
     for name in files {
-        let bytes = fs::read(directory.join(&name))
-            .map_err(|error| RustProbeReadError::Io(error.to_string()))?;
+        let bytes = fs::read_parts(directory.join(&name), REGION_HEAD, |head, length| {
+            marked_parts(head, length, token, layout)
+        })
+        .map_err(|error| RustProbeReadError::Io(error.to_string()))?;
         let overflow_name = format!("{}.overflow", name.trim_end_matches(".region"));
         let overflow = match fs::read(directory.join(&overflow_name)) {
             Ok(bytes) => Some(bytes),
@@ -730,10 +781,10 @@ mod tests {
     }
 
     /// Every region an evidence directory holds, read back as records.
-    fn read_regions(
+    fn read_regions<'a>(
         evidence: &std::path::Path,
-        probes: &RustProbeLayout,
-    ) -> std::collections::BTreeMap<String, Vec<RustProbeEntry>> {
+        probes: &'a RustProbeLayout,
+    ) -> std::collections::BTreeMap<String, Vec<RustProbeEntry<'a>>> {
         read_rust_region_directory(evidence, TOKEN, probes)
             .unwrap()
             .into_iter()
@@ -990,7 +1041,7 @@ fn main() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert!(hits.contains(&after), "{after} not among {hits:?}");
+        assert!(hits.contains(&after.as_str()), "{after} not among {hits:?}");
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1319,7 +1370,7 @@ fn main() {
             entries
                 .iter()
                 .filter_map(|entry| match &entry.observation {
-                    RustProbeObservation::Hit { id } => Some(id.clone()),
+                    RustProbeObservation::Hit { id } => Some((*id).to_owned()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -1506,7 +1557,7 @@ fn main() {
                     id,
                     values,
                     outcome,
-                } => Some((id.clone(), values.clone(), *outcome)),
+                } => Some((*id, values.clone(), *outcome)),
                 RustProbeObservation::Hit { .. } | RustProbeObservation::Assertion { .. } => None,
             })
             .collect::<Vec<_>>();
@@ -1663,7 +1714,7 @@ fn main() {
         let mut hits = BTreeMap::<&str, usize>::new();
         for entry in &observations {
             if let RustProbeObservation::Hit { id } = &entry.observation {
-                *hits.entry(id.as_str()).or_default() += 1;
+                *hits.entry(id).or_default() += 1;
             }
         }
         let step = transformed
@@ -1703,7 +1754,7 @@ fn main() {
                 RustProbeObservation::Hit { id }
                     if id.ends_with(":selected") || id.ends_with(":missed") =>
                 {
-                    Some(id.as_str())
+                    Some(*id)
                 }
                 _ => None,
             })
@@ -2111,9 +2162,10 @@ fn main() {
             entries.iter().map(|entry| entry.thread).collect::<Vec<_>>(),
             [1, 512, 1537, 1600, 42]
         );
-        assert!(
-            matches!(&entries[4].observation, RustProbeObservation::Decision { id, .. } if id == "last")
-        );
+        assert!(matches!(
+            &entries[4].observation,
+            RustProbeObservation::Decision { id: "last", .. }
+        ));
     }
 
     #[test]
@@ -2220,6 +2272,81 @@ fn main() {
             Err(RustProbeReadError::InvalidHeader)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A region is read where it is marked, and says what the whole file
+    /// says: hits on pages apart from one another, a combination that runs
+    /// into the next page, the gates at the end. A page whose mark lies past
+    /// the head is read, marked or not.
+    #[test]
+    fn a_region_read_in_parts_says_what_the_whole_file_says() {
+        let ids = (0..3000)
+            .map(|n| format!("rs:point:{n}"))
+            .collect::<Vec<_>>();
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut probes = layout(&ids, &["rs:decision:a", "rs:decision:b"]);
+        probes.cfgs.push(crate::rust_instrumenter::RustCfgGate {
+            file: "src/lib.rs".into(),
+            predicate: "unix".into(),
+            line: 1,
+            end_line: 1,
+            obligations: Vec::new(),
+        });
+        let directory = temporary_directory("parts");
+        let path = directory.join(format!("{TOKEN}-1.region"));
+        for body_at in [4096_usize, 8192 + 24] {
+            let mut region = empty_region(&probes);
+            region[28..32].copy_from_slice(&8_u32.to_le_bytes());
+            region[32..36].copy_from_slice(&(body_at as u32).to_le_bytes());
+            let decisions_at = body_at + 3000 * 8;
+            let cfgs_at = decisions_at + 2 * 8 * 32;
+            region.truncate(128);
+            region.resize(cfgs_at + 8 + probes.stamps.len() * 8, 0);
+            let mut mark = |at: usize, bytes: &[u8]| {
+                region[at..at + bytes.len()].copy_from_slice(bytes);
+                let page = (at - body_at) / 4096;
+                region[128 + page / 8] |= 1 << (page % 8);
+            };
+            for (sequence, ordinal) in [(1_u64, 2_usize), (2, 511), (3, 2999)] {
+                mark(body_at + ordinal * 8, &((sequence << 32) | 7).to_le_bytes());
+            }
+            // The sixteenth byte of an entry on starts the values.
+            let mut entry = [0_u8; 32];
+            entry[..3].copy_from_slice(&[2, 2, 1]);
+            entry[8..16].copy_from_slice(&((4_u64 << 32) | 7).to_le_bytes());
+            entry[16] = 2;
+            mark(decisions_at + 9 * 32, &entry);
+            region[cfgs_at] = 2;
+            // Written, and never marked: neither way of reading sees it.
+            region[body_at + 1200 * 8] = 1;
+            fs::write(&path, &region).unwrap();
+            let whole = parse_rust_region(&region, None, TOKEN, &probes).unwrap();
+            assert_eq!(whole.len(), 4, "{body_at}");
+            let read = read_rust_region_directory(&directory, TOKEN, &probes).unwrap();
+            assert_eq!(read, [(format!("{TOKEN}-1.region"), whole)], "{body_at}");
+            assert_eq!(
+                read_rust_cfg_settlement(&directory, TOKEN, &probes),
+                Ok(vec![2])
+            );
+            // Only what is marked is asked for.
+            let asked = super::marked_parts(&region[..4096], region.len(), TOKEN, &probes);
+            assert!(
+                !asked
+                    .iter()
+                    .any(|part| part.contains(&(body_at + 1200 * 8))),
+                "{asked:?}"
+            );
+        }
+        // Marks past what was read of the file: their pages are read.
+        let region = fs::read(&path).unwrap();
+        let blind = super::marked_parts(&region[..128], region.len(), TOKEN, &probes);
+        assert!(
+            blind
+                .iter()
+                .any(|part| part.contains(&(8192 + 24 + 1200 * 8))),
+            "{blind:?}"
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     /// A region cut short after its header, its page still marked touched,
