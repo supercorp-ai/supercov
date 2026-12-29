@@ -1,2 +1,2 @@
 /// The release of Supercov this package runs.
-const version = "5.4.1";
+const version = "5.4.2";
