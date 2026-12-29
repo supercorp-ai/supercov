@@ -404,7 +404,10 @@ class _Hits(mmap.mmap):
     context, and the file it maps.
     """
 
-    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared")
+    # What a function takes of its context's slot as it begins: the list of
+    # which mark each byte was last stored for, this context's mark, and the
+    # slot itself.
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "seen")
 
 
 class _LazyHits:
@@ -440,11 +443,45 @@ class _LazyHits:
         return getattr(self._get(), name)
 
 
+class _Never:
+    """The list of a sink, whose mark is `None`: nothing is to be stored."""
+
+    def __getitem__(self, index):
+        return None
+
+
+class _Current:
+    """The slot of a function that goes on in another context than it began
+    in: what it stores is for the slot of the context it is in then."""
+
+    def __init__(self, get) -> None:
+        self.get = get
+
+    def __setitem__(self, index, value):
+        self.get()[index] = value
+
+
+class _Always:
+    """The list of a function that goes on in another context than it began
+    in: everything is still to be stored."""
+
+    def __getitem__(self, index):
+        return self
+
+    def __setitem__(self, index, value):
+        pass
+
+
 class _Sink(bytearray):
     """Where probes write once the runtime has closed, or when no slot could
     be mapped: nothing it holds is recorded."""
 
     __slots__ = ("context", "states")
+
+    @property
+    def seen(self):
+        return _Never(), None, self
+
 
 
 class _DecisionState:
@@ -554,7 +591,16 @@ class Runtime:
         # How many references `_holders` sees to an object only the slot
         # list holds: taken through the same code, so it is right whatever
         # the interpreter counts along the way.
-        self.free_refs = self._holders([object()], 0)
+        # A slot holds itself once more, in `seen`.
+        self.free_refs = self._holders([object()], 0) + 1
+        # Which mark each byte was last stored for, in the whole process: a
+        # context that stores between two hits of another only has the second
+        # stored again.
+        self.last: list = [None] * self.slot_bytes
+        self.last_refs = _getrefcount(self.last)
+        # The locals to replace in a function that goes on in another context,
+        # by its code: most have none.
+        self.held_names: dict = {}
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -825,6 +871,11 @@ class Runtime:
             # which is harvested and free again below.
             self.hits_var.set(self._new_hits(context))
             self._reclaim()
+            # What holds it beside the slots is each function still running.
+            holding = _getrefcount(self.last) - self.last_refs - len(self.live_slots)
+            if holding > 0:
+                self._leave_slots(sys._getframe(1), holding)
+                self._reclaim()
             self.context.set(context)
             if self.pending_values:
                 self._flush_values()
@@ -1342,12 +1393,44 @@ class Runtime:
         slot.recorded = b""
         slot.states = [None] * len(self.probe_decisions)
         slot[0:8] = context.to_bytes(8, "little")
+        slot.seen = (self.last, object(), slot)
         self.live_slots.append(slot)
         return slot
 
     @staticmethod
     def _holders(items: list, index: int) -> int:
         return _getrefcount(items[index])
+
+    def _leave_slots(self, frame, holding: int) -> None:
+        """Have the functions that are running here, `holding` of them at most,
+        fetch the slot for every hit from now on: the one each took as it
+        began is that of the context it began in, and their next hits are
+        another's."""
+        import supercov_probes
+
+        stands_in = {supercov_probes.OWN: _Current(self.hits_var.get), supercov_probes.LAST: _Always()}
+        while frame is not None and holding > 0:
+            code = frame.f_code
+            names = self.held_names.get(code)
+            if names is None:
+                names = tuple(
+                    (name, name[name.rfind("_") :])
+                    for name in code.co_varnames
+                    if name.startswith("_scv_") and name.endswith(tuple(stands_in))
+                )
+                self.held_names[code] = names
+            if names:
+                held = frame.f_locals
+                for name, end in names:
+                    if name in held:
+                        holding -= held[name] is self.last
+                        held[name] = stands_in[end]
+                if sys.version_info < (3, 13):
+                    # There `f_locals` is a copy.
+                    import ctypes
+
+                    ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
+            frame = frame.f_back
 
     def _reclaim(self) -> None:
         """Free every slot nothing but this list holds any more -- no
@@ -1358,6 +1441,7 @@ class Runtime:
             if self._holders(live, index) <= self.free_refs:
                 slot = live.pop(index)
                 self._harvest(slot, free=True)
+                slot.seen = None
                 self.free_slots.append(slot)
             else:
                 index += 1
@@ -1385,6 +1469,7 @@ class Runtime:
         self.background_hits.resolved = None
         try:
             self.hits_var.set(self._new_hits(current.context))
+            self._leave_slots(sys._getframe(1), sys.maxsize)
         except Exception:  # noqa: BLE001 - never break the child
             pass
 
