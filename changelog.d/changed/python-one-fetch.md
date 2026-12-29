@@ -1,0 +1,1 @@
+- Python: probes cost about a third less. A function that has several looks up its test's record once instead of at every statement.
