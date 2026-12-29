@@ -1,1 +1,1 @@
-- A Python run waits for the disk once and not twice: what it writes down is no longer flushed before the copy that is kept.
+- A Python run waits for the disk once and not twice when it saves its results.
