@@ -450,7 +450,7 @@ mod tests {
         let mut package = Package::default();
         let source = json!({
             "base": 0, "room": 0, "slots": 0, "records": records, "mutants": [],
-            "groups": [], "places": [], "of": "",
+            "groups": [], "places": [], "declares": false, "of": "",
         });
         package
             .files

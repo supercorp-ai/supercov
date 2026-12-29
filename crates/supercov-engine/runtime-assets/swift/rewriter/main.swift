@@ -31,7 +31,7 @@ struct Job: Decodable {
   let configs: [Facts]
   /// What `canImport` may answer yes to.
   let modules: [String]
-  /// The project's other files: `files` may use what these declare.
+  /// The project's other files that declare what `files` may use.
   let others: [String]
   /// The files of tests, which stay as they are.
   let tests: [String]
@@ -82,6 +82,8 @@ struct Rewritten: Encodable {
   /// The edits by name, and where each is in the rewritten text.
   let groups: [String]
   let places: [[Int]]
+  /// Whether it declares what other files are rewritten by: only then is it one of a later job's `others`.
+  let declares: Bool
 }
 /// What is to become of one file.
 struct Work {
@@ -114,8 +116,10 @@ do {
   let sources = try read(job.files.map(\.from)), tests = try read(job.tests)
   let trees = parsed(sources), every = trees + parsed(try read(job.others))
   var table = OperatorTable.standardOperators
-  for tree in every where tree.description.contains("operator ") || tree.description.contains("precedencegroup ") { table.addSourceFile(tree) { _ in } }
-  for found in inParallel(every.count, { at in let survey = Survey(); survey.walk(every[at]); return survey.found }) { project.add(found) }
+  let ordering = every.map { tree in ["operator ", "precedencegroup "].contains { tree.description.contains($0) } }
+  for (tree, orders) in zip(every, ordering) where orders { table.addSourceFile(tree) { _ in } }
+  let surveys = inParallel(every.count) { at in let survey = Survey(); survey.walk(every[at]); return survey.found }
+  surveys.forEach { project.add($0) }
 
   let works: [Work] = inParallel(sources.count) { at in
     let file = job.files[at], source = sources[at]
@@ -148,7 +152,7 @@ do {
       let head = work.slots == 0 ? [] : Array("\(work.shown || shared(sources[at]) ? "public" : "internal") import SupercovProbes; ".utf8)
       try Data(head + body).write(to: URL(fileURLWithPath: job.files[at].to))
       return Rewritten(base: numbers[at].base, room: numbers[at].room, slots: work.slots, records: work.records, mutants: work.mutants,
-                       groups: work.edits.groups, places: places.map { [$0.0 + head.count, $0.1 + head.count] })
+                       groups: work.edits.groups, places: places.map { [$0.0 + head.count, $0.1 + head.count] }, declares: ordering[at] || surveys[at] != Project())
     }
   }
   let cases = zip(tests, parsed(tests)).map { source, tree in let finder = Cases(source); finder.walk(tree); return finder.found }

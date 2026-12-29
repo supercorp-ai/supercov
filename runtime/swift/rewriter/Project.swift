@@ -2,7 +2,7 @@ import Foundation
 import SwiftSyntax
 
 /// What has to be known about the whole project before one file is rewritten.
-struct Project {
+struct Project: Equatable {
   /// Functions that never return, by name: a call that is wrapped or removed would leave a path without an end.
   var never: Set<String> = ["fatalError", "preconditionFailure", "exit", "abort", "_exit", "unreachable"]
   /// Properties and functions whose protocol names a result builder: an explicit `return` would turn it off.
