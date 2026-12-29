@@ -18,22 +18,27 @@ for v in plain sc; do run $v; run $v; tail -1 ../$v.out; done
 echo "== alone"
 for r in 1 2 3 4 5; do for v in plain sc; do edit $RUNNER_TEMP/$v 90$r; a=$(date +%s%N); run $v; b=$(date +%s%N); echo "$v $(( (b-a)/1000000 )) $([ $v = sc ] && tail -1 ../sc.out)"; done; done
 echo "== traced"
-for r in 6 7 8; do for v in plain sc; do edit $RUNNER_TEMP/$v 90$r; TRACE="strace -f --seccomp-bpf -ttt -s 3000 -e trace=execve,exit_group -o $RUNNER_TEMP/$v.tr"; run $v; TRACE=; python3 - $v <<'X'
-import os,re,sys
-v=sys.argv[1]; P={}; O=[]
-for l in open(os.environ["RUNNER_TEMP"]+f"/{v}.tr",errors="replace"):
-    m=re.match(r"(\d+) ([\d.]+) (.*)",l)
-    if not m: continue
-    p,t,x=m[1],float(m[2]),m[3]
-    O.append(t)
-    if x.startswith("execve(") and "ENOENT" not in x: P.setdefault(p,[t,None,""]); P[p][2]=x
-    if x.startswith("+++") and p in P: P[p][1]=t
-s=min(O); print(f"-- {v} total {(max(O)-s)*1000:.0f}")
-for p,(a,b,x) in sorted(P.items(),key=lambda i:i[1][0]):
-    A=re.findall(r'"((?:[^"\\]|\\.)*)"',x); n=A[0].split("/")[-1]; r=" ".join(A[2:])
-    if n=="rustc":
-        c=re.search(r"--crate-name (\S+)",r); r=(c[1] if c else r[:60])+(" TEST" if " --test " in r else "")+" "+" ".join(re.findall(r"debuginfo=\w+|incremental|supercov\w*",r)[:4])
-    d=((b or max(O))-a)*1000
-    if d>4: print(f"   {(a-s)*1000:6.0f} +{d:5.0f} {n} {r[:130]}")
+for v in plain sc; do edit $RUNNER_TEMP/$v 907; TRACE="strace -f -ttt -y -s 300 -o $RUNNER_TEMP/$v.tr"; run $v; TRACE=; done
+python3 - <<'X'
+import os,re,collections
+for v in ("plain","sc"):
+    L=[]
+    for l in open(os.environ["RUNNER_TEMP"]+f"/{v}.tr",errors="replace"):
+        m=re.match(r"(\d+) +([\d.]+) (.*)",l)
+        if m: L.append((float(m[2]),m[1],m[3]))
+    s=L[0][0]
+    start=next(i for i,(t,p,x) in enumerate(L) if x.startswith("execve(") and '"test"' in x and "ENOENT" not in x and "/cargo" in x.split(",")[0] and (v=="plain" or "no-run" in x))
+    end=next(i for i,(t,p,x) in enumerate(L) if i>start and x.startswith("execve(") and re.search(r'"--crate-name", "(url|unit)"',x))
+    W=L[start:end]; print(f"-- {v}: cargo at {(L[start][0]-s)*1000:.0f}, first compiler at {(L[end][0]-s)*1000:.0f}, calls {len(W)}, pids {len(set(p for _,p,_ in W))}")
+    c=collections.Counter(re.match(r"\w+",x)[0] for _,_,x in W if re.match(r"\w+",x)); print("  ",c.most_common(12))
+    d=collections.Counter()
+    for _,_,x in W:
+        m=re.search(r'"([^"]*/[^"]*)"',x)
+        if m: d["/".join(m[1].split("/")[:12])]+=1
+    for k,n in d.most_common(25): print("   ",n,k)
+    last=W[0]
+    for w in W[1:]:
+        if w[0]-last[0]>0.003: print(f"   gap {(last[0]-s)*1000:.0f} +{(w[0]-last[0])*1000:.0f}: {last[1]} {last[2][:170]} => {w[1]} {w[2][:120]}")
+        last=w
+    for t,p,x in W[::max(1,len(W)//60)]: print(f"   {(t-s)*1000:7.1f} {p} {x[:200]}")
 X
-done; done; tail -1 $RUNNER_TEMP/sc.out
