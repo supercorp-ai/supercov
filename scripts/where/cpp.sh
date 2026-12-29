@@ -11,11 +11,52 @@ mk "native sc" disk
 L=$(ls $T/sc/.supercov/workspaces/workspace/.sc.cpp/tools/supercov-compiler); R=$(readlink $L)
 echo "== sizes"; ls -l $W/build/tests/CMakeFiles/parse_number.dir/ $T/native/build/tests/CMakeFiles/parse_number.dir/ | grep "\.o"
 printf '#!/bin/sh\nexec "$@" -w\n' > $T/ex.sh; printf '#!/bin/sh\n"$@" -w 2>/tmp/x.$$\nr=$?\nrm /tmp/x.$$\nexit $r\n' > $T/wait.sh; chmod +x $T/*.sh
+uname -r; ls -lL $R; cat /sys/kernel/debug/sched/features 2>/dev/null
+TR=/sys/kernel/tracing; sudo mount -t tracefs none $TR 2>/dev/null
+cat > $T/an.py <<'P'
+import re,sys,collections
+f=sys.argv[1]
+state={};start={};lat=collections.Counter();latn=collections.Counter();run=collections.Counter();cur={};idle=collections.Counter();wake={};t0=t1=None;block=collections.Counter()
+runnable=set();last=None;ncpu=set();waste=0
+off={}
+E=[]
+for l in open(f,errors="replace"):
+    m=re.match(r"\s*(.+)-(\d+)\s+\[(\d+)\]\s+\S*\s*([\d.]+): (\w+): (.*)",l)
+    if not m: continue
+    E.append((float(m[4]),int(m[3]),m[5],m[6]))
+for t,c,e,x in E:
+    t0=t0 or t; t1=t; ncpu.add(c)
+    if last is not None:
+        w=sum(1 for p in wake if p in wake); running=sum(1 for v in cur.values() if v)
+        idl=len(ncpu)-running
+        if w and idl>0: waste+=(t-last)*min(w,idl)
+        idle[idl]+=t-last
+    last=t
+    if e=="sched_switch":
+        m=re.match(r"prev_comm=(.*) prev_pid=(\d+) prev_prio=\d+ prev_state=(\S+) ==> next_comm=(.*) next_pid=(\d+)",x)
+        pc,pp,ps,nc,np=m[1],int(m[2]),m[3],m[4],int(m[5])
+        if pp:
+            if pp in start: run[pc]+=t-start.pop(pp)
+            if ps.startswith("R"): wake[pp]=t
+            else: off[pp]=(t,ps)
+        cur[c]=np
+        if np:
+            start[np]=t
+            if np in wake: lat[nc]+=t-wake[np]; latn[nc]+=1; del wake[np]
+    elif e in("sched_wakeup","sched_wakeup_new"):
+        m=re.search(r"comm=(.*) pid=(\d+)",x); p=int(m[2])
+        if p not in cur.values(): wake.setdefault(p,t)
+        if p in off:
+            a,s=off.pop(p)
+            if s.startswith("D"): block[m[1]+" D"]+=t-a
+print(f"wall {t1-t0:.3f} idle-cpus {[ (k,round(v,3)) for k,v in sorted(idle.items())]} runnable-while-idle {waste:.3f}")
+print("  run",[(k,round(v,3)) for k,v in run.most_common(8)])
+print("  waited",[(k,latn[k],round(v,3)) for k,v in lat.most_common(8)])
+print("  disk-blocked",[(k,round(v,3)) for k,v in block.most_common(8)])
+P
+tr(){ cd $W; touch cJSON.c; sudo sh -c "echo 0 > $TR/tracing_on; echo > $TR/trace; echo 40000 > $TR/buffer_size_kb; for e in sched_switch sched_wakeup sched_wakeup_new; do echo 1 > $TR/events/sched/\$e/enable; done; echo 1 > $TR/tracing_on"; cmake --build build -j4 >/dev/null 2>&1; sudo sh -c "echo 0 > $TR/tracing_on; cat $TR/trace > $T/trace.txt; chmod 644 $T/trace.txt"; echo "-- $1"; python3 $T/an.py $T/trace.txt; }
 for r in 1 2; do
-rm $L; cp $T/ex.sh $L; echo "== exec"; mk sc exec
-cd $W; touch tests/parse_number.c; cmake --build build --target parse_number 2>&1 | tail -3
-rm $L; cp $T/wait.sh $L; echo "== wait"; mk sc wait
-rm $L; ln -s $R $L; echo "== supercov"; mk sc supercov
-echo "== native again"; mk native native; mk plain plain
+rm $L; cp $T/ex.sh $L; tr exec; tr exec
+rm $L; ln -s $R $L; tr supercov; tr supercov
 done
-echo "== perf"; cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list; lscpu | grep -i "model name\|thread\|cache"
+cp $T/trace.txt $T/sc.trace; grep -c . $T/sc.trace; grep -v "^#" $T/sc.trace | grep "supercov-comp\|clang" | sed -n '400,520p' | cut -c1-190
