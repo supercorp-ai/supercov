@@ -1,0 +1,1 @@
+- After an edit, a Swift run reads again only the files that declare something the edited one may be rewritten by.

@@ -154,7 +154,7 @@ fn has_local(manifest: &str) -> bool {
 }
 
 /// How a file is on the disk.
-fn as_it_is(path: &Path) -> String {
+pub(crate) fn as_it_is(path: &Path) -> String {
     let told = std::fs::metadata(path).ok();
     let written = told.as_ref().and_then(|told| told.modified().ok());
     let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
