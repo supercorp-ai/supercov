@@ -3650,6 +3650,92 @@ fn a_module_of_a_feature_that_is_off_does_not_stop_a_check() {
     assert!(said.contains("unmeasured"), "{said}");
 }
 
+/// Once a run found its build unchanged, the next starts the tests while
+/// Cargo looks again. Cargo builds what a variable of the environment
+/// changed, which Supercov cannot tell ahead: then the run is what the new
+/// build's tests did.
+#[test]
+fn rust_tests_started_before_cargo_answers_are_run_again_when_it_builds() {
+    let project = Project::empty("early-tests");
+    project.write(
+        "Cargo.toml",
+        "[package]\nname = \"early\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    project.write(
+        "src/lib.rs",
+        "pub fn flavour() -> &'static str {\n    if option_env!(\"EARLY_FLAVOUR\").is_some() {\n        \"sour\"\n    } else {\n        \"sweet\"\n    }\n}\n\n#[test]\nfn tastes() {\n    use std::io::Write;\n    let mut options = std::fs::OpenOptions::new();\n    let options = options.create(true).append(true);\n    let mut log = options.open(std::env::var(\"EARLY_LOG\").unwrap()).unwrap();\n    writeln!(log, \"{}\", flavour()).unwrap();\n}\n",
+    );
+    project.git(&["init", "-q"]);
+    let log = project.root.join(".supercov-early.log");
+    let log = log.to_str().unwrap();
+    let run = |flavour: Option<&str>| {
+        let _ = std::fs::remove_file(log);
+        let mut environment = vec![("EARLY_LOG", log)];
+        environment.extend(flavour.map(|flavour| ("EARLY_FLAVOUR", flavour)));
+        project
+            .supercov_with(&["--", "cargo", "test", "--lib"], &environment)
+            .succeeds();
+        let tests = project.supercov(&["runs", "latest", "--json"]).json()["data"].clone();
+        let ran = &tests["testKindSources"]["supercov-owned-process-per-test"];
+        assert_eq!(ran, 1, "{tests}");
+        let gaps = project
+            .supercov(&["runs", "latest", "file", "src/lib.rs", "--json"])
+            .json()["data"]["gapLines"]
+            .to_string();
+        (std::fs::read_to_string(log).unwrap(), gaps)
+    };
+    let first = run(None);
+    assert_eq!(first.0, "sweet\n");
+    // The second run finds nothing to build, and the third relies on it.
+    assert_eq!(run(None), first);
+    assert_eq!(run(None), first);
+    // Cargo not starting, and the early tests' evidence not going away.
+    for (fault, flavour) in [
+        ("spawn#rust-test-runner.build-test-artifacts", "EARLY_OTHER"),
+        (
+            "fs.remove_dir_all#rust-test-runner.discard-early-evidence",
+            "EARLY_FLAVOUR",
+        ),
+    ] {
+        // In the project it would be a source file of its own.
+        std::fs::remove_file(log).unwrap();
+        let failed = project.supercov_with(
+            &["--", "cargo", "test", "--lib"],
+            &[
+                ("EARLY_LOG", log),
+                (flavour, "1"),
+                ("SUPERCOV_TEST_FAULT", fault),
+            ],
+        );
+        assert_ne!(failed.code(), 0, "{}", failed.stderr());
+        let place = fault.split_once('#').unwrap().1;
+        assert!(fired_at(&failed.stderr(), place), "{}", failed.stderr());
+        for _ in 0..2 {
+            assert_eq!(run(None), first);
+        }
+    }
+    // Nothing to build, but not what was remembered: a build of other flags
+    // can be there from before.
+    let copies = project.root.join(".supercov/workspaces/workspace");
+    let remembered = std::fs::read_dir(copies)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|copy| copy.join(".supercov/rust-built-tests.json"))
+        .find(|file| file.is_file())
+        .unwrap();
+    let other = std::fs::read_to_string(&remembered).unwrap();
+    std::fs::write(
+        &remembered,
+        other.replace("\"target_libdir\":\"", "\"target_libdir\":\"/other"),
+    )
+    .unwrap();
+    assert_eq!(run(None).0, "sweet\nsweet\n");
+    assert_eq!(run(None), first);
+    let built = run(Some("1"));
+    assert_eq!(built.0, "sweet\nsour\n");
+    assert_ne!(built.1, first.1);
+}
+
 /// A match arm behind a `#[cfg]` no build compiled stays in the match's
 /// table, and selecting a later arm passed over it. The first run counted
 /// that and then left the arm out of the denominator; the next run, which
@@ -23707,8 +23793,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             // Windows. Name the binary and the completed archive separately.
             "fs.open#rust-build-cache.open-artifact => rust-build-cache.open-artifact",
             "fs.file_type#rust-runtime.region-file-type => rust-runtime.region-file-type",
-            "fs.read@11",
             "fs.read@12",
+            "fs.read@13",
             // The lock and recovery, the inputs captured and digested, the
             // copy recovered, the target directory, the outputs before and
             // after, the archive, the trash; the runner's target, test
