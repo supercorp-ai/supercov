@@ -1,1 +1,1 @@
-- Python: probes cost about a third less. A function that has several looks up its test's record once instead of at every statement.
+- Python: probes in code that runs many times cost about a quarter of what they did. In a function, each first looks in a list whether the test has been there, and only then stores.

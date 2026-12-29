@@ -82,7 +82,10 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 15
+PROBE_VERSION = 16
+# What a function's local that holds its slot's list of what is still to be
+# stored is called, after the name the slot is fetched by.
+ASKED = "_new"
 # A context's hit array is a slot file mapped into memory. Its first bytes
 # name the context for the reader, so obligations are numbered from here.
 SLOT_HEADER = 16
@@ -90,18 +93,18 @@ SLOT_HEADER = 16
 # by its evaluation mask, so a vector is a byte store like any hit; wider ones
 # are reported through the runtime instead.
 MAX_REGION_WIDTH = 6
-# What the local a function keeps its context's array in is called, after the
-# name the array is fetched by.
-FETCHED = "_own"
 
 # Bound by the runtime at install: the callables the probes reach through the
 # alias each instrumented module imports from here. Kept as module attributes
 # so `from supercov_probes import hits_get as <alias>` works in any namespace
 # a planned file is executed in, not only ones the loader controls.
+class _NothingNew:
+    def __getitem__(self, index):
+        return False
+
+
 class _InactiveHits:
-    @property
-    def own(self):
-        return self
+    new = _NothingNew()
 
     def __setitem__(self, index, value):
         pass

@@ -327,6 +327,41 @@ try {
   assert.match(largeOwners, /test_spawned_multiprocessing_context/);
   assert.match(largeOwners, /test_interleaved_asyncio_tasks_keep_one_test_context/);
 
+  // A function that is still running when a test ends goes on in another
+  // context, and what it reaches again there is that context's too: what it
+  // took as it began says only what the first one has.
+  const relay = resolve(project, 'app/relay.py');
+  const relayTests = resolve(project, 'tests_extended/test_relay.py');
+  writeFileSync(relay, [
+    'def relay(cases, result):',
+    '    count = 0',
+    '    for case in cases:',
+    '        count += 1',
+    '        case.run(result)',
+    '    return count',
+    '',
+  ].join('\n'));
+  writeFileSync(relayTests, [
+    'import unittest',
+    'from app.relay import relay',
+    'class Inner(unittest.TestCase):',
+    '    def runTest(self):',
+    '        pass',
+    'class RelayCases(unittest.TestCase):',
+    '    def test_relay(self):',
+    '        self.assertEqual(relay([Inner(), Inner()], unittest.TestResult()), 2)',
+    '',
+  ].join('\n'));
+  successfulSupercov(
+    project,
+    ['--', 'python', '-m', 'unittest', '-q', 'tests_extended.test_relay.RelayCases'],
+    environment,
+  );
+  const relayed = query(project, ['runs', 'latest', 'line', 'app/relay.py:4'], environment).confidence.tests;
+  assert.equal(relayed.length, 2, `the first turn is the test's, the second is not: ${relayed}`);
+  rmSync(relay);
+  rmSync(relayTests);
+
   successfulSupercov(
     project,
     [

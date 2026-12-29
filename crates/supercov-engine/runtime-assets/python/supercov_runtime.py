@@ -404,9 +404,9 @@ class _Hits(mmap.mmap):
     context, and the file it maps.
     """
 
-    # `own` is the slot: what a function that stores more than once fetches,
-    # whether its context has a slot or the reservation of one.
-    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "own")
+    # `new` says of each byte whether it is still to be stored: a list, which
+    # the interpreter looks into far quicker than it stores into a map.
+    __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "new")
 
 
 class _LazyHits:
@@ -442,15 +442,40 @@ class _LazyHits:
         return getattr(self._get(), name)
 
 
+class _Never:
+    """The list of a sink: nothing in it is still to be stored."""
+
+    def __getitem__(self, index):
+        return False
+
+
+class _Always:
+    """The list of a function that goes on in another context than it began
+    in: everything is still to be stored, wherever that now is."""
+
+    def __getitem__(self, index):
+        return True
+
+    def __setitem__(self, index, value):
+        pass
+
+
+class _Looked:
+    """Has a list as a slot has one, held by nothing else."""
+
+    __slots__ = ("new",)
+
+    def __init__(self) -> None:
+        self.new: list = []
+
+
 class _Sink(bytearray):
     """Where probes write once the runtime has closed, or when no slot could
     be mapped: nothing it holds is recorded."""
 
     __slots__ = ("context", "states")
 
-    @property
-    def own(self):
-        return self
+    new = _Never()
 
 
 class _DecisionState:
@@ -549,10 +574,10 @@ class Runtime:
         self.loaded_decisions: dict[int, _Decision] = {}
         self.regions = index.regions
         self.slot_header = supercov_probes.SLOT_HEADER
-        self.fetched = supercov_probes.FETCHED
         self.slot_bytes = index.slot_bytes
         # What a harvest stores over what it copied of a free slot.
         self.slot_zeros = memoryview(bytes(HARVEST_BLOCK if self.slot_bytes > HARVEST_WHOLE_BYTES else self.slot_bytes))
+        self.slot_new = [True] * self.slot_bytes
         self.slot_tag = bytes.fromhex(index.digest[:16])
         self.pow3 = [3**i for i in range(index.max_width + 1)]
         self.live_slots: list = []
@@ -560,8 +585,11 @@ class Runtime:
         self.next_slot = 0
         # How many references `_holders` sees to an object only the slot
         # list holds: taken through the same code, so it is right whatever
-        # the interpreter counts along the way. A slot's `own` is one more.
-        self.free_refs = self._holders([object()], 0) + 1
+        # the interpreter counts along the way.
+        self.free_refs = self._holders([object()], 0)
+        # The same of the list of a slot that no function is looking into.
+        self.list_refs = self._list_holders(_Looked())
+        self.asked = supercov_probes.ASKED
         self.probing = None
         # Created at install, when the background's slot can be.
         self.hits_var = None
@@ -828,6 +856,11 @@ class Runtime:
                     shared = b',"retry":%d,"t":"phase","test":%s,"worker":%s}' % (attempt[0], text(attempt[1]), text(attempt[2]))
                     self._phase_shared = (attempt, shared)
                 self._record_payload(b'{"at":%d,"ctx":%d,"phase":%s%s' % (_now_ms(), context, text(stored["phase"]), shared))
+            left = self.hits_var.get()
+            if isinstance(left, _LazyHits):
+                left = left.resolved
+            if isinstance(left, _Hits) and self._list_holders(left) > self.list_refs:
+                self._leave_lists(sys._getframe(1))
             # Usually the last reference to the slot of the phase it leaves,
             # which is harvested and free again below.
             self.hits_var.set(self._new_hits(context))
@@ -1296,7 +1329,7 @@ class Runtime:
         slot.path = path
         slot.descriptor = descriptor
         slot.shared = None
-        slot.own = slot
+        slot.new = [True] * self.slot_bytes
         return slot
 
     def _create_shared_slot(self, stem: str) -> _Hits:
@@ -1324,7 +1357,7 @@ class Runtime:
         slot.path = path
         slot.descriptor = descriptor
         slot.shared = name
-        slot.own = slot
+        slot.new = [True] * self.slot_bytes
         return slot
 
     def _sink(self, context: int) -> _Sink:
@@ -1357,6 +1390,25 @@ class Runtime:
     @staticmethod
     def _holders(items: list, index: int) -> int:
         return _getrefcount(items[index])
+
+    @staticmethod
+    def _list_holders(slot) -> int:
+        return _getrefcount(slot.new)
+
+    def _leave_lists(self, frame) -> None:
+        """Have the functions that are running here store every hit from now
+        on: the list each took as it began says what the context it began in
+        has, and their next hits are another's."""
+        while frame is not None:
+            for name in frame.f_code.co_varnames:
+                if name.startswith("_scv_") and name.endswith(self.asked) and name in frame.f_locals:
+                    frame.f_locals[name] = _Always()
+                    if sys.version_info < (3, 13):
+                        # There `f_locals` is a copy.
+                        import ctypes
+
+                        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
+            frame = frame.f_back
 
     def _reclaim(self) -> None:
         """Free every slot nothing but this list holds any more -- no
@@ -1394,24 +1446,17 @@ class Runtime:
         self.background_hits.resolved = None
         try:
             self.hits_var.set(self._new_hits(current.context))
-            self._refetch(sys._getframe(1))
+            self._leave_lists(sys._getframe(1))
         except Exception:  # noqa: BLE001 - never break the child
             pass
 
-    def _refetch(self, frame) -> None:
-        """Give each function a forked child is in the middle of the child's
-        own slot: what it fetched as it began is the parent's."""
-        hits = self.hits_var.get()
-        while frame is not None:
-            for name in frame.f_code.co_varnames:
-                if name.startswith("_scv_") and name.endswith(self.fetched) and name in frame.f_locals:
-                    frame.f_locals[name] = hits
-                    if sys.version_info < (3, 13):
-                        # There `f_locals` is a copy.
-                        import ctypes
-
-                        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
-            frame = frame.f_back
+    def _renew(self, slot: _Hits) -> None:
+        """Everything is still to be stored into a slot that was cleared. A
+        list something still looks into is left to it."""
+        if self._list_holders(slot) > self.list_refs:
+            slot.new = self.slot_new.copy()
+        else:
+            slot.new[:] = self.slot_new
 
     def _harvest(self, slot: _Hits, free: bool = False) -> None:
         """Hand what a slot holds to the transport, and clear one that is
@@ -1438,6 +1483,7 @@ class Runtime:
             hits = slot[index:]
             if free:
                 slot[index:] = self.slot_zeros[index:]
+                self._renew(slot)
             if hits != slot.recorded:
                 with self.lock:
                     if not self.closed:
@@ -1462,6 +1508,8 @@ class Runtime:
             parts.append(index.to_bytes(4, "little"))
             parts.append(block)
             index = find(b"\x01", stop)
+        if free:
+            self._renew(slot)
         with self.lock:
             hits = b"".join(parts)
             if not self.closed and hits != slot.recorded:
