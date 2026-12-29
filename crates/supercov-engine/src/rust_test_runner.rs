@@ -3136,6 +3136,7 @@ pub(crate) fn run_project_tests(
             artifacts: Vec::new(),
         },
     };
+ eprintln!("LAP2 n-cargo {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     // A signal that reaches the runner alone must not leave the test
     // processes running: on 2026-09-07 an orphaned tokio test spun on two
@@ -3242,7 +3243,8 @@ pub(crate) fn run_project_tests(
             artifacts,
         } = tests;
         let mut tasks = Vec::new();
-        // Each binary's tests, and how many it has where none were asked for.
+     eprintln!("LAP2 o-launcher {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
+    // Each binary's tests, and how many it has where none were asked for.
         let listed = crate::threads::parallel_map_up_to(
             artifacts,
             libtest_parallelism(requested),

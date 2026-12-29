@@ -442,7 +442,9 @@ pub fn check_rust_build(
     if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_file()) {
         return None;
     }
+ eprintln!("LAP2 i0-start {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
     let metadata: RustBuildCacheMetadata = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+ eprintln!("LAP2 i1-json {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
     if metadata.schema_version != RUST_BUILD_CACHE_SCHEMA_VERSION
         || metadata.made_from != made_from
         || metadata.source_files.is_empty()
@@ -469,6 +471,7 @@ pub fn read_rust_build_cache(
     run: Option<&[String]>,
 ) -> Option<RustBuildCacheMetadata> {
     let metadata = checked.filter(|metadata| metadata.key == key)?;
+ eprintln!("LAP2 i2-sources {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
     // Only a doctest-only run can reuse the verified sources and recorder
     // without a test binary. Cargo still builds and runs every example.
     // Parse the selection so a harness filter called "--doc" cannot qualify.

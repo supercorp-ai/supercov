@@ -312,6 +312,7 @@ pub fn current_rust_integrity(
         .map_err(|error| error.to_string())
 }
 
+thread_local!{pub(crate) static LAPT: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());}
 pub fn run_direct_rust(
     request: &DirectRustRunRequest,
     diagnostics: &mut dyn Write,
@@ -367,6 +368,7 @@ fn run_direct_rust_timed(
         ..request.clone()
     };
     let initialization_ms = elapsed_ms(initialization_started);
+ eprintln!("LAP2 a-lock {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
     let git = GitBeside::of(&root);
     let result = (|| {
         let recovered_runs = recover_abandoned_runs(&root, &request.started_at)
@@ -397,6 +399,7 @@ fn run_direct_rust_timed(
             .as_ref()
             .map(|learned| learned.runner_environment.clone())
             .unwrap_or_default();
+ eprintln!("LAP2 b-recover {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         let adapter_started = Instant::now();
         let source_roots = crate::source_discovery::configured_source_roots(
             &std::env::vars().collect::<std::collections::BTreeMap<_, _>>(),
@@ -406,7 +409,8 @@ fn run_direct_rust_timed(
         // The compiler and Cargo take longest to say what they are: what the
         // run is made from, and the build kept from the last one, are read
         // meanwhile.
-        let (tools, read) = crate::threads::both(crate::rust_build_cache::tool_versions, || {
+        let (tools, read) = crate::threads::both(|| { let t0=Instant::now(); let r=crate::rust_build_cache::tool_versions(); eprintln!("LAP3 tools {:?}", t0.elapsed()); r }, || {
+            let t0=Instant::now(); struct D(Instant); impl Drop for D { fn drop(&mut self) { eprintln!("LAP3 read {:?}", self.0.elapsed()); } } let _d=D(t0);
             let mut inputs = collect_integrity_inputs(&root, &request.command)?;
             crate::source_discovery::fold_roots_into_configuration(
                 &mut inputs.execution_configuration,
@@ -425,7 +429,8 @@ fn run_direct_rust_timed(
                     planted.display()
                 ));
             }
-            let cache_started = Instant::now();
+     eprintln!("LAP2 h-recover-ws {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
+        let cache_started = Instant::now();
             let checked =
                 check_rust_build(&workspace, &target_directory, &integrity.fingerprint.source);
             cache_read_ms = elapsed_ms(cache_started);
@@ -438,6 +443,7 @@ fn run_direct_rust_timed(
             Ok((inputs, sources, integrity, workspace, checked, metadata))
         });
         let (integrity_inputs, source_inputs, mut integrity, workspace, checked, metadata) = read?;
+ eprintln!("LAP2 e-integrity {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         // `SUPERCOV_MUTANTS=1` places weak mutation's value probes, and
         // lists the run's mutants with them: another instrumentation, with a
         // build cache of its own.
@@ -446,6 +452,7 @@ fn run_direct_rust_timed(
             Ok("1" | "true")
         );
         crate::rust_instrumenter::set_value_probes(mutants);
+ eprintln!("LAP2 f-keys+metadata {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         let RustBuildKeys {
             build: mut build_cache_key,
             mut selection,
@@ -466,6 +473,7 @@ fn run_direct_rust_timed(
             selection.push_str("-lines");
         }
 
+ eprintln!("LAP2 g-answers {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         let workspace_started = Instant::now();
         let cached = read_rust_build_cache(
             checked,
@@ -557,6 +565,7 @@ fn run_direct_rust_timed(
         )
         .map_err(|error| error.to_string())?;
         project.target_directory = target_directory;
+ eprintln!("LAP2 j-claimed {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         let workspace_preparation_ms = elapsed_ms(workspace_started);
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         if phase_timing {
@@ -645,9 +654,12 @@ fn run_direct_rust_timed(
                 .join(&request.run_id)
                 .join("wrangler"),
         )?;
+ eprintln!("LAP2 k-workers {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         integrity.git = git.said();
+ eprintln!("LAP2 l-git {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         let before = crate::workspace::workspace_output_baseline(&workspace)
             .map_err(|error| error.to_string())?;
+ eprintln!("LAP2 m-baseline {:?}", crate::rust_run::LAPT.with(|l| l.replace(std::time::Instant::now()).elapsed()));
         let mut events = crate::coverage_report::AttemptEvents::default();
         // Parse the text captured before the build while Cargo runs. The
         // command deadline covers the command alone, even if parsing ends last.
