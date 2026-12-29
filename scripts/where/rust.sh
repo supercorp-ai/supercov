@@ -3,33 +3,37 @@ gh run download $(cat scripts/where/run) --repo supercorp-ai/supercov -n $(cat s
 SC=$(find $RUNNER_TEMP/bin -type f -name supercov | head -1); chmod +x $SC; $SC --version
 rustup toolchain list; nproc
 cd $RUNNER_TEMP; export LOG=$RUNNER_TEMP/log; mkdir shim
-REAL=$(rustup which cargo)
-printf '#!/bin/bash\na=$(date +%%s%%N)\n%s "$@"; c=$?\necho "$a $(date +%%s%%N) cargo $*" >> $LOG\nexit $c\n' $REAL > shim/cargo
-cat > shim/wrap <<'X'
-#!/bin/bash
-a=$(date +%s%N); "$@"; c=$?
-n=$(printf '%s ' "$@" | grep -o 'crate-name [a-z_0-9]*' | tail -1); [ "$n" = "crate-name ___" ] && n="probe"; case "$*" in *" --test "*) n="$n TEST";; esac; case "$*" in *-vV*) n="version";; esac
-echo "$a $(date +%s%N) rustc $n $(printf '%s ' "$@" | grep -o 'debuginfo=[0-9a-z]*\|incremental\|__supercov[a-z_]*' | sort -u | tr '\n' ' ')" >> $LOG
-exit $c
-X
-chmod +x shim/*
+sudo apt-get install -y -qq strace >/dev/null 2>&1
 for v in plain sc; do git clone -q --depth 1 --branch v2.5.4 https://github.com/servo/rust-url $v 2>/dev/null; done
-run() { # variant round
-  cd $RUNNER_TEMP/$1; export CARGO_INCREMENTAL=${INC:-}; [ -z "${INC:-}" ] && unset CARGO_INCREMENTAL
-  if [ $1 = sc ]; then "$SC" -- cargo test --package url --tests > ../$1.out 2>&1; else cargo test --package url --tests > ../$1.out 2>&1; fi; }
-say() { python3 - "$1" $2 $3 <<'X'
-import os,sys
-L=sorted(l.split(" ",3) for l in open(os.environ["LOG"]).read().splitlines()) if os.path.exists(os.environ["LOG"]) else []
-s,e=int(sys.argv[2]),int(sys.argv[3]); print(f"-- {sys.argv[1]} total {(e-s)/1e6:.0f}")
-for a,b,k,r in L: print(f"   {(int(a)-s)/1e6:6.0f} +{(int(b)-int(a))/1e6:5.0f} {k} {r[:150]}")
+export CARGO_INCREMENTAL=1
+run() { cd $RUNNER_TEMP/$1; if [ $1 = sc ]; then $TRACE "$SC" -- cargo test --package url --tests > ../$1.out 2>&1; else $TRACE cargo test --package url --tests > ../$1.out 2>&1; fi; }
+edit() { python3 - $1 $2 <<'X'
+import sys,re
+p=sys.argv[1]+"/url/src/parser.rs"; s=re.sub(r"\n#\[allow\(dead_code\)\]\nfn supercov_edited[\s\S]*","",open(p).read())
+open(p,"w").write(s+"\n#[allow(dead_code)]\nfn supercov_edited() -> u32 {\n    %s\n}\n"%sys.argv[2])
 X
 }
+TRACE=
 for v in plain sc; do run $v; run $v; tail -1 ../$v.out; done
-echo "== without wrappers"
-for r in 1 2 3 4; do for v in plain sc; do printf '\npub fn edited%s() -> i32 { 1 }\n' $r >> $RUNNER_TEMP/$v/url/src/parser.rs; a=$(date +%s%N); run $v; b=$(date +%s%N); echo "$v $(( (b-a)/1000000 )) $([ $v = sc ] && tail -1 ../sc.out)"; done; done
-echo "== with wrappers"
-export RUSTC_WRAPPER=$RUNNER_TEMP/shim/wrap PATH=$RUNNER_TEMP/shim:$PATH
-for v in plain sc; do run $v; run $v; done
-for r in 5 6 7; do for v in plain sc; do printf '\npub fn edited%s() -> i32 { 1 }\n' $r >> $RUNNER_TEMP/$v/url/src/parser.rs; rm -f $LOG; a=$(date +%s%N); run $v; b=$(date +%s%N); say $v $a $b;  [ $v = sc ] && tail -1 ../sc.out; done; done
-echo "== passes"
-unset RUSTC_WRAPPER
+echo "== alone"
+for r in 1 2 3 4 5; do for v in plain sc; do edit $RUNNER_TEMP/$v 90$r; a=$(date +%s%N); run $v; b=$(date +%s%N); echo "$v $(( (b-a)/1000000 )) $([ $v = sc ] && tail -1 ../sc.out)"; done; done
+echo "== traced"
+for r in 6 7 8; do for v in plain sc; do edit $RUNNER_TEMP/$v 90$r; TRACE="strace -f --seccomp-bpf -ttt -s 3000 -e trace=execve,exit_group -o $RUNNER_TEMP/$v.tr"; run $v; TRACE=; python3 - $v <<'X'
+import os,re,sys
+v=sys.argv[1]; P={}; O=[]
+for l in open(os.environ["RUNNER_TEMP"]+f"/{v}.tr",errors="replace"):
+    m=re.match(r"(\d+) ([\d.]+) (.*)",l)
+    if not m: continue
+    p,t,x=m[1],float(m[2]),m[3]
+    O.append(t)
+    if x.startswith("execve(") and "ENOENT" not in x: P.setdefault(p,[t,None,""]); P[p][2]=x
+    if x.startswith("+++") and p in P: P[p][1]=t
+s=min(O); print(f"-- {v} total {(max(O)-s)*1000:.0f}")
+for p,(a,b,x) in sorted(P.items(),key=lambda i:i[1][0]):
+    A=re.findall(r'"((?:[^"\\]|\\.)*)"',x); n=A[0].split("/")[-1]; r=" ".join(A[2:])
+    if n=="rustc":
+        c=re.search(r"--crate-name (\S+)",r); r=(c[1] if c else r[:60])+(" TEST" if " --test " in r else "")+" "+" ".join(re.findall(r"debuginfo=\w+|incremental|supercov\w*",r)[:4])
+    d=((b or max(O))-a)*1000
+    if d>4: print(f"   {(a-s)*1000:6.0f} +{d:5.0f} {n} {r[:130]}")
+X
+done; done; tail -1 $RUNNER_TEMP/sc.out
