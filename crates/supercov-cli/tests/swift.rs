@@ -139,7 +139,7 @@ fn unchanged_swift_tests_are_started_again() {
             ),
             (
                 "Tests/ShopTests/PriceTests.swift",
-                "import Foundation\nimport Testing\nimport XCTest\n@testable import Shop\n\nfinal class PriceTests: XCTestCase {\n    func testDoubles() {\n        print(\"said by XCTest\")\n        XCTAssertEqual(double(2), 4)\n    }\n}\n\n@Test func nothingStaysNothing() {\n    fputs(\"said by Swift Testing\\n\", stderr)\n    let there = ProcessInfo.processInfo.environment[\"SHOP_FILE\"].flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }\n    #expect(double(0) == (there == nil ? 0 : 1))\n}\n",
+                "import Foundation\nimport Testing\nimport XCTest\n@testable import Shop\n\nfinal class PriceTests: XCTestCase {\n    func testDoubles() {\n        print(\"said by XCTest\")\n        XCTAssertEqual(double(2), 4)\n    }\n}\n\n@Test func nothingStaysNothing() {\n    FileHandle.standardError.write(Data(\"said by Swift Testing\\n\".utf8))\n    let there = ProcessInfo.processInfo.environment[\"SHOP_FILE\"].flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }\n    #expect(double(0) == (there == nil ? 0 : 1))\n}\n",
             ),
         ],
     );
