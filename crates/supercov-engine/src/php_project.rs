@@ -725,20 +725,28 @@ pub(crate) fn loading(workspace: &Path, file: &str) -> String {
 /// takes the place of the copy they are for.
 pub(crate) struct ReadPhpProject {
     project: PreparedPhpProject,
-    /// Each file's text, what is measured in it, and where its numbers begin.
-    texts: Vec<(String, Vec<u8>, PhpFileObligations, (u64, u64))>,
+    texts: Vec<ReadPhpFile>,
+}
+
+struct ReadPhpFile {
+    file: String,
+    source: Vec<u8>,
+    obligations: PhpFileObligations,
+    /// Where its numbers begin, and those of its added-up decisions.
+    begins: (u64, u64),
 }
 
 impl ReadPhpProject {
     /// The project whose copy is `workspace`.
     pub(crate) fn written_for(self, workspace: &Path) -> PreparedPhpProject {
-        let instrumented =
-            crate::threads::parallel_map(&self.texts, |(file, source, obligations, before)| {
-                let (numbers, sums) = *before;
-                let runtime = loading(workspace, file);
-                let written = obligations.render(source, &runtime, numbers, sums);
-                (file.clone(), written)
-            });
+        let instrumented = crate::threads::parallel_map(&self.texts, |read| {
+            let (numbers, sums) = read.begins;
+            let runtime = loading(workspace, &read.file);
+            let written = read
+                .obligations
+                .render(&read.source, &runtime, numbers, sums);
+            (read.file.clone(), written)
+        });
         PreparedPhpProject {
             instrumented,
             ..self.project
@@ -784,8 +792,13 @@ pub(crate) fn read_php_project(
     let read = files.sources.iter().zip(read);
     read.for_each(|(file, read)| match read {
         Ok((source, mut obligations)) => {
-            let before = project.add(&mut obligations);
-            texts.push((file.clone(), source, obligations, before));
+            let begins = project.add(&mut obligations);
+            texts.push(ReadPhpFile {
+                file: file.clone(),
+                source,
+                obligations,
+                begins,
+            });
         }
         Err(reason) => {
             let limitation = unparseable_limitation(file, &reason);
