@@ -281,6 +281,21 @@ pub(crate) fn collect_integrity_inputs(
     })
 }
 
+/// In a copy of a project that had no lockfile.
+const NO_LOCKFILE: &str = ".supercov/no-lockfile";
+
+/// The lockfile Cargo wrote in the last copy goes on into this one, as it
+/// stays in a project Cargo runs in. Without it Cargo asked the registry for
+/// every dependency again after each edit, 200 ms of a run, and could answer
+/// with other versions than the run before. Only one Cargo wrote for a project
+/// that had none: a lockfile the project had and no longer has was deleted to
+/// be resolved again.
+fn keep_lockfile(root: &Path, replaced: &Path, workspace: &Path) {
+    if replaced.join(NO_LOCKFILE).exists() && !root.join("Cargo.lock").exists() {
+        let _ = fs::rename(replaced.join("Cargo.lock"), workspace.join("Cargo.lock"));
+    }
+}
+
 pub fn current_rust_integrity(
     root: &Path,
     command: &[String],
@@ -467,6 +482,9 @@ fn run_direct_rust_timed(
             let copy_started = Instant::now();
             let (workspace, replaced) =
                 replace_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
+            if let Some(replaced) = &replaced {
+                keep_lockfile(&root, replaced, &workspace);
+            }
             copy_ms = elapsed_ms(copy_started);
             let _ = writeln!(
                 diagnostics,
@@ -501,6 +519,9 @@ fn run_direct_rust_timed(
                 Some((&root, &selection)),
             )
             .map_err(|error| error.to_string())?;
+            if !root.join("Cargo.lock").exists() {
+                let _ = fs::write(workspace.join(NO_LOCKFILE), "");
+            }
             if let Some(replaced) = replaced {
                 // Cargo builds what is newer than it last built: what is as it
                 // was keeps the time it had.
