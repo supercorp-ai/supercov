@@ -265,27 +265,86 @@ fn fingerprint_artifacts(
     Ok(fingerprints)
 }
 
-fn artifacts_match(target_directory: &Path, expected: &[RustArtifactFingerprint]) -> bool {
+/// In the copy: the test binaries whose contents a run has verified, as the
+/// file system then described them.
+const VERIFIED_FILE: &str = ".supercov/rust-verified-artifacts.json";
+
+/// Which file an artifact is and when it was last changed in any way. The
+/// change time is the system's own: whatever writes the file moves it, and
+/// nothing sets it back. `None` for one changed so lately that another change
+/// could carry the same time, and where the system keeps no such time.
+#[cfg(unix)]
+fn unchanged_mark(metadata: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    (metadata.ctime() + 2 <= now).then(|| {
+        format!(
+            "{}:{}:{}:{}.{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.size(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn unchanged_mark(_: &fs::Metadata) -> Option<String> {
+    None
+}
+
+/// Whether the target directory holds the binaries this build made. Hashing
+/// them takes longer than many a suite: one that a run has hashed, and that
+/// nothing has changed since, is what it was.
+fn artifacts_match(
+    workspace: &Path,
+    target_directory: &Path,
+    expected: &[RustArtifactFingerprint],
+) -> bool {
+    type Verified = std::collections::BTreeMap<String, (String, String)>;
+    let kept = workspace.join(VERIFIED_FILE);
+    let verified = fs::read(&kept)
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Verified>(&text).ok())
+        .unwrap_or_default();
     if expected.windows(2).any(|pair| pair[0].path >= pair[1].path) {
         return false;
     }
-    crate::threads::parallel_map_up_to(expected, 4, |expected| {
+    let marks = crate::threads::parallel_map_up_to(expected, 4, |expected| {
         if !safe_relative(&expected.path) {
-            return false;
+            return None;
         }
         let path = target_directory.join(&expected.path);
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            return false;
-        };
+        let metadata = fs::symlink_metadata(&path).ok()?;
         if !metadata.file_type().is_file() {
-            return false;
+            return None;
+        }
+        // Read before the contents are: a change since then shows.
+        let mark = unchanged_mark(&metadata).map(|mark| (mark, expected.sha256.clone()));
+        if mark.is_some() && verified.get(&expected.path) == mark.as_ref() {
+            return Some(mark);
         }
         // The size and digest must describe the same bytes.
         artifact_digest(&path)
             .is_ok_and(|(bytes, digest)| bytes == expected.bytes && digest == expected.sha256)
-    })
-    .into_iter()
-    .all(|matches| matches)
+            .then_some(mark)
+    });
+    let Some(marks) = marks.into_iter().collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let now_verified = expected
+        .iter()
+        .zip(marks)
+        .filter_map(|(artifact, mark)| Some((artifact.path.clone(), mark?)))
+        .collect::<Verified>();
+    if now_verified != verified {
+        let text = serde_json::to_vec(&now_verified).expect("plain data serializes");
+        let _ = fs::write(kept, text);
+    }
+    true
 }
 
 /// A file Supercov keeps for the next run behind its own digest: `None` where
@@ -453,7 +512,7 @@ pub fn check_rust_build(
             .any(|pair| pair[0] >= pair[1])
         || digest_inputs(workspace, &metadata.source_files, &metadata.probes).as_deref()
             != Some(metadata.instrumented_source_sha256.as_str())
-        || !artifacts_match(target_directory, &metadata.artifacts)
+        || !artifacts_match(workspace, target_directory, &metadata.artifacts)
     {
         return None;
     }
@@ -803,17 +862,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["debug/bin", "debug/other"]
         );
-        assert!(artifacts_match(&target, &fingerprints));
+        assert!(artifacts_match(&root, &target, &fingerprints));
         assert_eq!(
             fingerprints[1].sha256,
             format!("{:x}", Sha256::digest(&other))
         );
         *other.last_mut().unwrap() = 0;
         fs::write(target.join("debug/other"), &other).unwrap();
-        assert!(!artifacts_match(&target, &fingerprints));
+        assert!(!artifacts_match(&root, &target, &fingerprints));
         *other.last_mut().unwrap() = 7;
         fs::write(target.join("debug/other"), &other).unwrap();
-        assert!(artifacts_match(&target, &fingerprints));
+        assert!(artifacts_match(&root, &target, &fingerprints));
         assert!(
             crate::fault::during("fs.read_from@2", || {
                 fingerprint_artifacts(&target, &[target.join("debug/other")])
@@ -848,22 +907,73 @@ mod tests {
             Err("unsafe cached Rust artifact: ".into())
         );
         let reversed = fingerprints.iter().rev().cloned().collect::<Vec<_>>();
-        assert!(!artifacts_match(&target, &reversed));
+        assert!(!artifacts_match(&root, &target, &reversed));
         let mut wrong = fingerprints.clone();
         wrong[0].bytes += 1;
-        assert!(!artifacts_match(&target, &wrong));
+        assert!(!artifacts_match(&root, &target, &wrong));
         let mut changed = fingerprints.clone();
         changed[0].sha256 = "0".repeat(64);
-        assert!(!artifacts_match(&target, &changed));
+        assert!(!artifacts_match(&root, &target, &changed));
         let mut unsafe_path = fingerprints.clone();
         unsafe_path[0].path = "../outside".into();
-        assert!(!artifacts_match(&target, &unsafe_path));
+        assert!(!artifacts_match(&root, &target, &unsafe_path));
         let mut absent = fingerprints.clone();
         absent[0].path = "absent".into();
-        assert!(!artifacts_match(&target, &absent));
+        assert!(!artifacts_match(&root, &target, &absent));
         let mut directory = fingerprints;
         directory[0].path = "debug".into();
-        assert!(!artifacts_match(&target, &directory));
+        assert!(!artifacts_match(&root, &target, &directory));
+    }
+
+    /// A binary is hashed once: what the file system says of it afterwards
+    /// tells whether it was written since, also where its size and its
+    /// modification time are as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_nothing_has_written_since_is_not_hashed_again() {
+        let root = std::env::temp_dir().join(format!(
+            "supercov-verified-artifacts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("target")).unwrap();
+        let root = crate::test_directory::TestDirectory::adopt(root);
+        let target = root.join("target");
+        fs::create_dir(root.join(".supercov")).unwrap();
+        let binary = target.join("bin");
+        fs::write(&binary, "binary").unwrap();
+        let fingerprints = fingerprint_artifacts(&target, std::slice::from_ref(&binary)).unwrap();
+        let hashed = || {
+            // Its first read fails: whether there was one.
+            crate::fault::during("fs.read_from", || {
+                !artifacts_match(&root, &target, &fingerprints)
+            })
+        };
+        // Written this moment, it could change again within the same time.
+        assert!(artifacts_match(&root, &target, &fingerprints));
+        let settled = || {
+            while unchanged_mark(&fs::symlink_metadata(&binary).unwrap()).is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        settled();
+        assert!(hashed());
+        assert!(artifacts_match(&root, &target, &fingerprints));
+        assert!(!hashed());
+        assert!(artifacts_match(&root, &target, &fingerprints));
+        let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+        fs::write(&binary, "BINARY").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        settled();
+        assert!(!artifacts_match(&root, &target, &fingerprints));
     }
 
     #[test]

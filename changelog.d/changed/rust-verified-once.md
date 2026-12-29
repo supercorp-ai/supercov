@@ -1,0 +1,1 @@
+- Rust: a repeat run no longer hashes test binaries that nothing has written to since a run last did.
