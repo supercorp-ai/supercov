@@ -336,27 +336,38 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
             said.entry(*by as u32).or_default().push(*id as u32);
         }
     }
+    // Both by the probe's own number: every test asks for each it reached.
+    enum Says<'a> {
+        Nothing,
+        End(PackedVector, u32),
+        Also(&'a [u32]),
+    }
+    let last = ends.keys().chain(said.keys()).max();
+    let mut says = Vec::new();
+    says.resize_with(last.map_or(0, |last| *last as usize + 1), || Says::Nothing);
+    for (by, also) in &said {
+        says[*by as usize] = Says::Also(also);
+    }
+    for (probe, (vector, alternative)) in &ends {
+        says[*probe as usize] = Says::End(*vector, *alternative);
+    }
     evidence.tests.iter_mut().for_each(|test| {
         let probes = std::mem::take(&mut test.probes);
         let mut taken = Vec::new();
         let mut kept = Vec::with_capacity(probes.len());
-        probes
-            .into_iter()
-            .for_each(|(probe, bits)| match ends.get(&probe) {
-                Some((vector, alternative)) => {
+        probes.into_iter().for_each(|(probe, bits)| {
+            match says.get(probe as usize).unwrap_or(&Says::Nothing) {
+                Says::End(vector, alternative) => {
                     taken.push((*alternative, ARM_TAKEN));
                     test.vectors.push(*vector);
                 }
-                None => {
-                    taken.extend(
-                        said.get(&probe)
-                            .into_iter()
-                            .flatten()
-                            .map(|also| (*also, ARM_TAKEN)),
-                    );
+                Says::Also(also) => {
+                    taken.extend(also.iter().map(|also| (*also, ARM_TAKEN)));
                     kept.push((probe, bits));
                 }
-            });
+                Says::Nothing => kept.push((probe, bits)),
+            }
+        });
         // An arm's own probe, where it was reached too, gives way to `taken`.
         kept.append(&mut taken);
         test.probes = kept.into_iter().collect();

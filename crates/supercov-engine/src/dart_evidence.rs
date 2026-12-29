@@ -21,7 +21,7 @@ use crate::coverage_report::{CoverageModelDeclaration, RawTestResult};
 use crate::dart_project::{DartNumbers, PreparedDartProject};
 use crate::fault_fs as fs;
 use crate::owned_evidence::{
-    OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, ended, exact_per_test,
+    OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, Probes, ended, exact_per_test,
     owned_attribution_limitations, read_ends,
 };
 
@@ -90,9 +90,10 @@ pub fn dart_coverage_model() -> CoverageModelDeclaration {
     }
 }
 
-/// The probes that the numbers reached prove.
+/// The probes that the numbers reached prove, in the order they were told of
+/// and as often: a test tells of hundreds.
 #[derive(Default)]
-struct Reached(BTreeMap<u32, u32>);
+struct Reached(Vec<u32>);
 
 impl Reached {
     fn add(&mut self, other: Self) {
@@ -101,7 +102,34 @@ impl Reached {
 
     fn number(&mut self, number: u32, numbers: &DartNumbers) {
         let proven = numbers.proven_by(number).iter();
-        self.0.extend(proven.map(|probe| (*probe, 1)));
+        self.0.extend(proven);
+    }
+
+    /// Each probe once, by its number. `seen` has a bit for each of them, and
+    /// none is set before or after.
+    fn probes(self, seen: &mut Vec<u64>) -> Probes {
+        let words = self
+            .0
+            .iter()
+            .max()
+            .map_or(0, |last| *last as usize / 64 + 1);
+        seen.resize(seen.len().max(words), 0);
+        let mut different = 0;
+        for probe in self.0 {
+            let word = &mut seen[probe as usize / 64];
+            let bit = 1 << (probe % 64);
+            different += usize::from(*word & bit == 0);
+            *word |= bit;
+        }
+        let mut probes = Vec::with_capacity(different);
+        for (place, word) in seen[..words].iter_mut().enumerate() {
+            let mut left = std::mem::take(word);
+            while left != 0 {
+                probes.push((place as u32 * 64 + left.trailing_zeros(), 1));
+                left &= left - 1;
+            }
+        }
+        probes.into_iter().collect()
     }
 }
 
@@ -512,6 +540,7 @@ fn assemble(
             DART
         }
     };
+    let mut seen = Vec::new();
     let (tests, outcomes) = records
         .into_iter()
         .map(|((file, name), record)| {
@@ -533,7 +562,7 @@ fn assemble(
                 runner,
                 tags: record.tags,
                 unattributed: false,
-                probes: record.reached.0.into_iter().collect(),
+                probes: record.reached.probes(&mut seen),
                 vectors: Vec::new(),
             };
             (test, outcome)
