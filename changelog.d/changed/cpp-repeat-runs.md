@@ -1,1 +1,0 @@
-- C and C++ runs where nothing was changed since the last one add less to the tests' own time: on yaml-cpp the whole command went from 0.95 to 0.85 s, where the tests alone take 0.68 s, and on fmt from 0.63 to 0.59 s.

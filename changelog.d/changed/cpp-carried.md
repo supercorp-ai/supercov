@@ -1,1 +1,0 @@
-- A C or C++ run plans its sources and finds the compilers while the project is copied, and no longer searches the build it goes on from for the project's directory.
