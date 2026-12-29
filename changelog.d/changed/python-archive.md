@@ -1,0 +1,1 @@
+- A Python run waits for the disk once and not twice when it saves its results.
