@@ -85,8 +85,68 @@ pub struct OwnedTestEvidence {
     /// which of those totals were its.
     pub unattributed: bool,
     /// Probe id to the bitmask it was observed with.
-    pub probes: BTreeMap<u32, u32>,
+    pub probes: Probes,
     pub vectors: Vec<PackedVector>,
+}
+
+/// The probes a test reached, by id, each with its bits. A list and not a
+/// map: a run holds one for each test, and only ever reads it through.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Probes(Vec<(u32, u32)>);
+
+impl Probes {
+    pub fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.0.iter().map(|(probe, _)| probe)
+    }
+
+    /// Adds what `others` have: the bits of a probe that is in both are both's.
+    pub fn merge(&mut self, others: impl IntoIterator<Item = (u32, u32)>) {
+        self.0.extend(others);
+        self.order(|kept, next| kept | next);
+    }
+
+    fn order(&mut self, both: impl Fn(u32, u32) -> u32) {
+        if self
+            .0
+            .is_sorted_by(|(before, _), (after, _)| before < after)
+        {
+            return;
+        }
+        self.0.sort_by_key(|(probe, _)| *probe);
+        self.0.dedup_by(|(next, bits), (probe, kept)| {
+            let same = next == probe;
+            if same {
+                *kept = both(*kept, *bits);
+            }
+            same
+        });
+    }
+}
+
+impl std::ops::Deref for Probes {
+    type Target = [(u32, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl IntoIterator for Probes {
+    type Item = (u32, u32);
+    type IntoIter = std::vec::IntoIter<(u32, u32)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// Of a probe that comes twice the last holds, as in a map.
+impl FromIterator<(u32, u32)> for Probes {
+    fn from_iter<T: IntoIterator<Item = (u32, u32)>>(probes: T) -> Self {
+        let mut probes = Self(probes.into_iter().collect());
+        probes.order(|_, last| last);
+        probes
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -176,14 +236,12 @@ pub fn read_evidence(bytes: &[u8]) -> Result<OwnedEvidence, OwnedEvidenceError> 
             }
         }
         let hits = cursor.u64("test probes")? as usize;
-        // The runtime writes them in order: a map made of all at once is
-        // built, not searched for each.
         let probes = (0..hits)
             .map(|_| {
                 let index = cursor.u64("test probes")? as u32;
                 Ok((index, cursor.u64("test probes")? as u32))
             })
-            .collect::<Result<BTreeMap<_, _>, OwnedEvidenceError>>()?;
+            .collect::<Result<Probes, OwnedEvidenceError>>()?;
         let vector_count = cursor.u64("test vectors")? as usize;
         let mut vectors = Vec::with_capacity(cursor.capacity(vector_count));
         for _ in 0..vector_count {
@@ -568,9 +626,7 @@ pub(crate) fn merge_repeated(
                 kept.push(test);
                 return;
             };
-            for (probe, bits) in test.probes {
-                *into.probes.entry(probe).or_default() |= bits;
-            }
+            into.probes.merge(test.probes);
             into.vectors.extend(test.vectors);
             into.unattributed |= test.unattributed;
             if ended(&test.status) > ended(&into.status) {
@@ -643,15 +699,15 @@ struct Obligations {
     ids: Arc<[String]>,
     /// Each probe's obligation, by its place among them. A test names what
     /// it reached in order: sorting places is quicker than sorting names.
-    of_probe: FastMap<u32, u32>,
+    of_probe: Vec<Option<u32>>,
 }
 
 impl Obligations {
     fn reached<'p>(&self, probes: impl Iterator<Item = &'p u32>) -> Hits {
         let mut reached = Marks::new(self.ids.len());
         probes
-            .filter_map(|probe| self.of_probe.get(probe))
-            .for_each(|place| reached.mark(*place));
+            .filter_map(|probe| self.of_probe.get(*probe as usize).copied().flatten())
+            .for_each(|place| reached.mark(place));
         Hits::at(&self.ids, reached.ordered())
     }
 }
@@ -674,15 +730,14 @@ fn obligations(probes: &BTreeMap<u64, GoProbe>) -> Obligations {
         .collect::<Vec<_>>();
     named.sort_unstable();
     let mut ids = Vec::<String>::new();
-    let of_probe = named
-        .into_iter()
-        .map(|(obligation, probe)| {
-            if ids.last() != Some(obligation) {
-                ids.push(obligation.clone());
-            }
-            (probe, ids.len() as u32 - 1)
-        })
-        .collect();
+    let slots = probes.keys().next_back().map_or(0, |last| last + 1);
+    let mut of_probe = vec![None; slots as usize];
+    named.into_iter().for_each(|(obligation, probe)| {
+        if ids.last() != Some(obligation) {
+            ids.push(obligation.clone());
+        }
+        of_probe[probe as usize] = Some(ids.len() as u32 - 1);
+    });
     Obligations {
         ids: ids.into(),
         of_probe,
@@ -1018,7 +1073,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
         .filter(|_| !evidence.global.is_empty());
     let attributed = tests.filter(|test| !test.unattributed);
     attributed
-        .flat_map(|test| &test.probes)
+        .flat_map(|test| test.probes.iter())
         .for_each(|(probe, bits)| {
             let claimed = claimed.get_mut(*probe as usize);
             claimed.into_iter().for_each(|claimed| *claimed |= bits);
@@ -1030,7 +1085,7 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
         .enumerate()
         .map(|(index, (mask, claimed))| (index as u32, mask & !claimed))
         .filter(|(_, left)| *left != 0)
-        .collect::<BTreeMap<_, _>>();
+        .collect::<Probes>();
     if !unclaimed.is_empty() {
         // Whether this counts as coverage turns on whether it was produced by
         // something that passed, which is the same rule every test record
@@ -1157,6 +1212,16 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn probes_are_in_order_and_each_once() {
+        let mut probes = Probes::from_iter([(5, 1), (2, 1), (5, 2)]);
+        assert_eq!(probes[..], [(2, 1), (5, 2)]);
+        probes.merge([(5, 1), (9, 4), (2, 1), (5, 4)]);
+        assert_eq!(probes[..], [(2, 1), (5, 7), (9, 4)]);
+        probes.merge([(10, 1)]);
+        assert_eq!(Vec::from_iter(probes.keys()), [&2, &5, &9, &10]);
+    }
+
+    #[test]
     fn vectors_are_given_their_decisions_place_in_the_manifest() {
         let vector = |decision| PackedVector { decision, key: 5 };
         let mut evidence = OwnedEvidence {
@@ -1188,7 +1253,7 @@ mod tests {
         };
         let probes = BTreeMap::from([probe(1, "s.b"), probe(2, "s.a"), probe(3, "s.b")]);
         let evidence = OwnedTestEvidence {
-            probes: BTreeMap::from([(1, 2), (2, 2), (3, 2)]),
+            probes: Probes::from_iter([(1, 2), (2, 2), (3, 2)]),
             vectors: vec![PackedVector {
                 decision: 7,
                 key: 5,
@@ -1250,7 +1315,7 @@ mod tests {
             global: vec![0, 0, 0, 2, 2],
             tests: vec![OwnedTestEvidence {
                 duration_ms: None,
-                probes: BTreeMap::from([(3, 2)]),
+                probes: Probes::from_iter([(3, 2)]),
                 ..Default::default()
             }],
             widths: vec![2],
@@ -1258,7 +1323,7 @@ mod tests {
         };
         read_ends(&mut evidence, &probes);
         assert_eq!(evidence.global, [0, 2, 2, 0, 0]);
-        assert_eq!(evidence.tests[0].probes, BTreeMap::from([(2, 2)]));
+        assert_eq!(evidence.tests[0].probes, Probes::from_iter([(2, 2)]));
         assert_eq!(
             evidence.tests[0].vectors,
             [PackedVector {
@@ -1651,7 +1716,7 @@ mod tests {
                     runner: String::new(),
                     tags: Vec::new(),
                     unattributed: false,
-                    probes: BTreeMap::from([(0, 1)]),
+                    probes: Probes::from_iter([(0, 1)]),
                     vectors: Vec::new(),
                 },
                 OwnedTestEvidence {
@@ -1662,14 +1727,14 @@ mod tests {
                     runner: String::new(),
                     tags: Vec::new(),
                     unattributed: true,
-                    probes: BTreeMap::from([(0, 1), (1, 1)]),
+                    probes: Probes::from_iter([(0, 1), (1, 1)]),
                     vectors: Vec::new(),
                 },
                 OwnedTestEvidence {
                     duration_ms: None,
                     name: "p#<class setup>".into(),
                     status: "passed".into(),
-                    probes: BTreeMap::from([(0, 1)]),
+                    probes: Probes::from_iter([(0, 1)]),
                     ..OwnedTestEvidence::default()
                 },
             ],
@@ -1790,12 +1855,12 @@ mod tests {
     /// be missing. One that reached something first has it.
     #[test]
     fn a_skipped_test_has_a_phase_where_it_reached_something() {
-        let probes = BTreeMap::from([(3, 1)]);
+        let probes = Probes::from_iter([(3, 1)]);
         let vector = PackedVector {
             decision: 0,
             key: 5,
         };
-        let phases = |status: &str, probes: BTreeMap<u32, u32>, vectors: Vec<PackedVector>| {
+        let phases = |status: &str, probes: Probes, vectors: Vec<PackedVector>| {
             let test = OwnedTestEvidence {
                 name: "TestLater".into(),
                 package: "p".into(),
@@ -1843,10 +1908,10 @@ mod tests {
             assert_eq!(result.phases.len(), result.runtime.len());
             result.phases.len()
         };
-        assert_eq!(phases("skipped", BTreeMap::new(), Vec::new()), 0);
+        assert_eq!(phases("skipped", Probes::default(), Vec::new()), 0);
         assert_eq!(phases("skipped", probes, Vec::new()), 1);
-        assert_eq!(phases("skipped", BTreeMap::new(), vec![vector]), 1);
-        assert_eq!(phases("passed", BTreeMap::new(), Vec::new()), 1);
+        assert_eq!(phases("skipped", Probes::default(), vec![vector]), 1);
+        assert_eq!(phases("passed", Probes::default(), Vec::new()), 1);
     }
 
     #[test]
@@ -1881,7 +1946,7 @@ mod tests {
                 duration_ms: None,
                 name: "TestA".into(),
                 status: "passed".into(),
-                probes: BTreeMap::from([(1, 1)]),
+                probes: Probes::from_iter([(1, 1)]),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1951,7 +2016,7 @@ mod tests {
             name: "TestLRU".into(),
             package: package.into(),
             status: "passed".into(),
-            probes: BTreeMap::from([(probe, 2)]),
+            probes: Probes::from_iter([(probe, 2)]),
             ..Default::default()
         };
         let evidence = OwnedEvidence {

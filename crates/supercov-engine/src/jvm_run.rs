@@ -3750,7 +3750,7 @@ fn add_values(
     let mut by_name = BTreeMap::<&str, BTreeMap<u64, u32>>::new();
     for test in evidence.tests.iter().filter(|test| !test.unattributed) {
         let values = by_name.entry(test.name.as_str()).or_default();
-        for (probe, bits) in &test.probes {
+        for (probe, bits) in test.probes.iter() {
             if sites.contains_key(&u64::from(*probe)) {
                 *values.entry(u64::from(*probe)).or_default() |= *bits;
             }
@@ -4703,7 +4703,7 @@ mod tests {
         assert_eq!(merged.status, "setup:failed");
         assert_eq!(
             merged.probes,
-            BTreeMap::from([(1, 3), (2, 1), (3, 1)]),
+            crate::owned_evidence::Probes::from_iter([(1, 3), (2, 1), (3, 1)]),
             "{merged:?}"
         );
         // The first and the last saw the same one.
