@@ -1,1 +1,1 @@
-- Python: tests spend less time in probes, most of all in code that runs many times. In a function, a probe first looks up whether the current test has been there, and only then stores.
+- Python: tests spend less time in probes, most of all in loops. A function with several probes takes its test's record once, and a probe in a loop first looks up whether the current test has been there.

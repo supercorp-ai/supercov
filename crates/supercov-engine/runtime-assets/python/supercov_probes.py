@@ -82,9 +82,11 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 17
+PROBE_VERSION = 18
 # What a function's locals are called, after the name its slot is fetched by:
-# the list of which slot each byte was last stored into, and that slot's mark.
+# the slot, the list of which slot each byte was last stored into, and the
+# slot's mark there.
+OWN = "_own"
 LAST = "_last"
 MARK = "_mark"
 # A context's hit array is a slot file mapped into memory. Its first bytes
@@ -105,7 +107,14 @@ class _NothingNew:
 
 
 class _InactiveHits:
-    seen = (_NothingNew(), None)
+    @property
+    def own(self):
+        return self
+
+    @property
+    def seen(self):
+        return _NothingNew(), None, self
+
 
     def __setitem__(self, index, value):
         pass
