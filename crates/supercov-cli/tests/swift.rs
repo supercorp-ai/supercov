@@ -119,6 +119,83 @@ fn a_swift_program_s_run_counts_as_a_whole() {
     again.succeeds();
 }
 
+/// Where nothing changed since a run that ended well, its tests are started
+/// again without SwiftPM: with what they say and cover the same. SwiftPM has
+/// its own way with everything else.
+#[test]
+fn unchanged_swift_tests_are_started_again() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-again",
+        &[
+            (
+                "Package.swift",
+                &MANIFEST.replace(
+                    ".executableTarget(name: \"checks\", dependencies: [\"Shop\"])",
+                    ".testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])",
+                ),
+            ),
+            (
+                "Tests/ShopTests/PriceTests.swift",
+                "import Foundation\nimport Testing\nimport XCTest\n@testable import Shop\n\nfinal class PriceTests: XCTestCase {\n    func testDoubles() {\n        print(\"said by XCTest\")\n        XCTAssertEqual(double(2), 4)\n    }\n}\n\n@Test func nothingStaysNothing() {\n    FileHandle.standardError.write(Data(\"said by Swift Testing\\n\".utf8))\n    let there = ProcessInfo.processInfo.environment[\"SHOP_FILE\"].flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }\n    #expect(double(0) == (there == nil ? 0 : 1))\n}\n",
+            ),
+        ],
+    );
+    std::fs::remove_file(project.root.join("Sources/checks/main.swift")).unwrap();
+    let there = project.root.join(".supercov/there").display().to_string();
+    let run = |command: &[&str]| {
+        let command = [&["--", "swift", "test"], command].concat();
+        let ran = project.supercov_with(&command, &[("SHOP_FILE", &there)]);
+        let is_built = ran.stderr().contains("Build complete!");
+        (ran, is_built)
+    };
+    let covers = || {
+        let said = summary(&project);
+        contains_all(&said, &["Lines      100.00%", "Branches   100.00% (2/2)"]);
+    };
+    run(&[]).0.succeeds();
+    covers();
+    let (ran, is_built) = run(&[]);
+    assert!(!is_built, "{}", all(&ran));
+    contains_all(
+        &ran.succeeds(),
+        &["said by XCTest", "said by Swift Testing"],
+    );
+    contains_all(&ran.stderr(), &["Swift coverage: 2 test(s)"]);
+    covers();
+    // One that fails then is SwiftPM's again, until all is well.
+    std::fs::write(&there, "1").unwrap();
+    let (ran, is_built) = run(&[]);
+    assert!(!is_built, "{}", all(&ran));
+    ran.exits(1);
+    let (ran, is_built) = run(&[]);
+    assert!(is_built, "{}", all(&ran));
+    ran.exits(1);
+    std::fs::remove_file(&there).unwrap();
+    for (command, is) in [
+        (&[][..], true),
+        (&[], false),
+        (&["--filter", "PriceTests"], true),
+        (&["--filter", "PriceTests"], true),
+        (&[], true),
+        (&[], false),
+    ] {
+        let (ran, is_built) = run(command);
+        assert_eq!(is_built, is, "{command:?}: {}", all(&ran));
+        ran.succeeds();
+    }
+    // An edit is built once.
+    project.edit("Sources/Shop/Price.swift", "n * 2", "2 * n");
+    for is in [true, false] {
+        let (ran, is_built) = run(&[]);
+        assert_eq!(is_built, is, "{}", all(&ran));
+        ran.succeeds();
+        covers();
+    }
+}
+
 /// Two runs become one of what either reached, which is up to date for as
 /// long as the code is.
 #[test]
