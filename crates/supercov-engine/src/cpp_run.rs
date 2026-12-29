@@ -21,7 +21,7 @@ use crate::cpp_manifest::{Measured, compiled, measure};
 use crate::cpp_mutants::{BuiltMutants, of_the_build};
 use crate::cpp_project::{
     CppFiles, DROPPED, Dropped, State, cpp_integrity_inputs, discover_cpp_files,
-    prepare_cpp_project,
+    prepare_cpp_project, read_and_plan,
 };
 use crate::cpp_strong::Again;
 use crate::fault_fs as fs;
@@ -408,8 +408,16 @@ impl InCopy<'_> {
             linked: &[],
             kept: &kept,
         };
-        let (workspace, replaced) =
-            replace_workspace_with_times(root, lock, &reused, &left, asked).map_err(said)?;
+        // Neither the compilers there are nor what is in the sources waits for
+        // the copy, only for where Supercov keeps things.
+        crate::workspace::ensure_container(root).map_err(said)?;
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        let plan = || read_and_plan(root, &files.sources, self.mutates, Some(&state)).ok();
+        let ((made, ahead), copied) = crate::threads::both(
+            || crate::threads::both(|| make_tools(&state, self.program, &paths), plan),
+            || replace_workspace_with_times(root, lock, &reused, &left, asked).map_err(said),
+        );
+        let (workspace, replaced) = copied?;
         for (link, to) in links {
             // fault-site: cpp-run.links
             let _ = create_link(&to, &workspace.join(link), false);
@@ -423,12 +431,9 @@ impl InCopy<'_> {
         remove_scratch_tree_deferred(root, &evidence).map_err(said)?;
         // fault-site: cpp-run.evidence
         fs::create_dir_all(&evidence).map_err(said)?;
-        let paths = std::env::var_os("PATH").unwrap_or_default();
-        let (made, project) = crate::threads::both(
-            || make_tools(&state, self.program, &paths),
-            || prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates),
-        );
-        let mut project = project?;
+        let roots = roots.as_ref();
+        let mut project =
+            prepare_cpp_project(&workspace, &state, files, roots, self.mutates, ahead)?;
         name_the_copy(root, &workspace, &committed, &reused);
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
@@ -578,7 +583,7 @@ impl InCopy<'_> {
         } else {
             BuiltMutants::default()
         };
-        let measured = measure(&mut project, &compiled, &dropped, &ran, roots.as_ref())?;
+        let measured = measure(&mut project, &compiled, &dropped, &ran, roots)?;
         if measured.files == 0 {
             return Err(
                 "the command compiled none of the source files Supercov measures, so there is nothing to report; if it runs programs that were built before, have it build them; no run was published"
