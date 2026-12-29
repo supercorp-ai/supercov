@@ -763,13 +763,28 @@ pub(crate) fn read_and_plan(
     names: &[String],
     mutates: bool,
     known: Option<&State>,
-) -> Result<Vec<(Vec<u8>, CppFile)>, String> {
+) -> Result<Planned, String> {
+    read_all(root, names).map(|sources| plan_all(names, sources, mutates, known))
+}
+
+/// Each source's text, and what there is in it.
+pub(crate) type Planned = Vec<(Vec<u8>, CppFile)>;
+
+fn read_all(root: &Path, names: &[String]) -> Result<Vec<Vec<u8>>, String> {
     let read = |file: &String| {
         // fault-site: cpp-project.prepare.read
         fs::read(root.join(file)).map_err(|error| format!("{file}: {error}"))
     };
     let sources = crate::threads::parallel_map(names, read);
-    let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
+    sources.into_iter().collect()
+}
+
+fn plan_all(
+    names: &[String],
+    sources: Vec<Vec<u8>>,
+    mutates: bool,
+    known: Option<&State>,
+) -> Planned {
     let mut macros = Macros::default();
     sources.iter().for_each(|source| macros.collect(source));
     let known = known.filter(|_| !mutates);
@@ -791,17 +806,20 @@ pub(crate) fn read_and_plan(
         let of = format!("{build} {macros:x?} {cpp} {}", digest(source));
         state.known(file, of, plan)
     });
-    Ok(sources.into_iter().zip(planned).collect())
+    sources.into_iter().zip(planned).collect()
 }
 
 /// `workspace`'s sources, those of `files`, each read and given its probes,
 /// and its switches where it `mutates`; the state of the copy is in `state`.
+/// `ahead` is [`read_and_plan`] of the project the copy is of, and holds
+/// where the sources are the same.
 pub(crate) fn prepare_cpp_project(
     workspace: &Path,
     state: &State,
     mut files: CppFiles,
     roots: Option<&ExplicitSourceRoots>,
     mutates: bool,
+    ahead: Option<Planned>,
 ) -> Result<PreparedCppProject, String> {
     if let Some(roots) = roots {
         roots.narrow(&mut files.sources, &mut files.excluded, String::as_str);
@@ -813,7 +831,12 @@ pub(crate) fn prepare_cpp_project(
                 .into(),
         );
     }
-    let planned = read_and_plan(workspace, &files.sources, mutates, Some(state))?;
+    let sources = read_all(workspace, &files.sources)?;
+    let ahead = ahead.filter(|ahead| ahead.iter().map(|(source, _)| source).eq(&sources));
+    let planned = match ahead {
+        Some(planned) => planned,
+        None => plan_all(&files.sources, sources, mutates, Some(state)),
+    };
     let (sources, planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let texts = files.sources.iter().zip(sources.iter().map(Vec::as_slice));
     let texts = texts.collect::<Vec<_>>();
@@ -1183,7 +1206,7 @@ mod tests {
                 }
             }
             let files = discover_cpp_files(&root, false).unwrap();
-            let done = prepare_cpp_project(&work, &state, files, None, false);
+            let done = prepare_cpp_project(&work, &state, files, None, false, None);
             let plans = [
                 state.plan("src/a.c").is_some(),
                 state.plan("none").is_some(),
@@ -1214,6 +1237,27 @@ mod tests {
         }
         let at = root.join("none");
         assert!(replace(&at, b"").unwrap_err().contains("none"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_was_planned_of_the_project_holds_for_a_copy_with_the_same_sources() {
+        let root = project("ahead", &[("a.c", "int f(int a) { return a; }\n")]);
+        let names = ["a.c".to_owned()];
+        let mut ahead = read_and_plan(&root, &names, false, None).unwrap();
+        ahead[0].1.taken += 7;
+        let taken = ahead[0].1.taken;
+        let of_a_copy = |source: &str, ahead: &Planned| {
+            let copy = project("ahead-copy", &[("work/a.c", source)]);
+            let files = discover_cpp_files(&root, false).unwrap();
+            let (work, state) = (copy.join("work"), State(copy.join("state")));
+            let ahead = Some(ahead.clone());
+            let prepared = prepare_cpp_project(&work, &state, files, None, false, ahead);
+            std::fs::remove_dir_all(copy).unwrap();
+            prepared.unwrap().planned[0].2.taken
+        };
+        assert_eq!(of_a_copy("int f(int a) { return a; }\n", &ahead), taken);
+        assert_eq!(of_a_copy("int f(int b) { return b; }\n", &ahead), taken - 7);
         std::fs::remove_dir_all(root).unwrap();
     }
 

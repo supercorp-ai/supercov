@@ -571,9 +571,11 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
         "fs.open#integrity.digest-paths",
         "fs.read_dir#workspace.recover-cached-workspace",
         "fs.create_dir_all#workspace.walk.create-dir-all",
+        "fs.create_dir_all#workspace.ensure-container",
         "fs.symlink_metadata#cpp-run.forget-evidence",
         "fs.create_dir_all#cpp-run.evidence",
-        "fs.read#cpp-project.prepare.read",
+        // The first is of the project's own, which the copy's stand in for.
+        "fs.read#cpp-project.prepare.read@2",
         "fs.create_dir_all#cpp-compiler.make-tools",
         // What is in the copy before the command runs, and after it.
         "fs.read_dir#workspace.walk-output-files.read-dir",

@@ -1666,7 +1666,7 @@ mod stand_ins {
                 std::fs::copy(root.join(file), root.join("ws").join(file)).unwrap();
             }
             let state = State(root.join("state"));
-            prepare_cpp_project(&root.join("ws"), &state, files, None, false).unwrap();
+            prepare_cpp_project(&root.join("ws"), &state, files, None, false, None).unwrap();
             let compiler = root.join("compiler");
             let script = format!(
                 "#!/bin/sh\nR='{}'\nn=$(($(cat $R/n 2>/dev/null || echo 0) + 1))\necho $n > $R/n\n\
