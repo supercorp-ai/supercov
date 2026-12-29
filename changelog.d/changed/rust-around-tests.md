@@ -1,0 +1,1 @@
+- Rust: less time goes on work around the tests. Supercov reads only the parts of its evidence files that tests wrote, no longer waits for the disk to take evidence it is about to discard, and verifies the last build while the compiler and Cargo report their versions.
