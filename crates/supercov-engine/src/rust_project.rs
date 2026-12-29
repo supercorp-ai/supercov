@@ -213,21 +213,17 @@ impl CargoMetadata {
         if self.workspace_root != *root {
             return None;
         }
-        let mut paths = vec![&mut self.workspace_root];
-        for package in &mut self.packages {
-            paths.push(&mut package.manifest_path);
-            paths.extend(
-                package
-                    .targets
-                    .iter_mut()
-                    .map(|target| &mut target.src_path),
-            );
-        }
-        for path in paths {
+        let move_path = |path: &mut PathBuf| {
             if let Ok(relative) = path.strip_prefix(root) {
                 *path = workspace.join(relative);
             }
-        }
+        };
+        move_path(&mut self.workspace_root);
+        self.packages.iter_mut().for_each(|package| {
+            move_path(&mut package.manifest_path);
+            let targets = package.targets.iter_mut();
+            targets.for_each(|target| move_path(&mut target.src_path));
+        });
         Some(self)
     }
 }
@@ -2789,7 +2785,8 @@ fn integration_choice() {
             ),
             ("src/a.rs", "mod a_child;\n"),
             ("src/a/a_child.rs", ""),
-            ("src/b/mod.rs", ""),
+            // It may name a file by its text, and has no item.
+            ("src/b/mod.rs", "// a mod\n"),
             ("src/other/c_impl.rs", ""),
             ("src/inline/deep.rs", ""),
             ("src/inline/e.rs", ""),
