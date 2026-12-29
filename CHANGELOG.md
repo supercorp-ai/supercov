@@ -1,5 +1,27 @@
 # Changelog
 
+## 5.4.1
+
+**Added**
+
+- **Gradle: a plugin from the Gradle Plugin Portal.** Add `plugins { id("com.supercov") version "5.+" }` to `settings.gradle.kts` and run `./gradlew supercovTest`. Nothing else has to be installed.
+
+**Changed**
+
+- **Swift: a repeated `swift test` starts sooner.** Where nothing changed since a run that passed, Supercov starts the same test processes again without SwiftPM, which compiles the manifest and looks through the build each time. SwiftPM still runs after an edit, after a failure, with options that choose tests, and for packages with build plugins or manifests that read other files. Supercov also no longer starts the compiler on every run to learn which Swift it is.
+- **Swift: the first run in a project is 3 to 4 seconds shorter** where nothing on the machine has used Swift's own parser before, as on most CI machines: 10.9 seconds instead of 14.4 for Rainbow. After an edit, only the files it may have changed something for are read again.
+- **Go: code compiles faster under Supercov, which shortens every run after an edit.** Places that are always reached together, such as a function and its first statement, are recorded once instead of once each. On cobra the compiler's extra time is less than half of what it was, and what a run reports is the same.
+- **C and C++: runs add less to the tests' own time.** Where nothing changed since the last run, yaml-cpp's whole command takes 0.85 seconds instead of 0.95, and its tests alone 0.68. The sources are now also planned while the project is copied, and the results of many tests are read in two thirds of the time.
+- **Java, Kotlin, C# and Dart: results are read faster after the tests.** On jsoup, reading and saving them takes half the time.
+- **C#: a project that writes a file in every build is compiled again only when the file's text differs.** MediatR writes one, for example.
+- **Python: tests take less time.** What each test ran is stored with less work, and a run reuses what the last one's interpreters made of Supercov's own files. First runs read the project's files on every core.
+- **Rust: a run after an edit prepares its copy in about a fifth less time.** Cargo and the compilers are asked at the same time, and only files that can name another file are read for modules.
+
+**Fixed**
+
+- **Mutation testing no longer leaves test programs running** when Supercov itself is killed, or when a test program goes on by itself after its command ended. A mutant that loops forever could keep a processor core busy until it was stopped by hand.
+- **Rust: a project without a `Cargo.lock` keeps the versions its last run used**, as it does under plain Cargo. After every edit, Supercov had Cargo ask the registry for each dependency again, which took 0.2 seconds for the `url` crate and could pick another version.
+
 ## 5.4.0
 
 **Added**

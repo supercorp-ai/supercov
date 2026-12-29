@@ -1,1 +1,0 @@
-- C# projects that write a file in every build, such as one with the build date, are compiled again only when its text differs. MediatR, for example, writes one.
