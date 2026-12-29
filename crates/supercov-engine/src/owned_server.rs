@@ -128,14 +128,11 @@ fn credit(
             if let Some(total) = global.get_mut(index) {
                 *total |= mask;
             }
-            if let Some(owner) = owner {
-                *by_test
-                    .entry(owner)
-                    .or_default()
-                    .probes
-                    .entry(index as u32)
-                    .or_default() |= mask;
-            }
+        }
+        if let Some(owner) = owner.filter(|_| !window.probes.is_empty()) {
+            let reached = window.probes.chunks_exact(2);
+            let reached = reached.map(|pair| (pair[0] as u32, pair[1] as u32));
+            by_test.entry(owner).or_default().probes.merge(reached);
         }
         for pair in window.vectors.chunks_exact(2) {
             let (decision, key) = (pair[0] as u32, pair[1]);

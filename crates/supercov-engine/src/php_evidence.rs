@@ -494,7 +494,7 @@ fn assemble(
                 runner: runner.to_owned(),
                 tags: record.groups,
                 unattributed: false,
-                probes: record.reached.probes,
+                probes: record.reached.probes.into_iter().collect(),
                 vectors: vectors
                     .map(|(decision, key)| PackedVector { decision, key })
                     .collect(),

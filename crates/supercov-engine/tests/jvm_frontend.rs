@@ -861,12 +861,12 @@ public class Driver {
     for (name, from) in [("test 0", 0), ("test 4321", 4321), ("test 9999", 5000)] {
         let expected = (0..1000)
             .map(|probe| (3 + from + probe * 20, 2))
-            .collect::<std::collections::BTreeMap<u32, u32>>();
+            .collect::<supercov_engine::owned_evidence::Probes>();
         assert_eq!(test(name).probes, expected, "{name}");
     }
     let setup = test("Suite#<class setup>");
     for probe in 29_000..29_003 {
-        assert_eq!(setup.probes[&probe], 6, "{:?}", setup.probes);
+        assert!(setup.probes.contains(&(probe, 6)), "{:?}", setup.probes);
     }
     assert_eq!(setup.vectors.len(), 2, "{:?}", setup.vectors);
     std::fs::remove_dir_all(root).ok();

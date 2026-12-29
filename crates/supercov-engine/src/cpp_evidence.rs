@@ -1044,10 +1044,10 @@ fn written(
     let proven = reached
         .clone()
         .filter_map(|number| measured.proven.get(number));
-    // A map is made fastest of what is in order.
-    let mut proven = proven.flatten().copied().collect::<Vec<_>>();
-    proven.sort_unstable();
-    let probes = proven.into_iter().map(|probe| (probe, ARM_TAKEN)).collect();
+    let mut probes = crate::hits::Marks::new(measured.probes.len());
+    proven.flatten().for_each(|probe| probes.mark(*probe));
+    let probes = probes.ordered().into_iter();
+    let probes = probes.map(|probe| (probe, ARM_TAKEN)).collect();
     let ways = reached.filter_map(|number| measured.ways.get(number));
     let vectors = ways.map(|&(decision, key)| PackedVector { decision, key });
     let vectors = vectors.collect();
@@ -1115,12 +1115,18 @@ mod tests {
 
     /// Each number proves a probe of the same number.
     fn measured() -> Measured {
+        let probe = |id: u64| crate::go_instrumenter::GoProbe {
+            id,
+            target: crate::go_instrumenter::GoProbeTarget::Statement { id: id.to_string() },
+            at: 0,
+            by: Vec::new(),
+        };
         Measured {
             manifest: serde_json::from_value(
                 serde_json::json!({"decisions": [], "points": [], "branches": [], "scope": null}),
             )
             .unwrap(),
-            probes: BTreeMap::new(),
+            probes: (0..64).map(|id| (id, probe(id))).collect(),
             widths: Vec::new(),
             proven: (0..64).map(|number| (number, vec![number])).collect(),
             ways: crate::interned::FastMap::default(),

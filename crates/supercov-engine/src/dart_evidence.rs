@@ -533,7 +533,7 @@ fn assemble(
                 runner,
                 tags: record.tags,
                 unattributed: false,
-                probes: record.reached.0,
+                probes: record.reached.0.into_iter().collect(),
                 vectors: Vec::new(),
             };
             (test, outcome)

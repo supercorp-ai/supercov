@@ -404,7 +404,7 @@ impl Recorded {
             probes
                 .flatten()
                 .map(|number| (*number, 1))
-                .collect::<BTreeMap<_, _>>()
+                .collect::<crate::owned_evidence::Probes>()
         };
         let runner = self
             .tests
