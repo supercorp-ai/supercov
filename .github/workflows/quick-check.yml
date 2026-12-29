@@ -77,9 +77,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       # What the JVM tests' Maven and Gradle builds fetch, from main's cache.
       - uses: ./.github/actions/jvm-dependencies
         with:

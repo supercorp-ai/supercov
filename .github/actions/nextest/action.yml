@@ -1,0 +1,22 @@
+name: cargo-nextest
+description: >
+  cargo-nextest, also where the usual download cannot be made. On Windows the
+  system's own TLS asks the certificate's issuer whether it was revoked, and
+  gives up when that server does not answer. Node downloads the same release
+  then, and its pinned digest says that it is the same.
+inputs:
+  fallback:
+    description: Take the second way from the start, to test it.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - if: inputs.fallback != 'true'
+      id: usual
+      continue-on-error: true
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest@0.9.140
+    - if: inputs.fallback == 'true' || steps.usual.outcome == 'failure'
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/download.mjs"

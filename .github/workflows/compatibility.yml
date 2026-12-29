@@ -284,9 +284,7 @@ jobs:
           step: restore
       # `npm run test:platform` under nextest: the test binaries side by side,
       # where `cargo test` ran them one after another.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       # The affected tests and every test of a file the change touched, as
       # in CI's check job.
       - if: env.AFFECTED == 'true'
@@ -618,9 +616,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # One of the nextest releases the gate runs under; it fetches the other,
       # 0.9.148, itself. Any release from 0.9.138 is accepted.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       - uses: ./.github/actions/npm-ci
       # Built in a step of its own: with no Rust cache yet for this platform
       # (a pull request's first run), the build alone took 14 of the test
