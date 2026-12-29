@@ -55,8 +55,25 @@ print("  waited",[(k,latn[k],round(v,3)) for k,v in lat.most_common(8)])
 print("  disk-blocked",[(k,round(v,3)) for k,v in block.most_common(8)])
 P
 tr(){ cd $W; touch cJSON.c; sudo sh -c "echo 0 > $TR/tracing_on; echo > $TR/trace; echo 40000 > $TR/buffer_size_kb; for e in sched_switch sched_wakeup sched_wakeup_new; do echo 1 > $TR/events/sched/\$e/enable; done; echo 1 > $TR/tracing_on"; cmake --build build -j4 >/dev/null 2>&1; sudo sh -c "echo 0 > $TR/tracing_on; cat $TR/trace > $T/trace.txt; chmod 644 $T/trace.txt"; echo "-- $1"; python3 $T/an.py $T/trace.txt; }
-for r in 1 2; do
-rm $L; cp $T/ex.sh $L; tr exec; tr exec
-rm $L; ln -s $R $L; tr supercov; tr supercov
-done
-cp $T/trace.txt $T/sc.trace; grep -c . $T/sc.trace; grep -v "^#" $T/sc.trace | grep "supercov-comp\|clang" | sed -n '400,520p' | cut -c1-190
+cat > $T/st.py <<'P'
+import subprocess,os,sys,time
+def cpu(name):
+    n=0
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                s=open(f"/proc/{p}/stat").read(); c=s[s.index("(")+1:s.rindex(")")]
+                if c.startswith(name): f=s[s.rindex(")")+2:].split(); n+=int(f[11])+int(f[12])
+            except OSError: pass
+    return n/os.sysconf("SC_CLK_TCK")
+for label,cmd in [a.split("=",1) for a in sys.argv[1:]]:
+    a=cpu("provjobd"); t=time.time()
+    for _ in range(100): subprocess.run(cmd.split(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    w=time.time()-t; time.sleep(1.5); print(f"{label:22} {os.path.getsize(cmd.split()[0])/1e6:7.1f} MB  100 starts {w:.2f} s, agent cpu {cpu('provjobd')-a:.2f} s")
+P
+cp $R $T/bin/stripped; strip $T/bin/stripped
+printf 'int main(){return 0;}' > $T/s.c; clang -o $T/small $T/s.c
+for n in 5 20 50; do cp $T/small $T/pad$n; head -c ${n}000000 /dev/urandom >> $T/pad$n; done
+ln -s $R $T/linked; mkdir -p $T/hid && cp $R $T/hid/supercov
+python3 $T/st.py true=/usr/bin/true small=$T/small pad5=$T/pad5 pad20=$T/pad20 pad50=$T/pad50 "supercov=$R --version" "link=$T/linked --version" "stripped=$T/bin/stripped --version" "clang=/usr/bin/clang --version"
+ls -l $(readlink -f /usr/bin/clang); ps aux | grep -i prov | head -3 | cut -c1-150
