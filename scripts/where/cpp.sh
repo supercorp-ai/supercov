@@ -8,17 +8,14 @@ for i in 1 2 3 4 5 6; do for v in plain native sc; do cd $T/$v; echo "/* $i */" 
 W=$(ls -d $T/sc/.supercov/workspaces/workspace/sc); 
 mk(){ for i in 1 2 3 4 5; do for v in $1; do D=$T/$v; [ $v = sc ] && D=$W; cd $D; touch cJSON.c; /usr/bin/time -f "$2 $v wall %e user %U sys %S vol %w invol %c in %I out %O maj %F" cmake --build build -j4 >/dev/null 2>$T/t; tail -1 $T/t; done; done; }
 mk "native sc" disk
-sudo mount -o remount,noatime / 2>/dev/null
-echo "== env"; cd $W; env | grep -i supercov; cat build/tests/CMakeFiles/parse_number.dir/link.txt; cat $T/native/build/tests/CMakeFiles/parse_number.dir/link.txt
-echo "== slow calls"
-for v in native sc; do D=$T/$v; [ $v = sc ] && D=$W; cd $D; touch cJSON.c; strace -f -T -s 120 -e signal=none -e 'trace=!wait4,waitid,read,futex,poll,vfork,ppoll,pselect6' -o $T/$v.sl cmake --build build -j4 >/dev/null 2>&1; echo "-- $v"; python3 - $T/$v.sl <<'P'
-import re,sys,collections
-c=collections.Counter();n=collections.Counter();big=[]
-for l in open(sys.argv[1],errors="replace"):
-    m=re.match(r"\d+ +(?:<\.\.\. )?(\w+).*<([\d.]+)>$",l.strip())
-    if m: c[m[1]]+=float(m[2]); n[m[1]]+=1; big.append((float(m[2]),l.strip()[:170]))
-print([(k,n[k],round(v,3)) for k,v in c.most_common(14)])
-for b in sorted(big,reverse=True)[:12]: print("  ",b)
-P
+L=$(ls $T/sc/.supercov/workspaces/workspace/.sc.cpp/tools/supercov-compiler); R=$(readlink $L)
+echo "== sizes"; ls -l $W/build/tests/CMakeFiles/parse_number.dir/ $T/native/build/tests/CMakeFiles/parse_number.dir/ | grep "\.o"
+printf '#!/bin/sh\nexec "$@" -w\n' > $T/ex.sh; printf '#!/bin/sh\n"$@" -w 2>/tmp/x.$$\nr=$?\nrm /tmp/x.$$\nexit $r\n' > $T/wait.sh; chmod +x $T/*.sh
+for r in 1 2; do
+rm $L; cp $T/ex.sh $L; echo "== exec"; mk sc exec
+cd $W; touch tests/parse_number.c; cmake --build build --target parse_number 2>&1 | tail -3
+rm $L; cp $T/wait.sh $L; echo "== wait"; mk sc wait
+rm $L; ln -s $R $L; echo "== supercov"; mk sc supercov
+echo "== native again"; mk native native; mk plain plain
 done
-echo "== without the launcher"; cd $W; grep -rl supercov-compiler build --include=build.make | xargs sed -i 's#[^ ]*/tools/supercov-compiler ##'; mk sc nolauncher
+echo "== perf"; cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list; lscpu | grep -i "model name\|thread\|cache"
