@@ -1,0 +1,1 @@
+- A Rust run no longer fails with `invalid Rust probe header`, losing its coverage, when a test kills a program just as it starts. A process that ended before it could record anything counts as one that recorded nothing.

@@ -306,13 +306,19 @@ struct RegionHeader {
 }
 
 /// A region's header, checked against this instrumentation: its token, the
-/// size of every table and each crate's stamp.
+/// size of every table and each crate's stamp. `None` where its process was
+/// killed before the header was finished, as a test that starts programs and
+/// kills them does: a probe records nothing until then.
 fn region_header(
     bytes: &[u8],
     token: &str,
     layout: &crate::rust_instrumenter::RustProbeLayout,
-) -> Result<RegionHeader, RustProbeReadError> {
+) -> Result<Option<RegionHeader>, RustProbeReadError> {
     const HEADER: usize = REGION_HEADER;
+    // Made, and not given its size yet.
+    if bytes.is_empty() {
+        return Ok(None);
+    }
     let header = bytes
         .get(..HEADER)
         .ok_or(RustProbeReadError::InvalidHeader)?;
@@ -323,18 +329,32 @@ fn region_header(
                 .expect("four bytes of the header"),
         )
     };
+    // The magic number is the last the runtime writes of the header. Before
+    // it, each field is there or still zero, and nothing is recorded.
+    let unfinished = header[..8] == [0; 8];
+    let is = |wrote: u32, expected: usize| wrote as usize == expected || unfinished && wrote == 0;
     // The token, Supercov's own hex, fits the header's sixteen bytes for it.
-    if header[..8] != *REGION_MAGIC
-        || u32_at(8) != REGION_VERSION
-        || u32_at(12) as usize != HEADER
-        || u32_at(16) as usize != layout.hits.len()
-        || u32_at(20) as usize != layout.assertions.len()
-        || u32_at(24) as usize != layout.decisions.len()
-        || u32_at(72) as usize != layout.cfgs.len()
-        || u32_at(76) as usize != layout.stamps.len()
-        || header[56..56 + token.len()] != *token.as_bytes()
+    let mut named = header[56..].iter().zip(token.as_bytes());
+    if !unfinished && header[..8] != *REGION_MAGIC
+        || !is(u32_at(8), REGION_VERSION as usize)
+        || !is(u32_at(12), HEADER)
+        || !is(u32_at(16), layout.hits.len())
+        || !is(u32_at(20), layout.assertions.len())
+        || !is(u32_at(24), layout.decisions.len())
+        || !is(u32_at(72), layout.cfgs.len())
+        || !is(u32_at(76), layout.stamps.len())
+        || !named.all(|(wrote, expected)| is((*wrote).into(), (*expected).into()))
     {
         return Err(RustProbeReadError::InvalidHeader);
+    }
+    if unfinished {
+        let body = &bytes[HEADER..bytes.len().min(REGION_HEAD)];
+        let recorded = body.iter().any(|byte| *byte != 0);
+        return if recorded {
+            Err(RustProbeReadError::InvalidHeader)
+        } else {
+            Ok(None)
+        };
     }
     let entries_per_decision = u32_at(28) as usize;
     let body_at = u32_at(32) as usize;
@@ -347,14 +367,14 @@ fn region_header(
         .unwrap_or_default()
         .chunks_exact(8)
         .map(|stamp| u64::from_le_bytes(stamp.try_into().expect("eight bytes of a stamp")));
-    Ok(RegionHeader {
+    Ok(Some(RegionHeader {
         entries_per_decision,
         body_at,
         cfgs_at,
         current: stamps
             .zip(&layout.stamps)
             .all(|(wrote, expected)| wrote == 0 || wrote == *expected),
-    })
+    }))
 }
 
 /// The first bytes read of a region's file: its header, and which pages were
@@ -374,7 +394,7 @@ fn marked_parts(
 ) -> Vec<std::ops::Range<usize>> {
     const ENTRY: usize = 32;
     // A header that is not this run's is refused by whoever parses it.
-    let Ok(header) = region_header(head, token, layout) else {
+    let Ok(Some(header)) = region_header(head, token, layout) else {
         return Vec::new();
     };
     let mut parts = Vec::<std::ops::Range<usize>>::new();
@@ -418,15 +438,15 @@ pub fn parse_rust_region<'a>(
                 .expect("eight bytes of a slot"),
         )
     };
-    let RegionHeader {
+    let Some(RegionHeader {
         entries_per_decision,
         body_at,
-        current,
+        current: true,
         ..
-    } = region_header(bytes, token, layout)?;
-    if !current {
+    }) = region_header(bytes, token, layout)?
+    else {
         return Ok(Vec::new());
-    }
+    };
     // Visit only slots that start on marked pages. Tables can start partway
     // through a page, and a decision can span two pages. Round both bounds
     // up so its first byte alone determines which page owns it.
@@ -575,10 +595,9 @@ pub fn parse_rust_region_cfgs(
     token: &str,
     layout: &crate::rust_instrumenter::RustProbeLayout,
 ) -> Result<Vec<u8>, RustProbeReadError> {
-    let RegionHeader {
-        cfgs_at, current, ..
-    } = region_header(bytes, token, layout)?;
-    let gates = bytes.get(cfgs_at..).filter(|_| current).unwrap_or_default();
+    let header = region_header(bytes, token, layout)?.filter(|header| header.current);
+    let gates = header.and_then(|header| bytes.get(header.cfgs_at..));
+    let gates = gates.unwrap_or_default();
     Ok((0..layout.cfgs.len())
         .map(|ordinal| gates.get(ordinal).copied().unwrap_or(0) & 3)
         .collect())
@@ -629,7 +648,8 @@ fn settle_under(
             // fault-site: rust-runtime.settle-under.read-file
             let bytes = fs::read_parts(entry.path(), REGION_HEAD, |head, length| {
                 // The gates and the stamps are all of it this reads.
-                region_header(head, token, layout)
+                let header = region_header(head, token, layout).ok().flatten();
+                header
                     .map(|header| header.cfgs_at..length)
                     .into_iter()
                     .collect()
@@ -2142,6 +2162,82 @@ fn main() {
         bytes
     }
 
+    /// What a process leaves that was killed as it began: a file of no
+    /// length, one of zeros, and a header after each of the runtime's writes
+    /// to it (`initialise`) but the last, which is the magic number.
+    fn unfinished_regions(finished: &[u8]) -> Vec<Vec<u8>> {
+        let mut region = vec![0; finished.len()];
+        let mut left = vec![Vec::new(), region.clone()];
+        let fields = [8, 12, 16, 20, 24, 28, 32, 36, 72, 76].map(|at| at..at + 4);
+        let token = (56..56 + TOKEN.len()).map(|at| at..at + 1);
+        for write in fields.into_iter().chain(token) {
+            region[write.clone()].copy_from_slice(&finished[write]);
+            left.push(region.clone());
+        }
+        left
+    }
+
+    /// Tests start programs and kill them, so a process can end between
+    /// making its region and finishing its header. It recorded nothing yet,
+    /// and what the others of its test recorded is read.
+    #[test]
+    fn a_process_killed_before_its_header_was_written_recorded_nothing() {
+        let mut probes = layout(&["rs:point:a"], &[]);
+        probes.cfgs.push(crate::rust_instrumenter::RustCfgGate {
+            file: "src/lib.rs".into(),
+            predicate: "feature = \"x\"".into(),
+            line: 1,
+            end_line: 2,
+            obligations: vec!["rs:point:a".into()],
+        });
+        let mut finished = empty_region(&probes);
+        finished[28..32].copy_from_slice(&8u32.to_le_bytes());
+        finished[32..36].copy_from_slice(&256u32.to_le_bytes());
+        finished[36..40].copy_from_slice(&4096u32.to_le_bytes());
+        // Its first probe ran, and its gate was built.
+        finished[128] = 1;
+        finished[256..264].copy_from_slice(&(1u64 << 32 | 7).to_le_bytes());
+        finished[264] = 2;
+        for (at, left) in unfinished_regions(&finished).into_iter().enumerate() {
+            let directory = temporary_directory("killed");
+            fs::write(directory.join(format!("{TOKEN}-1.region")), &left).unwrap();
+            fs::write(directory.join(format!("{TOKEN}-2.region")), &finished).unwrap();
+            let read = read_rust_region_directory(&directory, TOKEN, &probes);
+            let read = read.unwrap_or_else(|error| panic!("write {at}: {error}"));
+            let records = read.iter().map(|(_, records)| records.len());
+            assert_eq!(records.collect::<Vec<_>>(), [0, 1], "write {at}");
+            assert_eq!(
+                read_rust_cfg_settlement(&directory, TOKEN, &probes),
+                Ok(vec![2]),
+                "write {at}"
+            );
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// Only what the runtime can leave is taken for a process that recorded
+    /// nothing: without the magic number too, wrong contents are refused.
+    #[test]
+    fn an_unfinished_header_with_something_wrong_in_it_is_refused() {
+        let probes = layout(&["rs:point:a"], &[]);
+        let mut unfinished = empty_region(&probes);
+        unfinished[..8].fill(0);
+        let read = |bytes: &[u8]| parse_rust_region(bytes, None, TOKEN, &probes);
+        assert_eq!(read(&unfinished), Ok(Vec::new()));
+        // A field, the token, and a mark that a probe wrote.
+        for at in [8, 12, 16, 20, 24, 56, 72, 76, 128, 4095] {
+            let mut wrong = unfinished.clone();
+            wrong[at] ^= 0x40;
+            assert_eq!(read(&wrong), Err(RustProbeReadError::InvalidHeader), "{at}");
+        }
+        // A finished header has all of its fields.
+        let mut finished = empty_region(&probes);
+        finished[16..20].fill(0);
+        assert_eq!(read(&finished), Err(RustProbeReadError::InvalidHeader));
+        // A file of zeros too short for a header is none of the runtime's.
+        assert_eq!(read(&[0; 127]), Err(RustProbeReadError::InvalidHeader));
+    }
+
     #[test]
     fn sparse_region_skips_whole_pages_between_recorded_slots() {
         let probes = layout(&["p"; 1600], &["first", "last"]);
@@ -2523,7 +2619,10 @@ fn main() {
         put(&mut header, 24, probes.decisions.len());
         put(&mut header, 72, probes.cfgs.len());
         header[56..56 + TOKEN.len()].copy_from_slice(TOKEN.as_bytes());
-        assert!(region_header(&header, TOKEN, &probes).is_ok());
+        assert!(matches!(
+            region_header(&header, TOKEN, &probes),
+            Ok(Some(_))
+        ));
         let broken = |at: usize, value: usize| {
             let mut bytes = header.clone();
             put(&mut bytes, at, value);
@@ -2562,7 +2661,7 @@ fn main() {
             ));
         }
         // A header cut short anywhere is no header.
-        for cut in 0..header.len().min(76) {
+        for cut in 1..header.len().min(76) {
             assert!(
                 matches!(
                     region_header(&header[..cut], TOKEN, &probes),
