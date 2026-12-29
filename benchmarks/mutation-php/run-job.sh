@@ -50,6 +50,7 @@ case "$project" in
   # Its settings are in an old form that names its sources as a filter.
   termwind) perl -0pi -e 's{<filter>.*</filter>}{<source><include><directory suffix=".php">./src</directory></include></source>}s' phpunit.xml ;;
 esac
+[ "$project" != brick-math ] || export CALCULATOR=Native
 if [ "$tool" = pest ]; then command=(vendor/bin/pest); else command=(vendor/bin/phpunit); fi
 if [ "$project" = php-parser ]; then
   while read -r file; do filter+=(--file "$file"); done < <(find lib -name '*.php' ! -name Php7.php ! -name Php8.php)
