@@ -7,7 +7,7 @@ description: >
 inputs:
   fallback:
     description: Take the second way from the start, to test it.
-    default: "false"
+    default: "true"
 runs:
   using: composite
   steps:
