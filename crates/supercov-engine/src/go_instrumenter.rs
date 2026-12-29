@@ -476,9 +476,9 @@ struct Collector<'a> {
     facts: Option<&'a std::collections::HashMap<usize, SiteFacts>>,
 }
 
-/// The wrapper the condition of a branch needs. A single operand of an `if`
-/// needs none: its arms say which way it went. A loop has no arm for its end,
-/// which `F` records.
+/// The wrapper the condition of a branch needs. A single operand is a loop's,
+/// which has no arm for its end: `F` records it. An `if` of one has no use for
+/// a wrapper, since its arms say which way it went.
 ///
 /// The condition goes in converted, `bool(c)`: a named boolean type (`type
 /// Flag bool`) is not assignable to `bool`, and a condition of one stopped the
@@ -486,16 +486,10 @@ struct Collector<'a> {
 /// conversion changes nothing it decides.
 ///
 /// A decision whose conditions record its ends themselves needs none.
-fn branch_wrapper(
-    alias: &str,
-    arms: &[u64],
-    decision: Observed,
-    loops: bool,
-) -> (String, &'static str) {
+fn branch_wrapper(alias: &str, arms: &[u64], decision: Observed) -> (String, &'static str) {
     let (when_true, when_false) = (arms[0], arms[1]);
     match decision {
         Observed::Ends => (String::new(), ""),
-        Observed::Outcome if !loops => (String::new(), ""),
         Observed::Vector(index) => (
             format!("{alias}.BD({when_true}, {when_false}, {index}, bool("),
             "))",
@@ -830,9 +824,7 @@ impl<'a> Collector<'a> {
         self.enter(body, body.start_byte() + 1, arms[0]);
         let passed_by = self.store(arms[1]);
         match node.child_by_field_name("alternative") {
-            None => match next_probed(node)
-                .filter(|_| in_statement_position(node) && always_leaves(body))
-            {
+            None => match next_probed(node).filter(|_| always_leaves(body)) {
                 Some(next) => self
                     .said_at
                     .entry(next.start_byte())
@@ -1271,7 +1263,7 @@ impl<'a> Collector<'a> {
                         arms = probes;
                     }
                 } else {
-                    let (open, close) = branch_wrapper(&alias, &probes, decision, false);
+                    let (open, close) = branch_wrapper(&alias, &probes, decision);
                     self.edit(condition.start_byte(), 5, open);
                     self.edit(condition.end_byte(), 5, close.to_owned());
                 }
@@ -1292,7 +1284,7 @@ impl<'a> Collector<'a> {
                                 let body = field(node, "body");
                                 self.enter(body, body.start_byte() + 1, probes[0]);
                             }
-                            let (open, close) = branch_wrapper(&alias, &probes, decision, true);
+                            let (open, close) = branch_wrapper(&alias, &probes, decision);
                             self.edit(condition.start_byte(), 5, open);
                             self.edit(condition.end_byte(), 5, close.to_owned());
                         }
@@ -3615,6 +3607,10 @@ func classify(a int, b bool) string {
             ("c, d := (a), !b", true),
             ("c := a / b", false),
             ("c := *a", false),
+            ("c := -g()", false),
+            ("c := a == T{}", false),
+            // A block has no probe of its own to say it.
+            ("c := 1\n\t{\n\t\tg()\n\t}", false),
             ("c := <-a", false),
             ("c := a.b", false),
             ("c := a == b", false),

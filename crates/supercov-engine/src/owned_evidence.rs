@@ -309,9 +309,8 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
             .get(by as usize)
             .is_some_and(|hit| *hit != 0)
         {
-            for probe in also {
-                evidence.global[probe as usize] = ARM_TAKEN;
-            }
+            also.iter()
+                .for_each(|probe| evidence.global[*probe as usize] = ARM_TAKEN);
         }
     }
     for probe in 0..evidence.global.len() {
