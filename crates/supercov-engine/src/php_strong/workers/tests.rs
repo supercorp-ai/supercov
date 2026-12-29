@@ -260,6 +260,27 @@ fn only_the_command_s_own_process_is_given_work() {
     assert_eq!(results[1]["reason"], "said why");
 }
 
+/// The plan's first candidates are those that ran the mutant's code.
+#[test]
+fn tests_the_plan_says_ran_the_code_are_told_of_first() {
+    let stage = stage(&["one", "two"], &[&[1, 0]]);
+    let file = &stage.pass.strong.plan;
+    let mut plan = serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap();
+    plan["mutants"][0]["ranIt"] = json!(1);
+    std::fs::write(file, plan.to_string()).unwrap();
+    let told = Mutex::new(Vec::new());
+    let (_, results) = stage.with(1, |_, process| {
+        let mut talker = process.has(&["one", "two"]);
+        while let Some((job, tests)) = talker.job() {
+            talker.answers("passed", &tests, &[]);
+            told.lock().unwrap().push((job["mutant"] != 0, tests));
+        }
+    });
+    assert_eq!(verdicts(&stage, &results), ["survived"]);
+    let told = told.into_inner().unwrap();
+    assert_eq!(told, [(false, vec![0, 1]), (true, vec![1, 0])]);
+}
+
 /// A process that is gone, or says something else, loses its job, which goes
 /// to the next one: whether it is loading, about to be told, or at work.
 #[test]

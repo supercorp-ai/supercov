@@ -1842,7 +1842,9 @@ mod tests {
             let plan = plan(&raw, listed(vec![item], &[])).unwrap();
             let names = candidates(&plan, "point").into_iter().map(|(name, _)| name);
             assert_eq!(names.collect::<Vec<_>>(), ["z", "a"]);
-            assert_eq!(planned(&plan, "point").ran_it, 1);
+            // As a driver reads it.
+            let written = serde_json::to_value(planned(&plan, "point")).unwrap();
+            assert_eq!(written["ranIt"], 1);
             raw.reverse();
         }
     }

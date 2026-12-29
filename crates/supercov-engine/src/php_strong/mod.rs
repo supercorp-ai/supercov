@@ -51,6 +51,7 @@ struct PlanTest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PlanMutant {
     id: String,
     file: String,
