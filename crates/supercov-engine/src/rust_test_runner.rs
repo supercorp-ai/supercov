@@ -1660,14 +1660,25 @@ fn drop_settled_alternatives(
     let dropped = manifest_alternatives(measured)
         .into_iter()
         .filter(|id| !kept.contains(id))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+        .collect::<FastSet<_>>();
     if dropped.is_empty() {
         return;
     }
-    for raw in results {
-        let mut witnessed = events.take(raw);
-        retain_measured(&mut raw.runtime[0], &mut witnessed, &dropped);
+    // A test's record, taken out, settled beside the others and put back.
+    let taken = results
+        .iter_mut()
+        .map(|raw| {
+            let snapshot = std::mem::take(&mut raw.runtime[0]);
+            std::sync::Mutex::new((snapshot, events.take(raw)))
+        })
+        .collect::<Vec<_>>();
+    crate::threads::parallel_map(&taken, |record| {
+        let (snapshot, witnessed) = &mut *record.lock().expect("no other holds it");
+        retain_measured(snapshot, witnessed, &dropped);
+    });
+    for (raw, record) in results.iter_mut().zip(taken) {
+        let (snapshot, witnessed) = record.into_inner().expect("settling panics nowhere");
+        raw.runtime[0] = snapshot;
         events.keep(raw, witnessed);
     }
 }
@@ -1678,13 +1689,13 @@ fn drop_settled_alternatives(
 fn retain_measured(
     snapshot: &mut RuntimeSnapshot,
     witnessed: &mut Vec<EventRef>,
-    dropped: &BTreeSet<String>,
+    dropped: &FastSet<&str>,
 ) {
     if !witnessed.is_empty() {
         let mut kept = 0;
         let mut numbers = Vec::new();
         let mut keep = |id: &String| {
-            let include = !dropped.contains(id);
+            let include = !dropped.contains(id.as_str());
             numbers.push(include.then_some(kept));
             kept += i64::from(include);
             include
@@ -1703,11 +1714,11 @@ fn retain_measured(
     } else {
         snapshot
             .hits
-            .edit(|hits| hits.retain(|id| !dropped.contains(id)));
+            .edit(|hits| hits.retain(|id| !dropped.contains(id.as_str())));
     }
     snapshot
         .events
-        .retain(|event| event.event_type != "hit" || !dropped.contains(&event.id));
+        .retain(|event| event.event_type != "hit" || !dropped.contains(event.id.as_str()));
 }
 
 /// Each region retains its record order. The attempt names its assertion
@@ -5559,7 +5570,7 @@ mod tests {
         retain_measured(
             &mut snapshot,
             &mut refs,
-            &BTreeSet::from(["0:missed".into(), "b:missed".into()]),
+            &["0:missed", "b:missed"].into_iter().collect(),
         );
         assert_eq!(refs, [row(2, 0), row(3, -1)]);
         assert_eq!(snapshot.hits, ["a:missed"]);

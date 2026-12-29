@@ -772,8 +772,10 @@ fn run_direct_rust_timed(
             .len();
         let (raw, archived) =
             crate::lifecycle::archive_entries(entries, source_manifest, &archive_path)?;
+        // Scratch of the copy, which no crash needs undone: synced, it took
+        // every test's evidence to the disk with it.
         // fault-site: rust-run.discard-evidence
-        remove_stored_tree_deferred(
+        crate::lifecycle::remove_scratch_tree_deferred(
             &root,
             &workspace
                 .join(".supercov/rust-evidence")

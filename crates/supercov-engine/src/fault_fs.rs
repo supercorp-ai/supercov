@@ -60,6 +60,38 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     checked("read", || std::fs::read(path))
 }
 
+/// [`read`] for a large file most of which is holes: its first `head` bytes
+/// are read, and what `wanted` names of the rest from them and the file's
+/// length. Everything else is zeros, as the holes would read.
+#[track_caller]
+pub fn read_parts<P: AsRef<Path>>(
+    path: P,
+    head: usize,
+    wanted: impl FnOnce(&[u8], usize) -> Vec<std::ops::Range<usize>>,
+) -> io::Result<Vec<u8>> {
+    use io::{Read as _, Seek as _};
+    checked("read", || {
+        File::open(path).and_then(|mut file| {
+            file.metadata().and_then(|metadata| {
+                let length = metadata.len() as usize;
+                // Zeroed by the system: a page never read is never touched.
+                let mut bytes = vec![0; length];
+                let head = head.min(length);
+                file.read_exact(&mut bytes[..head]).and_then(|()| {
+                    wanted(&bytes[..head], length)
+                        .into_iter()
+                        .try_for_each(|part| {
+                            let part = part.start.min(length)..part.end.min(length);
+                            file.seek(io::SeekFrom::Start(part.start as u64))
+                                .and_then(|_| file.read_exact(&mut bytes[part]))
+                        })
+                        .map(|()| bytes)
+                })
+            })
+        })
+    })
+}
+
 /// A directory's entries, the first of which a test can fail as reading
 /// it does: once per listing, so that a sweep grows by a call, not by the
 /// size of the directory.
