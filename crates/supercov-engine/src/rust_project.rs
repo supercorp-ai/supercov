@@ -441,6 +441,9 @@ fn resolve_module_tree<'a>(
             path: file.clone(),
             reason: error.to_string(),
         })?;
+        if !may_name_a_file(&source) {
+            continue;
+        }
         let parsed = SourceFile::parse(&source, Edition::CURRENT).tree();
         let mut declared = Vec::new();
         let gates = Gates {
@@ -519,6 +522,27 @@ fn normalize(path: &Path) -> PathBuf {
 
 fn owner_directory(file: &Path) -> PathBuf {
     file.parent().map_or_else(PathBuf::new, Path::to_path_buf)
+}
+
+/// Whether a source can pull in another file: with `mod name;` or
+/// `include!(..)`. Most do not, and parsing each once for every crate that
+/// holds it took longer than reading them all. A yes is parsed and may be
+/// none, a comment or a string; a no is certain: every `mod` in it is part of
+/// a longer word or opens a body, and every `include` part of a longer word.
+fn may_name_a_file(source: &str) -> bool {
+    let in_word = |character: char| character.is_alphanumeric() || character == '_';
+    let words = |word: &'static str| {
+        source.match_indices(word).filter_map(move |(at, _)| {
+            let after = &source[at + word.len()..];
+            (!source[..at].ends_with(in_word) && !after.starts_with(in_word)).then_some(after)
+        })
+    };
+    words("include").next().is_some()
+        || words("mod").any(|after| {
+            let name = after.trim_start();
+            let rest = name.trim_start_matches(in_word);
+            rest.len() == name.len() || !rest.trim_start().starts_with('{')
+        })
 }
 
 /// Walk the items of one module body. `directory` is where this module's
@@ -1724,6 +1748,60 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// What the text alone rules out, parsing finds nothing in either: over
+    /// Supercov's own sources, and in the ways a file can be written.
+    #[test]
+    fn a_source_ruled_out_by_its_text_names_no_file() {
+        for (source, may) in [
+            ("mod a;", true),
+            ("mod\n  a\n  ;", true),
+            ("mod /* why */ a;", true),
+            ("mod r#type;", true),
+            ("cfg_select! { unix => { mod unix; } }", true),
+            ("include!(\"a.rs\");", true),
+            ("std::include ! (\"a.rs\");", true),
+            ("mod outer { mod inner; }", true),
+            ("// a mod", true),
+            ("mod tests { fn a() {} }", false),
+            ("mod tests{}", false),
+            ("fn modulo() { let a_mod = include_str!(\"a\"); }", false),
+            ("", false),
+        ] {
+            assert_eq!(may_name_a_file(source), may, "{source}");
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut ruled_out = 0;
+        for directory in ["src", "tests"] {
+            for entry in fs::read_dir(root.join(directory)).unwrap() {
+                let file = entry.unwrap().path();
+                let Ok(source) = fs::read_to_string(&file) else {
+                    continue;
+                };
+                if may_name_a_file(&source) {
+                    continue;
+                }
+                ruled_out += 1;
+                let mut declared = Vec::new();
+                let gates = Gates {
+                    cfg: None,
+                    test: false,
+                    uncompiled: false,
+                };
+                let parsed = SourceFile::parse(&source, Edition::CURRENT).tree();
+                collect_module_declarations(
+                    parsed.items(),
+                    &file,
+                    root,
+                    false,
+                    gates,
+                    &mut declared,
+                );
+                assert!(declared.is_empty(), "{}", file.display());
+            }
+        }
+        assert!(ruled_out > 20, "{ruled_out}");
+    }
 
     #[test]
     fn each_rust_project_error_says_what_failed() {
