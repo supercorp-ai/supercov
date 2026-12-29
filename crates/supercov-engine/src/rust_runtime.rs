@@ -14,19 +14,19 @@ use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
-pub enum RustProbeObservation {
+pub enum RustProbeObservation<'a> {
     Hit {
-        id: String,
+        id: &'a str,
     },
     Decision {
-        id: String,
+        id: &'a str,
         values: Vec<Option<bool>>,
         outcome: bool,
     },
     /// Control passed a statement that asserts. A failing assertion panics,
     /// so reaching the marker means it held.
     Assertion {
-        id: String,
+        id: &'a str,
     },
 }
 
@@ -34,9 +34,9 @@ pub enum RustProbeObservation {
 /// back in execution order, but a test that spawns threads interleaves them:
 /// an assertion witnesses its own thread's records and no other's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RustProbeEntry {
+pub struct RustProbeEntry<'a> {
     pub thread: u64,
-    pub observation: RustProbeObservation,
+    pub observation: RustProbeObservation<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,12 +402,12 @@ fn marked_parts(
 /// wrote them: each slot holds its first sighting's sequence and thread, and
 /// the overflow file beside it the decision combinations the region had no
 /// room for. Pages the bitmap says no probe touched are not read.
-pub fn parse_rust_region(
+pub fn parse_rust_region<'a>(
     bytes: &[u8],
     overflow: Option<&[u8]>,
     token: &str,
-    layout: &crate::rust_instrumenter::RustProbeLayout,
-) -> Result<Vec<RustProbeEntry>, RustProbeReadError> {
+    layout: &'a crate::rust_instrumenter::RustProbeLayout,
+) -> Result<Vec<RustProbeEntry<'a>>, RustProbeReadError> {
     const HEADER: usize = REGION_HEADER;
     const PAGE: usize = REGION_PAGE;
     const ENTRY: usize = 32;
@@ -452,7 +452,7 @@ pub fn parse_rust_region(
         let value = u64_at(offset);
         (value != 0).then_some((value >> 32, value & 0xffff_ffff))
     };
-    let mut records = Vec::<(u64, RustProbeEntry)>::new();
+    let mut records = Vec::<(u64, RustProbeEntry<'a>)>::new();
     let hits_at = body_at;
     for ordinal in marked_slots(hits_at, 8, layout.hits.len()) {
         let id = &layout.hits[ordinal];
@@ -461,7 +461,7 @@ pub fn parse_rust_region(
                 sequence,
                 RustProbeEntry {
                     thread,
-                    observation: RustProbeObservation::Hit { id: id.clone() },
+                    observation: RustProbeObservation::Hit { id },
                 },
             ));
         }
@@ -474,7 +474,7 @@ pub fn parse_rust_region(
                 sequence,
                 RustProbeEntry {
                     thread,
-                    observation: RustProbeObservation::Assertion { id: id.clone() },
+                    observation: RustProbeObservation::Assertion { id },
                 },
             ));
         }
@@ -514,7 +514,7 @@ pub fn parse_rust_region(
             RustProbeEntry {
                 thread: first & 0xffff_ffff,
                 observation: RustProbeObservation::Decision {
-                    id: id.clone(),
+                    id,
                     values: vector(values, width),
                     outcome,
                 },
@@ -557,7 +557,7 @@ pub fn parse_rust_region(
             RustProbeEntry {
                 thread: thread.parse().map_err(|_| invalid())?,
                 observation: RustProbeObservation::Decision {
-                    id: id.clone(),
+                    id,
                     values,
                     outcome: *outcome == "1",
                 },
@@ -650,11 +650,11 @@ fn settle_under(
 /// directory -- one per process the test ran -- read back as records, by
 /// file name. A region another instrumentation wrote (a fixture instrumented
 /// on its own inside the workspace) is not this run's and is left out.
-pub fn read_rust_region_directory(
+pub fn read_rust_region_directory<'a>(
     directory: &Path,
     token: &str,
-    layout: &crate::rust_instrumenter::RustProbeLayout,
-) -> Result<Vec<(String, Vec<RustProbeEntry>)>, RustProbeReadError> {
+    layout: &'a crate::rust_instrumenter::RustProbeLayout,
+) -> Result<Vec<(String, Vec<RustProbeEntry<'a>>)>, RustProbeReadError> {
     let mut files = Vec::new();
     // fault-site: rust-runtime.read-rust-region-directory
     let entries = match fs::read_dir(directory) {
@@ -782,10 +782,10 @@ mod tests {
     }
 
     /// Every region an evidence directory holds, read back as records.
-    fn read_regions(
+    fn read_regions<'a>(
         evidence: &std::path::Path,
-        probes: &RustProbeLayout,
-    ) -> std::collections::BTreeMap<String, Vec<RustProbeEntry>> {
+        probes: &'a RustProbeLayout,
+    ) -> std::collections::BTreeMap<String, Vec<RustProbeEntry<'a>>> {
         read_rust_region_directory(evidence, TOKEN, probes)
             .unwrap()
             .into_iter()
@@ -1042,7 +1042,7 @@ fn main() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert!(hits.contains(&after), "{after} not among {hits:?}");
+        assert!(hits.contains(&after.as_str()), "{after} not among {hits:?}");
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1371,7 +1371,7 @@ fn main() {
             entries
                 .iter()
                 .filter_map(|entry| match &entry.observation {
-                    RustProbeObservation::Hit { id } => Some(id.clone()),
+                    RustProbeObservation::Hit { id } => Some((*id).to_owned()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -1558,7 +1558,7 @@ fn main() {
                     id,
                     values,
                     outcome,
-                } => Some((id.clone(), values.clone(), *outcome)),
+                } => Some((*id, values.clone(), *outcome)),
                 RustProbeObservation::Hit { .. } | RustProbeObservation::Assertion { .. } => None,
             })
             .collect::<Vec<_>>();
@@ -1715,7 +1715,7 @@ fn main() {
         let mut hits = BTreeMap::<&str, usize>::new();
         for entry in &observations {
             if let RustProbeObservation::Hit { id } = &entry.observation {
-                *hits.entry(id.as_str()).or_default() += 1;
+                *hits.entry(id).or_default() += 1;
             }
         }
         let step = transformed
@@ -1755,7 +1755,7 @@ fn main() {
                 RustProbeObservation::Hit { id }
                     if id.ends_with(":selected") || id.ends_with(":missed") =>
                 {
-                    Some(id.as_str())
+                    Some(*id)
                 }
                 _ => None,
             })
@@ -2163,9 +2163,10 @@ fn main() {
             entries.iter().map(|entry| entry.thread).collect::<Vec<_>>(),
             [1, 512, 1537, 1600, 42]
         );
-        assert!(
-            matches!(&entries[4].observation, RustProbeObservation::Decision { id, .. } if id == "last")
-        );
+        assert!(matches!(
+            &entries[4].observation,
+            RustProbeObservation::Decision { id: "last", .. }
+        ));
     }
 
     #[test]

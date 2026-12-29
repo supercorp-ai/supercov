@@ -62,6 +62,14 @@ impl Hits {
         edited
     }
 
+    /// Keep those `keep` says of, in order.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        match &mut self.0 {
+            Kept::Names(names) => names.retain(|name| keep(name)),
+            Kept::Places { names, places } => places.retain(|place| keep(&names[*place as usize])),
+        }
+    }
+
     /// The list these are places in, where they are.
     pub(crate) fn names(&self) -> Option<&Arc<[String]>> {
         match &self.0 {
@@ -197,6 +205,11 @@ mod tests {
         assert!(placed.places_in(&names.to_vec().into()).is_none());
         assert!(named.places_in(&names).is_none() && named.names().is_none());
         assert!(placed.names().is_some());
+        for hits in [&placed, &named] {
+            let mut kept = hits.clone();
+            kept.retain(|name| name != "a");
+            assert_eq!(kept, ["c"]);
+        }
         for mut hits in [placed, named] {
             hits.edit(|names| names.push("d".to_owned()));
             assert_eq!(hits.iter().collect::<Vec<_>>(), ["a", "c", "d"]);
