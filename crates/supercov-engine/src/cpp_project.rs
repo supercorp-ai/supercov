@@ -764,8 +764,7 @@ pub(crate) fn read_and_plan(
     mutates: bool,
     known: Option<&State>,
 ) -> Result<Planned, String> {
-    let sources = read_all(root, names)?;
-    Ok(plan_all(names, sources, mutates, known))
+    read_all(root, names).map(|sources| plan_all(names, sources, mutates, known))
 }
 
 /// Each source's text, and what there is in it.
