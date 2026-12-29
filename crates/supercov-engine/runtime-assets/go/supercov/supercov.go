@@ -653,9 +653,21 @@ func Write(path string) error {
 	return writeLocked(path)
 }
 
+// Written beside and moved into place: a test binary stopped while writing --
+// a timeout ends one, and a flush rewrites the whole file every so often --
+// leaves the evidence it had rather than a file cut short.
+//
 // Caller holds mu.
 func writeLocked(path string) error {
 	harvest()
+	partial := path + "." + strconv.Itoa(os.Getpid()) + ".partial"
+	if err := writeTo(partial); err != nil {
+		return err
+	}
+	return os.Rename(partial, path)
+}
+
+func writeTo(path string) error {
 	file, err := os.Create(path)
 	if err != nil {
 		return err

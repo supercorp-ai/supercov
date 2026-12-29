@@ -803,6 +803,11 @@ impl ProcessFile {
             file: name.into(),
             reason: reason.into(),
         };
+        // Its process was killed between creating it and writing the header:
+        // nothing was recorded. Any other file's first byte is not zero.
+        if contents.iter().all(|byte| *byte == 0) {
+            return Ok(());
+        }
         if contents.len() < TRANSPORT_HEADER_SIZE
             || contents.get(..8) != Some(TRANSPORT_MAGIC.as_slice())
             || !matches!(
@@ -2447,6 +2452,10 @@ pub(crate) mod tests {
         assert!(read(&mislabelled).contains("payload checksum does not match"));
         // A transport its process never wrote to holds its header alone.
         assert_eq!(read(&transport(&[])), "accepted");
+        // One its process was killed before writing the header of holds
+        // zeros, or no bytes at all.
+        assert_eq!(read(&[]), "accepted");
+        assert_eq!(read(&vec![0; valid.len()]), "accepted");
         // The first frame's header is at 64 and its payload at 80.
         let payload_end = 80 + process.to_string().len();
         assert_ne!(payload_end % 8, 0, "the frame has padding to corrupt");
@@ -2465,6 +2474,7 @@ pub(crate) mod tests {
         ]);
         for (bytes, reason) in [
             (set(0, b"X"), "header or version does not match"),
+            (set(0, &[0; 64]), "header or version does not match"),
             (valid[..10].to_vec(), "header or version does not match"),
             (
                 set(8, &9_u32.to_le_bytes()),

@@ -185,6 +185,9 @@ fn marked(mut file: &std::fs::File, start: u64, slots: usize) -> std::io::Result
 /// How a test ended, and how many milliseconds it took.
 type End = (&'static str, u64);
 
+/// What `sc.c` begins the file of a process's probes with.
+const MAGIC: u32 = 0x5343_5732;
+
 /// What one process left: of each test its name as told, how it ended and how
 /// long it took, and the probes it reached, the first being what ran outside.
 #[derive(Default)]
@@ -195,11 +198,22 @@ struct Process {
 impl Process {
     fn read(hits: &Path) -> std::io::Result<Self> {
         let mut file = std::fs::File::open(hits)?;
+        // Its process was killed between creating it and giving it a size.
+        if file.metadata()?.len() == 0 {
+            return Ok(Self::default());
+        }
         let mut header = [0; 16];
         file.read_exact(&mut header)?;
         let word = |at: usize| {
             u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
         };
+        if ![0, MAGIC].contains(&word(0)) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        // Or before the header was written: no probe marks anything earlier.
+        if [0, 4, 8, 12].into_iter().any(|at| word(at) == 0) {
+            return Ok(Self::default());
+        }
         let (slots, block, span) = (word(4) as usize, u64::from(word(8)), u64::from(word(12)));
         let place = |test: u64| test / block * span + 64 + test % block * slots as u64;
         let mut process = Self::default();
@@ -607,7 +621,7 @@ mod tests {
         std::fs::create_dir_all(&place).unwrap();
         let (slots, block, span) = (4_u32, 8_u32, 96_u32);
         let mut bytes = vec![0_u8; 64 + 4 * 4];
-        for (at, number) in [(4, slots), (8, block), (12, span)] {
+        for (at, number) in [(0, MAGIC), (4, slots), (8, block), (12, span)] {
             bytes[at..at + 4].copy_from_slice(&number.to_le_bytes());
         }
         // The third probe outside, and the first of the test numbered 1.
@@ -642,6 +656,18 @@ mod tests {
         std::fs::write(&hits, &bytes[..66]).unwrap();
         assert!(Process::read(&hits).is_err());
         assert!(Process::read(&place.join("none")).is_err());
+        // What is no such file is refused.
+        bytes[0] ^= 1;
+        std::fs::write(&hits, &bytes).unwrap();
+        assert!(Process::read(&hits).is_err());
+        // A process killed before it wrote the header recorded nothing.
+        for left in [Vec::new(), vec![0; bytes.len()]] {
+            std::fs::write(&hits, &left).unwrap();
+            assert_eq!(Process::read(&hits).unwrap().tests, []);
+            std::fs::write(evidence.join("1.hits"), &left).unwrap();
+            let recorded = read_swift_evidence(&place, &packages, &[0]).unwrap();
+            assert!(recorded.tests.is_empty() && recorded.outside.is_empty());
+        }
         std::fs::remove_dir_all(&place).unwrap();
     }
 
