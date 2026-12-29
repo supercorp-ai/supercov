@@ -129,7 +129,7 @@ impl std::fmt::Display for RustProjectError {
 impl std::error::Error for RustProjectError {}
 
 #[derive(Deserialize)]
-struct CargoMetadata {
+pub(crate) struct CargoMetadata {
     packages: Vec<CargoPackage>,
     workspace_members: Vec<String>,
     workspace_root: PathBuf,
@@ -193,6 +193,36 @@ fn cargo_metadata(root: &Path) -> Result<CargoMetadata, RustProjectError> {
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| RustProjectError::MetadataJson(error.to_string()))
+}
+
+/// What Cargo says of the project, for the copy that is still to be made: the
+/// manifests and the names of the files are the same in both. Asked beside
+/// the compilers' versions, it takes no time of its own. `None` where Cargo
+/// refuses, and the copy is asked for the reason.
+pub(crate) fn project_metadata(root: &Path) -> Option<CargoMetadata> {
+    cargo_metadata(root).ok()
+}
+
+impl CargoMetadata {
+    /// The same, with the project's paths as they are in its copy.
+    fn moved(mut self, root: &Path, workspace: &Path) -> Self {
+        let mut paths = vec![&mut self.workspace_root];
+        for package in &mut self.packages {
+            paths.push(&mut package.manifest_path);
+            paths.extend(
+                package
+                    .targets
+                    .iter_mut()
+                    .map(|target| &mut target.src_path),
+            );
+        }
+        for path in paths {
+            if let Ok(relative) = path.strip_prefix(root) {
+                *path = workspace.join(relative);
+            }
+        }
+        self
+    }
 }
 
 /// The workspace sources the build actually read, from the depinfo rustc
@@ -1138,7 +1168,7 @@ pub fn prepare_rust_project_for(
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
     cfg: Option<&crate::rust_instrumenter::TargetCfg>,
 ) -> Result<PreparedRustProject, RustProjectError> {
-    prepare_with_compiler(workspace, roots, || (cfg.cloned(), None), None)
+    prepare_with_compiler(workspace, roots, || (cfg.cloned(), None), None, None)
 }
 
 impl PreparedRustProject {
@@ -1151,6 +1181,7 @@ impl PreparedRustProject {
 
 /// `compilation` asks the compiler for its cfg values, and is it when the
 /// recorder can be built by it: asked while Cargo reads the workspace.
+/// `metadata` is [`project_metadata`] of the project the workspace copies.
 pub(crate) fn prepare_with_compiler(
     workspace: &Path,
     roots: Option<&crate::source_discovery::ExplicitSourceRoots>,
@@ -1159,6 +1190,7 @@ pub(crate) fn prepare_with_compiler(
         Option<std::process::Command>,
     ) + Send,
     cache: Option<(&Path, &str)>,
+    metadata: Option<(CargoMetadata, &Path)>,
 ) -> Result<PreparedRustProject, RustProjectError> {
     let cache_root = cache.map(|(root, _)| root);
     // Named apart from the crate roots below, which reuse `roots`.
@@ -1168,8 +1200,10 @@ pub(crate) fn prepare_with_compiler(
     // fault-site: rust-project.workspace-root
     let workspace = canonical_directory(workspace)?;
     let started = std::time::Instant::now();
-    let ((cfg, compiler), metadata) =
-        crate::threads::both(compilation, || cargo_metadata(&workspace));
+    let ((cfg, compiler), metadata) = crate::threads::both(compilation, || match metadata {
+        Some((metadata, root)) => Ok(metadata.moved(root, &workspace)),
+        None => cargo_metadata(&workspace),
+    });
     let cfg = cfg.as_ref();
     let metadata = metadata?;
     preparation.metadata_ms = elapsed(started);

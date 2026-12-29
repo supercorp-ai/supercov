@@ -422,14 +422,20 @@ fn run_direct_rust_timed(
             Ok("1" | "true")
         );
         crate::rust_instrumenter::set_value_probes(mutants);
+        let (keys, metadata) = crate::threads::both(
+            || {
+                rust_build_keys(
+                    &integrity,
+                    &integrity_inputs.execution_configuration,
+                    &request.command,
+                )
+            },
+            || crate::rust_project::project_metadata(&root),
+        );
         let RustBuildKeys {
             build: mut build_cache_key,
             mut selection,
-        } = rust_build_keys(
-            &integrity,
-            &integrity_inputs.execution_configuration,
-            &request.command,
-        );
+        } = keys;
         crate::rust_cargo_configuration::recall_answers(&root);
         if mutants {
             build_cache_key.push_str("-mutants");
@@ -517,6 +523,7 @@ fn run_direct_rust_timed(
                 roots.as_ref(),
                 compilation,
                 Some((&root, &selection)),
+                metadata.map(|metadata| (metadata, root.as_path())),
             )
             .map_err(|error| error.to_string())?;
             if !root.join("Cargo.lock").exists() {
