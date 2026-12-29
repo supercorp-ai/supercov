@@ -74,6 +74,31 @@ P
 cp $R $T/bin/stripped; strip $T/bin/stripped
 printf 'int main(){return 0;}' > $T/s.c; clang -o $T/small $T/s.c
 for n in 5 20 50; do cp $T/small $T/pad$n; head -c ${n}000000 /dev/urandom >> $T/pad$n; done
-echo "== version"; strace -f -r -s 100 $R --version 2>&1 | cut -c1-170
-echo "== launcher"; cd $W/build/tests; L=$T/sc/.supercov/workspaces/workspace/.sc.cpp/tools/supercov-compiler
-strace -r -s 160 $L /usr/bin/clang -DENABLE_LOCALES -o /tmp/o.o -c $W/tests/parse_number.c 2>&1 | cut -c1-230 | head -230
+cat > $T/m.c <<'C'
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int c,char**v){ int k=atoi(v[1]); void*p=0;
+ if(k&1){p=mmap(0,1<<30,3,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);*(char*)p=1;}
+ if(k&2)madvise(p,1<<30,MADV_HUGEPAGE);
+ if(k&4)prctl(0x53564d41,0,p,1<<30,"mimalloc");
+ if(k&8){int f[2];pipe(f);if(!fork()){close(f[0]);execl("/bin/sleep","sleep","3",(char*)0);}close(f[1]);char b;read(f[0],&b,1);return 0;}
+ sleep(3);return 0;}
+C
+clang -O1 -o $T/m $T/m.c 2>/dev/null
+cat > $T/lv.py <<'P'
+import subprocess,sys,time,os
+exec(open(sys.argv[1]).read().split("for label,cmd")[0])
+def one(label,cmd,cwd=None):
+    a=cpu("provjobd"); t=time.time(); subprocess.run(cmd,shell=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,cwd=cwd); w=time.time()-t; b=cpu("provjobd"); print(f"{label:34} {w:5.2f} s, agent cpu {b-a:.2f} s",flush=True)
+T=os.environ["RUNNER_TEMP"]; R=os.environ["SC"]
+for r in range(2):
+    one("sleep","sleep 3"); one("nothing: node","node -e 'setTimeout(()=>{},3000)'"); one("supercov waits for sleep",f"{R} -- sh -c 'sleep 3'",T+"/sc")
+    for k in (0,1,3,7,8,15): one(f"C variant {k}",f"{T}/m {k}")
+    one("bash waits","bash -c 'sleep 3; true'"); one("python waits","python3 -c 'import subprocess;subprocess.run([\"sleep\",\"3\"])'")
+one("launcher waits 3 s",f"{T}/sc/.supercov/workspaces/workspace/.sc.cpp/tools/supercov-compiler /bin/sleep 3")
+P
+SC=$R python3 $T/lv.py $T/st.py
