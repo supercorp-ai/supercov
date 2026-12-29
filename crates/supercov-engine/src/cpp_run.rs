@@ -177,8 +177,9 @@ fn committed(root: &Path) -> BTreeSet<String> {
 
 /// Has what a build wrote into the project, and nobody committed, name the copy
 /// where it names the project: Autoconf writes the directory it was run in
-/// into its makefiles, and `make check` would test the programs there.
-fn name_the_copy(root: &Path, workspace: &Path, committed: &BTreeSet<String>) {
+/// into its makefiles, and `make check` would test the programs there. What is
+/// `carried` over was built in a copy, and names that.
+fn name_the_copy(root: &Path, workspace: &Path, committed: &BTreeSet<String>, carried: &[PathBuf]) {
     let from = root.to_string_lossy();
     let shell = std::env::var("PWD").unwrap_or_default();
     // As the shell calls it, where that is by a link.
@@ -191,7 +192,10 @@ fn name_the_copy(root: &Path, workspace: &Path, committed: &BTreeSet<String>) {
     let names = names.collect::<Vec<_>>();
     let mut files = Vec::new();
     files_below(workspace, workspace, &mut files);
-    files.retain(|file| !committed.contains(&*file.to_string_lossy().replace('\\', "/")));
+    files.retain(|file| {
+        !carried.iter().any(|carried| file.starts_with(carried))
+            && !committed.contains(&*file.to_string_lossy().replace('\\', "/"))
+    });
     crate::threads::parallel_map(&files, |file| {
         let path = workspace.join(file);
         // fault-site: cpp-run.name-the-copy
@@ -425,7 +429,7 @@ impl InCopy<'_> {
             || prepare_cpp_project(&workspace, &state, files, roots.as_ref(), self.mutates),
         );
         let mut project = project?;
-        name_the_copy(root, &workspace, &committed);
+        name_the_copy(root, &workspace, &committed, &reused);
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
                 wait_out(&state);
@@ -955,7 +959,10 @@ mod tests {
 
     #[test]
     fn what_a_build_wrote_names_the_copy_and_what_is_no_text_does_not() {
-        let root = directory("names", &["copy/a", "copy/b", "copy/c", "copy/d", "copy/e"]);
+        let root = directory(
+            "names",
+            &["copy/a", "copy/b", "copy/c", "copy/d", "copy/e", "copy/f/a"],
+        );
         let copy = root.join("copy");
         let name = root.to_string_lossy().into_owned();
         let write = |file: &str, text: &[u8]| std::fs::write(copy.join(file), text).unwrap();
@@ -964,11 +971,12 @@ mod tests {
         write("c", format!("at = {name}-2\n").as_bytes());
         write("d", &[name.as_bytes(), b"\xff"].concat());
         write("e", b"none");
+        write("f/a", format!("at = {name}\n").as_bytes());
         let time = std::fs::metadata(copy.join("a"))
             .unwrap()
             .modified()
             .unwrap();
-        name_the_copy(&root, &copy, &committed(&root));
+        name_the_copy(&root, &copy, &committed(&root), &["f".into()]);
         let read = |file: &str| std::fs::read(copy.join(file)).unwrap();
         let named = format!("at = {}\n", copy.display());
         assert_eq!(read("a"), named.as_bytes());
@@ -981,6 +989,8 @@ mod tests {
         );
         assert_eq!(read("b"), format!("at = {name}\n\0").as_bytes());
         assert_eq!(read("c"), format!("at = {name}-2\n").as_bytes());
+        // What was built in a copy is as it was.
+        assert_eq!(read("f/a"), format!("at = {name}\n").as_bytes());
         assert!(read("d").ends_with(b"\xff") && read("e") == b"none");
         std::fs::remove_dir_all(root).unwrap();
     }
