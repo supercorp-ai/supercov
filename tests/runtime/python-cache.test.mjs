@@ -513,6 +513,9 @@ names.update({region: "false", region + 1: "true"})
 stores = []
 class Slot:
     def __setitem__(self, k, value): stores.append(names[k])
+    # A list no hit is in yet, for each function that asks.
+    @property
+    def seen(self): return dict.fromkeys(names), object(), self
 slot = Slot()
 stub = types.SimpleNamespace(hits_var=types.SimpleNamespace(get=lambda: slot))
 builtins.__supercov_probes__ = types.SimpleNamespace(**{name: None for name in probes.PROBE_NAMES})
