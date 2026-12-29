@@ -196,6 +196,56 @@ fn unchanged_swift_tests_are_started_again() {
     }
 }
 
+/// A file that is edited is rewritten by what the others declare: only those
+/// that declare something it may use are read again.
+#[test]
+fn an_edited_swift_file_is_rewritten_with_what_others_declare() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-declares",
+        &[
+            (
+                "Sources/Shop/Order.swift",
+                "precedencegroup Loose { lowerThan: LogicalDisjunctionPrecedence }\ninfix operator <+>: Loose\nfunc <+> (a: Bool, b: Bool) -> Bool { a != b }\n",
+            ),
+            (
+                "Sources/Shop/Use.swift",
+                "public func either(_ a: Bool, _ b: Bool) -> Int {\n    if a || b <+> b { return 1 }\n    return 0\n}\n",
+            ),
+            (
+                "Sources/checks/main.swift",
+                "import Shop\n\nprint(double(2), double(0), either(true, false), either(false, false))\n",
+            ),
+        ],
+    );
+    project.supercov(&CHECKS).succeeds();
+    let first = summary(&project);
+    let measured = |said: &str| {
+        let lines = said.lines().map(str::trim_start);
+        let lines =
+            lines.filter(|line| line.starts_with("Lines ") || line.starts_with("Branches "));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(measured(&first).len(), 2, "{first}");
+    project.edit("Sources/Shop/Use.swift", "return 0", "return 2 - 2");
+    project.supercov(&CHECKS).succeeds();
+    assert_eq!(measured(&summary(&project)), measured(&first));
+    let copies = project.root.join(".supercov/workspaces/workspace");
+    let copy = copies.join(project.root.file_name().unwrap());
+    let job = copy.join(".supercov/swift/root/job.json");
+    let job = std::fs::read_to_string(job).unwrap();
+    let job = serde_json::from_str::<serde_json::Value>(&job).unwrap();
+    let of = |named: &serde_json::Value| {
+        let path = std::path::Path::new(named.as_str().unwrap());
+        path.file_name().unwrap().to_str().unwrap().to_owned()
+    };
+    let others = job["others"].as_array().unwrap().iter().map(of);
+    assert_eq!(others.collect::<Vec<_>>(), ["Order.swift"]);
+    assert_eq!(of(&job["files"][0]["from"]), "Use.swift");
+}
+
 /// Two runs become one of what either reached, which is up to date for as
 /// long as the code is.
 #[test]

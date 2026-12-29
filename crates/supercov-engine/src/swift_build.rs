@@ -134,6 +134,9 @@ pub(crate) struct Source {
     pub(crate) mutants: Vec<Mutant>,
     groups: Vec<String>,
     places: Vec<(usize, usize)>,
+    /// Whether another file may be rewritten otherwise for what this one
+    /// declares.
+    declares: bool,
     /// What it was rewritten from and without.
     #[serde(default)]
     of: String,
@@ -823,8 +826,10 @@ impl Build<'_> {
                     digest(format!("{version} {from} {words} {refused:?} {mode:?}").as_bytes());
                 kept.insert(path.clone());
                 let known = self.package.files.get(path);
-                if known.is_some_and(|known| known.of == of) {
-                    others.push(self.authored(path));
+                if let Some(known) = known.filter(|known| known.of == of) {
+                    if known.declares {
+                        others.push(self.authored(path));
+                    }
                     continue;
                 }
                 let (base, room) = known.map_or((0, 0), |known| (known.base, known.room));
@@ -1685,7 +1690,7 @@ impl Run<'_> {
         output: PathBuf,
     ) -> Result<Result<(bool, Built), Vec<u8>>, String> {
         let started = Instant::now();
-        let toolchain = Toolchain::of(self.environment.to_vec())?;
+        let toolchain = Toolchain::of(self.environment.to_vec(), self.home)?;
         let known = fs::read(place.join("state.json")).ok();
         let known = known.and_then(|state| serde_json::from_slice::<Package>(&state).ok());
         let mut build = Build {
@@ -1944,6 +1949,7 @@ mod tests {
             mutants: Vec::new(),
             groups: ["f:0", "c:1", "s:2", "f:11"].map(str::to_owned).to_vec(),
             places: vec![(0, 9), (1, 8), (2, 5), (11, 20)],
+            declares: false,
             of: String::new(),
         };
         let written = Written {
@@ -2139,6 +2145,7 @@ mod tests {
             mutants: Vec::new(),
             groups: groups.iter().map(|name| (*name).to_owned()).collect(),
             places,
+            declares: false,
             of: String::new(),
         }
     }
