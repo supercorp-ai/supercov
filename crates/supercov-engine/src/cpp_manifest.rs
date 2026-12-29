@@ -128,7 +128,15 @@ struct Builder<'a> {
 impl Builder<'_> {
     fn probe(&mut self, target: GoProbeTarget, numbers: &[u32]) {
         let id = self.out.probes.len() as u64;
-        self.out.probes.insert(id, GoProbe { id, target, at: 0 });
+        self.out.probes.insert(
+            id,
+            GoProbe {
+                id,
+                target,
+                at: 0,
+                by: Vec::new(),
+            },
+        );
         for number in numbers {
             let proven = self.out.proven.entry(self.first + number);
             proven.or_default().push(id as u32);

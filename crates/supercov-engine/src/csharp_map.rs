@@ -557,7 +557,15 @@ impl Measured {
             self.both.insert(probe, number);
         }
         let (id, at) = (u64::from(number), at.start);
-        self.probes.insert(id, GoProbe { id, target, at });
+        self.probes.insert(
+            id,
+            GoProbe {
+                id,
+                target,
+                at,
+                by: Vec::new(),
+            },
+        );
     }
 
     /// Adds one file's obligations.

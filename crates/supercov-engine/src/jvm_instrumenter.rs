@@ -212,7 +212,15 @@ impl Collector<'_> {
     fn probe(&mut self, target: GoProbeTarget, at: usize) -> u64 {
         *self.next_probe += 1;
         let id = *self.next_probe;
-        self.probes.insert(id, GoProbe { id, target, at });
+        self.probes.insert(
+            id,
+            GoProbe {
+                id,
+                target,
+                at,
+                by: Vec::new(),
+            },
+        );
         id
     }
 
@@ -498,7 +506,15 @@ impl Collector<'_> {
                 vector,
                 alternative,
             };
-            probes.push((id, GoProbe { id, target, at }));
+            probes.push((
+                id,
+                GoProbe {
+                    id,
+                    target,
+                    at,
+                    by: Vec::new(),
+                },
+            ));
             id * 2 + u64::from(outcome)
         };
         let mut edits = Vec::new();

@@ -249,7 +249,8 @@ pub fn unpack_vector(key: u64, width: u8) -> McdcVector {
 }
 
 /// Gives each decision end reached (`GoProbeTarget::End`) as what it says: the
-/// decision's vector, and the branch arm it took.
+/// decision's vector, and the branch arm it took; and each probe that has no
+/// store of its own (`GoProbe::by`) wherever one that says it was reached.
 pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) {
     let ends = probes
         .iter()
@@ -271,6 +272,12 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
             _ => None,
         })
         .collect::<FastMap<_, _>>();
+    let mut said = FastMap::<u32, Vec<u32>>::default();
+    for (id, probe) in probes {
+        for by in &probe.by {
+            said.entry(*by as u32).or_default().push(*id as u32);
+        }
+    }
     evidence.tests.iter_mut().for_each(|test| {
         let probes = std::mem::take(&mut test.probes);
         let mut taken = Vec::new();
@@ -282,12 +289,31 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
                     taken.push((*alternative, ARM_TAKEN));
                     test.vectors.push(*vector);
                 }
-                None => kept.push((probe, bits)),
+                None => {
+                    taken.extend(
+                        said.get(&probe)
+                            .into_iter()
+                            .flatten()
+                            .map(|also| (*also, ARM_TAKEN)),
+                    );
+                    kept.push((probe, bits));
+                }
             });
         // An arm's own probe, where it was reached too, gives way to `taken`.
         kept.append(&mut taken);
         test.probes = kept.into_iter().collect();
     });
+    for (by, also) in said {
+        if evidence
+            .global
+            .get(by as usize)
+            .is_some_and(|hit| *hit != 0)
+        {
+            for probe in also {
+                evidence.global[probe as usize] = ARM_TAKEN;
+            }
+        }
+    }
     for probe in 0..evidence.global.len() {
         if evidence.global[probe] != 0
             && let Some((_, alternative)) = ends.get(&(probe as u32))
@@ -1151,7 +1177,15 @@ mod tests {
     fn a_snapshot_names_each_obligation_once_and_only_known_decisions() {
         let probe = |id, name: &str| {
             let target = GoProbeTarget::Statement { id: name.into() };
-            (id, GoProbe { id, target, at: 0 })
+            (
+                id,
+                GoProbe {
+                    id,
+                    target,
+                    at: 0,
+                    by: Vec::new(),
+                },
+            )
         };
         let probes = BTreeMap::from([probe(1, "s.b"), probe(2, "s.a"), probe(3, "s.b")]);
         let evidence = OwnedTestEvidence {
@@ -1186,7 +1220,17 @@ mod tests {
 
     #[test]
     fn an_end_reached_is_its_vector_and_the_arm_it_took() {
-        let probe = |id, target| (id, GoProbe { id, target, at: 0 });
+        let probe = |id, target| {
+            (
+                id,
+                GoProbe {
+                    id,
+                    target,
+                    at: 0,
+                    by: Vec::new(),
+                },
+            )
+        };
         let arm = |name: &str| GoProbeTarget::Alternative {
             branch: "b".into(),
             alternative: name.into(),
@@ -1230,6 +1274,57 @@ mod tests {
         };
         read_ends(&mut background, &probes);
         assert_eq!(background.global, [0, 0, 2, 0, 0]);
+    }
+
+    /// One without a store of its own was reached wherever one that says so
+    /// was, by a test and in the run.
+    #[test]
+    fn a_probe_said_by_others_is_reached_with_any_of_them() {
+        let probe = |id, by: &[u64]| {
+            let target = GoProbeTarget::Statement {
+                id: format!("s.{id}"),
+            };
+            let by = by.to_vec();
+            (
+                id,
+                GoProbe {
+                    id,
+                    target,
+                    at: 0,
+                    by,
+                },
+            )
+        };
+        let probes = BTreeMap::from([
+            probe(1, &[3, 4]),
+            probe(2, &[4]),
+            probe(3, &[]),
+            probe(4, &[]),
+        ]);
+        let test = |reached: &[u32]| OwnedTestEvidence {
+            probes: reached.iter().map(|probe| (*probe, 2)).collect(),
+            ..Default::default()
+        };
+        let mut evidence = OwnedEvidence {
+            global: vec![0, 0, 0, 2, 0],
+            tests: vec![test(&[3]), test(&[3, 4]), test(&[])],
+            ..Default::default()
+        };
+        read_ends(&mut evidence, &probes);
+        assert_eq!(evidence.global, [0, 2, 0, 2, 0]);
+        let reached = evidence
+            .tests
+            .iter()
+            .map(|test| test.probes.keys().copied().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(reached, [vec![1, 3], vec![1, 2, 3, 4], vec![]]);
+        // A run whose array is shorter has reached none of the rest.
+        let mut short = OwnedEvidence {
+            global: vec![0],
+            ..Default::default()
+        };
+        read_ends(&mut short, &probes);
+        assert_eq!(short.global, [0]);
     }
 
     #[test]
@@ -1387,6 +1482,7 @@ mod tests {
                     id: "go:statement:one".into(),
                 },
                 at: 0,
+                by: Vec::new(),
             },
         )]);
         let run = build_frontend_run(OwnedRunInputs {
@@ -1529,6 +1625,7 @@ mod tests {
                         id: "go:statement:one".into(),
                     },
                     at: 0,
+                    by: Vec::new(),
                 },
             ),
             (
@@ -1539,6 +1636,7 @@ mod tests {
                         id: "go:statement:two".into(),
                     },
                     at: 0,
+                    by: Vec::new(),
                 },
             ),
         ]);
@@ -1775,6 +1873,7 @@ mod tests {
                     site: "a.go:3:9".into(),
                 },
                 at: 0,
+                by: Vec::new(),
             },
         )]);
         let evidence = OwnedEvidence {
@@ -1843,6 +1942,7 @@ mod tests {
                         id,
                         target: GoProbeTarget::Statement { id: point.into() },
                         at: 0,
+                        by: Vec::new(),
                     },
                 )
             })

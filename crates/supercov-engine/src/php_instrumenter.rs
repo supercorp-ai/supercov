@@ -659,7 +659,15 @@ impl<'s> Collector<'s> {
     fn probe(&mut self, target: GoProbeTarget, at: usize) -> u64 {
         let id = self.probes.len() as u64 + 1;
         let at = self.reading.place(at);
-        self.probes.insert(id, GoProbe { id, target, at });
+        self.probes.insert(
+            id,
+            GoProbe {
+                id,
+                target,
+                at,
+                by: Vec::new(),
+            },
+        );
         id
     }
 

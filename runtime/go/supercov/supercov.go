@@ -482,9 +482,6 @@ func P(id uint32) {
 	}
 }
 
-// A records that a branch alternative was taken.
-func A(id uint32) { P(id) }
-
 // C observes one condition of a decision and returns its value unchanged, so
 // wrapping an operand cannot change what the expression evaluates to. Go
 // evaluates a call argument only when the call is reached, which is what keeps
