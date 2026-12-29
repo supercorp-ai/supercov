@@ -178,7 +178,40 @@ extern void __sc_install(void) __attribute__((weak));
 static void install(void) { if (__sc_install) __sc_install(); }
 #endif
 
-__attribute__((constructor)) static void start(void) {
+// A variable that a build's tools set themselves: these alone are written down.
+static bool is_of_the_build(const char *text) {
+  static const char *const known[] = {"CPATH=", "DYLD_", "LD_LIBRARY_PATH=", "LIBRARY_PATH=", "LLVM_PROFILE_FILE=", "MANPATH=", "NO_COLOR=", "SDKROOT=", "SUPERCOV_SWIFT_", "SWIFT_TESTING_", "XCTest", "_="};
+  for (size_t at = 0; at < sizeof known / sizeof *known; at++) if (strncmp(text, known[at], strlen(known[at])) == 0) return true;
+  return false;
+}
+
+// Writes down how SwiftPM started this process, for the next run to do the same (`swift_again.rs`): only where it is the
+// one that Supercov started, and gave this process every variable as it was given it.
+static void say_started(char *path, size_t length, int count, char **words, char **given) {
+  char asked[4096], text[32] = "", directory[4096];
+  int whole = snprintf(asked, sizeof asked, "%s/%d.given", SC_FOLDER, getppid());
+  int from = whole > 0 && (size_t)whole < sizeof asked ? open(asked, O_RDONLY | O_CLOEXEC) : -1;
+  if (from < 0) return;
+  ssize_t read_of = read(from, text, sizeof text - 1);
+  close(from);
+  uint64_t sum = 0;
+  for (char **at = given; *at; at++) {
+    if (is_of_the_build(*at)) continue;
+    uint64_t one = 0xcbf29ce484222325;
+    for (const char *letter = *at; *letter; letter++) one = (one ^ (uint8_t)*letter) * 0x100000001b3;
+    sum += one;
+  }
+  if (read_of <= 0 || strtoull(text, 0, 10) != sum || !getcwd(directory, sizeof directory)) return;
+  strcpy(path + length, ".start");
+  FILE *to = fopen(path, "we");
+  if (!to) return;
+  fprintf(to, "%s%c%d%c", directory, 0, count, 0);
+  for (int at = 0; at < count; at++) fprintf(to, "%s%c", words[at], 0);
+  for (char **at = given; *at; at++) if (is_of_the_build(*at)) fprintf(to, "%s%c", *at, 0);
+  fclose(to);
+}
+
+__attribute__((constructor)) static void start(int count, char **words, char **given) {
   const char *mutant = getenv(SC_MUTANT);
   if (mutant) {
     // Whether its tests pass is all that is asked of it.
@@ -203,6 +236,7 @@ __attribute__((constructor)) static void start(void) {
   // A program that a test started works for that test.
   const char *parent = getenv("SUPERCOV_SWIFT_TEST");
   if (parent && *parent) { current = __sc_test_index(parent); __sc_region = run(current); return; }
+  say_started(path, (size_t)length, count, words, given);
   install();
 }
 

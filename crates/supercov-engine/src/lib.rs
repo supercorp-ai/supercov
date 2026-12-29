@@ -220,6 +220,7 @@ pub mod strong_reach;
 pub mod strong_tiers;
 pub mod strong_verdicts;
 pub mod support_reach;
+mod swift_again;
 pub mod swift_build;
 mod swift_command;
 pub mod swift_evidence;

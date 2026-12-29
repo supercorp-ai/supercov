@@ -35,7 +35,7 @@ pub(crate) fn is_output(directory: &Path) -> bool {
             && directory.join("Logs").is_dir()
 }
 
-fn is_manifest(name: &str) -> bool {
+pub(crate) fn is_manifest(name: &str) -> bool {
     name == MANIFEST || name.starts_with("Package@swift-") && name.ends_with(".swift")
 }
 

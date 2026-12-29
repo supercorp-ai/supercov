@@ -298,6 +298,9 @@ pub fn run_direct_swift(
         let mut packages = packages_of(&workspace);
         // Those that this run built, and not the one before it.
         packages.retain(|(place, _)| evidence_in(place).is_dir());
+        let places = packages.iter().map(|(place, _)| place.as_path());
+        let places = places.collect::<Vec<_>>();
+        crate::swift_again::keep(&workspace, &places, exit_code == 0);
         let took = packages
             .iter()
             .map(|(_, package)| package.took)
