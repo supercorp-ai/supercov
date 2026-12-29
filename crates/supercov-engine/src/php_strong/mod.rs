@@ -59,6 +59,8 @@ struct PlanMutant {
     decided: Option<Value>,
     #[serde(default)]
     candidates: Vec<PlanCandidate>,
+    #[serde(default)]
+    ran_it: usize,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +83,8 @@ struct Mutant {
     before_tests: bool,
     /// The ids of its candidates.
     candidates: BTreeSet<String>,
+    /// Those that did not run its code themselves, as far as the run knows.
+    others: BTreeSet<String>,
 }
 
 /// One pass over a plan's PHP mutants.
@@ -223,8 +227,12 @@ impl Pass<'_> {
                 self.write(&mutant.id, "error", None, (0, 0), Some(why));
                 continue;
             };
-            let candidates = mutant.candidates.iter();
-            let tests = candidates.filter_map(|candidate| plan.tests.get(candidate.test));
+            let ids = |candidates: &[PlanCandidate]| {
+                let tests = candidates.iter();
+                let tests = tests.filter_map(|candidate| plan.tests.get(candidate.test));
+                tests.map(|test| test.id.clone()).collect::<BTreeSet<_>>()
+            };
+            let ran_it = mutant.ran_it.min(mutant.candidates.len());
             self.mutants.push(Mutant {
                 id: mutant.id.clone(),
                 number: *number,
@@ -235,7 +243,8 @@ impl Pass<'_> {
                     .candidates
                     .iter()
                     .any(|candidate| candidate.reason == "unattributed"),
-                candidates: tests.map(|test| test.id.clone()).collect(),
+                candidates: ids(&mutant.candidates),
+                others: ids(&mutant.candidates[ran_it..]),
             });
         }
         drop(places);
@@ -321,6 +330,10 @@ impl Pass<'_> {
                 before_tests: of.before_tests,
                 candidates: {
                     let there = of.candidates.iter();
+                    there.filter_map(|test| places.get(test).copied()).collect()
+                },
+                others: {
+                    let there = of.others.iter();
                     there.filter_map(|test| places.get(test).copied()).collect()
                 },
             })

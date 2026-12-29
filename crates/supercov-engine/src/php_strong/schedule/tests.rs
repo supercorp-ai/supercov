@@ -55,6 +55,7 @@ fn wanted(mutant: usize, candidates: &[usize]) -> Wanted {
         own_file: false,
         before_tests: false,
         candidates: candidates.to_vec(),
+        others: HashSet::new(),
     }
 }
 
@@ -228,6 +229,17 @@ fn the_order_of_mutants() {
     // The memory and the time a mutant gets come from what its tests need.
     let job = suite.round.mutated(0, None, false);
     assert_eq!((job.seconds, job.memory), (11, 600 << 20));
+}
+
+/// What ran a mutant's code comes before a quicker test that did not, and
+/// brings the rest of its class.
+#[test]
+fn tests_that_ran_a_mutant_s_code_come_first() {
+    let mut mutant = wanted(0, &[0, 1, 2]);
+    mutant.others = HashSet::from([0, 1]);
+    let mut suite = Suite::of(&[0, 1, 1], vec![mutant], 1, |_| Passes);
+    assert_eq!(suite.run()[&0], Finding::Survived);
+    assert_eq!(suite.jobs_of(Some(0)), [[2, 1, 0]]);
 }
 
 /// Tests are taken by how long they take, in steps, and those of a class

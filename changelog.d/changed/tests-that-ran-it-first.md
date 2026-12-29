@@ -1,0 +1,1 @@
+- `supercov mutants` runs the tests that ran a mutant's code before those that only may have caused it to run. In PHP suites whose data providers use the code they test, that second kind can be every test.

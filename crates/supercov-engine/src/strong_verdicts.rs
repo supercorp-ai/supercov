@@ -470,6 +470,7 @@ mod tests {
             server_ran: false,
             passed_before: 0,
             covering: candidates.len(),
+            ran_it: 0,
             statement: None,
             function: None,
             function_hit_by: BTreeMap::new(),

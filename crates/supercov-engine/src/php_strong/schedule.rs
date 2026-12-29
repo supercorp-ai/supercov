@@ -30,6 +30,8 @@ pub(super) struct Wanted {
     /// test's data does: a fork of the loaded suite has done that already.
     pub(super) before_tests: bool,
     pub(super) candidates: Vec<usize>,
+    /// Those of them that did not run its code themselves.
+    pub(super) others: HashSet<usize>,
 }
 
 /// What the pass allows a process.
@@ -405,7 +407,7 @@ impl Round {
                 });
                 continue;
             }
-            tests.sort_by_key(|test| (self.step(*test), *test));
+            tests.sort_by_key(|test| (wanted.others.contains(test), self.step(*test), *test));
             trials.push((at, wanted.own_file, self.lists.of(self.together(tests))));
         }
         trials.sort_by_key(|(at, own_file, list)| {
