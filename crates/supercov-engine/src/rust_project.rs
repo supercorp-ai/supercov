@@ -204,8 +204,15 @@ pub(crate) fn project_metadata(root: &Path) -> Option<CargoMetadata> {
 }
 
 impl CargoMetadata {
-    /// The same, with the project's paths as they are in its copy.
-    fn moved(mut self, root: &Path, workspace: &Path) -> Self {
+    /// The same, with the project's paths as they are in its copy. `None`
+    /// where the workspace is not the project's directory, and the copy is
+    /// asked: one above it is another there, or none.
+    fn moved(mut self, root: &Path, workspace: &Path) -> Option<Self> {
+        // On Windows Cargo leaves out the prefix that `root` may have.
+        let root = &crate::workspace::simplified(root.to_owned());
+        if self.workspace_root != *root {
+            return None;
+        }
         let mut paths = vec![&mut self.workspace_root];
         for package in &mut self.packages {
             paths.push(&mut package.manifest_path);
@@ -221,7 +228,7 @@ impl CargoMetadata {
                 *path = workspace.join(relative);
             }
         }
-        self
+        Some(self)
     }
 }
 
@@ -1200,9 +1207,10 @@ pub(crate) fn prepare_with_compiler(
     // fault-site: rust-project.workspace-root
     let workspace = canonical_directory(workspace)?;
     let started = std::time::Instant::now();
-    let ((cfg, compiler), metadata) = crate::threads::both(compilation, || match metadata {
-        Some((metadata, root)) => Ok(metadata.moved(root, &workspace)),
-        None => cargo_metadata(&workspace),
+    let ((cfg, compiler), metadata) = crate::threads::both(compilation, || {
+        metadata
+            .and_then(|(metadata, root)| metadata.moved(root, &workspace))
+            .map_or_else(|| cargo_metadata(&workspace), Ok)
     });
     let cfg = cfg.as_ref();
     let metadata = metadata?;
@@ -1835,6 +1843,36 @@ mod tests {
             }
         }
         assert!(ruled_out > 20, "{ruled_out}");
+    }
+
+    #[test]
+    fn what_cargo_says_of_a_project_is_moved_to_its_copy() {
+        let of = |workspace_root: &Path| {
+            CargoMetadata {
+            packages: serde_json::from_value(serde_json::json!([{
+                "id": "a", "name": "a",
+                "manifest_path": "/a/Cargo.toml",
+                "targets": [
+                    {"name": "a", "kind": ["lib"], "crate_types": ["lib"], "src_path": "/a/src/lib.rs"},
+                    {"name": "b", "kind": ["bin"], "crate_types": ["bin"], "src_path": "/b/main.rs"},
+                ],
+            }]))
+            .unwrap(),
+            workspace_members: vec!["a".into()],
+            workspace_root: workspace_root.to_owned(),
+        }
+        };
+        let (root, copy) = (Path::new("/a"), Path::new("/a/copy"));
+        let moved = of(root).moved(root, copy).unwrap();
+        assert_eq!(moved.workspace_root, copy);
+        assert_eq!(moved.packages[0].manifest_path, copy.join("Cargo.toml"));
+        let sources = moved.packages[0].targets.iter();
+        let sources = sources.map(|target| target.src_path.clone());
+        assert_eq!(
+            sources.collect::<Vec<_>>(),
+            [copy.join("src/lib.rs"), "/b/main.rs".into()]
+        );
+        assert!(of(Path::new("/")).moved(root, copy).is_none());
     }
 
     #[test]
