@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::csharp_tools::{failed, last_lines, made_whole, short};
 use crate::fault_fs as fs;
 use crate::fault_process::Launch as _;
+use crate::swift_again::as_it_is;
 
 /// The hidden command that stands in for `swift`.
 pub const SWIFT_COMMAND: &str = "__swift";
@@ -169,11 +170,94 @@ pub(crate) struct Toolchain {
     pub(crate) host: PathBuf,
 }
 
+/// What a compiler said of itself, and what that holds for.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Told {
+    key: String,
+    info: Value,
+}
+
+/// The compiler that `file` is, where it is one: with Swift's own libraries
+/// beside it. One that picks another, as `swiftly` does, has none.
+fn compiler_at(file: &Path) -> Option<PathBuf> {
+    let file = std::fs::canonicalize(file).ok()?;
+    let toolchain = file.parent().and_then(Path::parent);
+    toolchain
+        .is_some_and(|toolchain| toolchain.join("lib/swift").is_dir())
+        .then_some(file)
+}
+
+/// The compiler that is started as `file`. On a Mac `/usr/bin/swiftc` starts
+/// that of the Xcode which was chosen, unless a variable names another.
+#[cfg(target_os = "macos")]
+fn compiler_behind(file: &Path, environment: &[(OsString, OsString)]) -> Option<PathBuf> {
+    if file != Path::new("/usr/bin/swiftc") {
+        return compiler_at(file);
+    }
+    let choosing = ["DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS"];
+    let mut names = environment.iter().map(|(name, _)| name);
+    if names.any(|name| choosing.iter().any(|choosing| name == choosing)) {
+        return None;
+    }
+    let chosen = std::fs::read_link("/var/db/xcode_select_link");
+    let chosen = chosen.unwrap_or_else(|_| "/Applications/Xcode.app/Contents/Developer".into());
+    compiler_at(&chosen.join("Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"))
+        .or_else(|| compiler_at(&chosen.join("usr/bin/swiftc")))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn compiler_behind(file: &Path, _: &[(OsString, OsString)]) -> Option<PathBuf> {
+    compiler_at(file)
+}
+
+/// What the compiler's answer about itself is of, where that can be said: its
+/// programs, by when they were written, and every variable.
+fn told_for(environment: &[(OsString, OsString)]) -> Option<String> {
+    let compiler = compiler_behind(&found(environment, "swiftc"), environment)?;
+    let mut key = Sha256::new();
+    for name in ["swift-driver", "swift-frontend", "swiftc"] {
+        key.update(as_it_is(&compiler.with_file_name(name)));
+    }
+    let mut environment = environment.to_vec();
+    environment.sort();
+    key.update(format!("{compiler:?} {environment:?}"));
+    Some(short(key))
+}
+
+/// What the compiler says of itself. Starting it takes as long as all else
+/// that comes before an unchanged package's tests, so its answer is kept in
+/// `home`.
+fn told(environment: &[(OsString, OsString)], home: &Path) -> Result<Value, String> {
+    let kept = home.join("toolchain.json");
+    let key = told_for(environment);
+    // fault-site: swift-tools.told
+    let known = fs::read(&kept).unwrap_or_default();
+    let known = serde_json::from_slice::<Told>(&known).ok();
+    let known = known.filter(|known| key.as_ref() == Some(&known.key));
+    if let Some(known) = known {
+        return Ok(known.info);
+    }
+    let output = run(environment, "swiftc", &["-print-target-info"], None)?;
+    let info = serde_json::from_slice::<Value>(&output.stdout)
+        .map_err(|error| format!("swiftc -print-target-info: {error}"))?;
+    let told = key.map(|key| Told {
+        key,
+        info: info.clone(),
+    });
+    if let Some(told) = told {
+        let told = serde_json::to_vec(&told).expect("plain data serializes");
+        // The next run asks again.
+        // fault-site: swift-tools.keep
+        let _ = fs::write(&kept, told);
+    }
+    Ok(info)
+}
+
 impl Toolchain {
-    pub(crate) fn of(environment: Vec<(OsString, OsString)>) -> Result<Self, String> {
-        let output = run(&environment, "swiftc", &["-print-target-info"], None)?;
-        let info = serde_json::from_slice::<Value>(&output.stdout)
-            .map_err(|error| format!("swiftc -print-target-info: {error}"))?;
+    /// The Swift on the path of `environment`. What it says of itself is kept
+    /// in `home`.
+    pub(crate) fn of(environment: Vec<(OsString, OsString)>, home: &Path) -> Result<Self, String> {
+        let info = told(&environment, home)?;
         let said = info["compilerVersion"].as_str().unwrap_or_default();
         let resources = info["paths"]["runtimeResourcePath"]
             .as_str()
@@ -550,8 +634,57 @@ mod tests {
         let compiler = root.join("swiftc");
         fs::write(&compiler, "#!/bin/sh\necho hello\n").unwrap();
         fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let why = Toolchain::of(vec![("PATH".into(), root.clone().into())]).unwrap_err();
+        let path = vec![("PATH".into(), root.clone().into())];
+        let why = Toolchain::of(path, &root).unwrap_err();
         assert!(why.starts_with("swiftc -print-target-info: "), "{why}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A compiler is asked what it is once, until it or a variable is another.
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_is_asked_what_it_is_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let name = format!("supercov-swift-asked-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let compiler = root.join("usr/bin/swiftc");
+        let is = |version: &str| {
+            let text = format!(
+                "#!/bin/sh\necho >> \"$HERE/asked\"\necho '{{\"compilerVersion\": \"Swift version {version}\"}}'\n"
+            );
+            fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+            fs::write(&compiler, text).unwrap();
+            fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        is("6.4");
+        let asks = |more: &str| {
+            let given = [
+                ("PATH", OsString::from(compiler.parent().unwrap())),
+                ("HERE", root.clone().into()),
+                ("MORE", more.into()),
+            ];
+            let given = given.map(|(name, value)| (name.into(), value)).into();
+            let version = Toolchain::of(given, &root).unwrap().version;
+            let asked = fs::remove_file(root.join("asked")).is_ok();
+            (version, asked)
+        };
+        // Without Swift's libraries beside it, it may be one that picks one.
+        assert_eq!(asks(""), ((6, 4), true));
+        assert_eq!(asks(""), ((6, 4), true));
+        fs::create_dir_all(root.join("usr/lib/swift")).unwrap();
+        assert_eq!(asks(""), ((6, 4), true));
+        assert_eq!(asks(""), ((6, 4), false));
+        assert_eq!(asks("1"), ((6, 4), true));
+        assert_eq!(asks("1"), ((6, 4), false));
+        is("6.10");
+        assert_eq!(asks("1"), ((6, 10), true));
+        assert_eq!(asks("1"), ((6, 10), false));
+        // An answer that cannot be kept is asked for again.
+        fs::remove_file(root.join("toolchain.json")).unwrap();
+        fs::create_dir(root.join("toolchain.json")).unwrap();
+        assert_eq!(asks("1"), ((6, 10), true));
+        assert_eq!(asks("1"), ((6, 10), true));
+        assert_eq!(compiler_at(&root.join("nothing")), None);
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -23743,7 +23743,8 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             // The processes the run starts: Cargo's metadata, the test
             // build, rustc's libdir and sysroot, a test binary's listing,
             // the test processes and the doctests'.
-            "spawn#rust-project.cargo-metadata => rust-project.cargo-metadata",
+            // The project and then the copy: one of the two is enough.
+            "spawn#rust-project.cargo-metadata,spawn#rust-project.cargo-metadata@2 => rust-project.cargo-metadata",
             // The copy's own path, resolved to read its module tree.
             "fs.canonicalize#rust-project.resolve-module-tree => rust-project.resolve-module-tree",
             "spawn#rust-test-runner.build-test-artifacts => rust-test-runner.build-test-artifacts",
