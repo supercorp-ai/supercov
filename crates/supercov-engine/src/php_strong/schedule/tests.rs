@@ -29,6 +29,8 @@ struct Suite<F> {
     jobs: Vec<(Option<usize>, Vec<usize>, bool)>,
     /// The jobs whose process is lost, by how many jobs there were before.
     lost: Vec<usize>,
+    /// Whether a process cannot fork, and starts anew for each job.
+    anew: bool,
     strict: bool,
 }
 
@@ -67,6 +69,7 @@ impl<F: Fn(Run) -> Does> Suite<F> {
             does,
             jobs: Vec::new(),
             lost: Vec::new(),
+            anew: false,
             strict: true,
         }
     }
@@ -82,7 +85,7 @@ impl<F: Fn(Run) -> Does> Suite<F> {
             classes: BTreeMap::from([("Vendor".to_owned(), true)]),
             memory: 300 << 20,
             ms: 1,
-            cold: job.cold,
+            cold: job.cold || self.anew,
         };
         let mut before = Vec::new();
         for test in self.round.lists.tests(job.list) {
@@ -444,6 +447,62 @@ fn code_that_runs_before_the_tests() {
     assert_eq!(cold.count(), 3);
 }
 
+/// A test that did not run a mutant's code itself can only see it in what is
+/// made before the tests: those that did are tried first, then all of them in
+/// a suite made with the mutant, and only then the others in one made without.
+#[test]
+fn code_that_runs_before_the_tests_and_in_some_of_them() {
+    let mutant = |number: usize, others: &[usize]| Wanted {
+        before_tests: true,
+        others: others.iter().copied().collect(),
+        ..wanted(number, &[0, 1, 2])
+    };
+    let mutants = || {
+        let own_file = Wanted {
+            own_file: true,
+            ..mutant(4, &[0, 1])
+        };
+        let (none, all) = (mutant(2, &[]), mutant(3, &[0, 1, 2]));
+        vec![mutant(0, &[0, 1]), mutant(1, &[0, 1]), none, all, own_file]
+    };
+    let does = |run: Run| match (run.mutant, run.cold, run.test) {
+        (Some(0), true, 2) => Fails,
+        _ => Passes,
+    };
+    let of = |suite: &Suite<_>, mutant: usize| {
+        let jobs = suite.jobs.iter();
+        let jobs = jobs.filter(|(theirs, ..)| *theirs == Some(mutant));
+        let jobs = jobs.map(|(_, ran, cold)| (ran.clone(), *cold));
+        jobs.collect::<Vec<_>>()
+    };
+    let mut suite = Suite::of(&[0, 1, 2], mutants(), 1, does);
+    let found = suite.run();
+    assert_eq!(found[&0], killed(2));
+    assert_eq!(of(&suite, 0), [(vec![2], false), (vec![2], true)]);
+    for survivor in 1..5 {
+        assert_eq!(found[&survivor], Finding::Survived);
+    }
+    let own = [(vec![2], false), (vec![2, 0, 1], true), (vec![0, 1], false)];
+    assert_eq!(of(&suite, 1), own);
+    let all = vec![0, 1, 2];
+    assert_eq!(of(&suite, 2), [(all.clone(), false), (all.clone(), true)]);
+    assert_eq!(of(&suite, 3), [(all.clone(), true), (all.clone(), false)]);
+    let first = vec![2, 0, 1];
+    assert_eq!(
+        of(&suite, 4),
+        [(first.clone(), false), (first.clone(), true)]
+    );
+
+    // Where a process cannot fork, each is made with its mutant.
+    let mut suite = Suite::of(&[0, 1, 2], mutants(), 1, does);
+    suite.anew = true;
+    let found = suite.run();
+    assert_eq!(found[&1], Finding::Survived);
+    assert_eq!(of(&suite, 1), [(vec![2], false), (first.clone(), true)]);
+    assert_eq!(of(&suite, 2), [(all, false)]);
+    assert_eq!(of(&suite, 4), [(first, false)]);
+}
+
 /// What a process was doing when it was lost is done again, once.
 #[test]
 fn a_process_that_is_lost() {
@@ -538,6 +597,7 @@ fn a_control_that_ends_early() {
         wanted: 0,
         list,
         cold: false,
+        then: Vec::new(),
         again: false,
         tests: 0,
         ms: 0,

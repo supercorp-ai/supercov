@@ -314,6 +314,19 @@ try {
     rmSync(resolve(project, 'tests/unit/SlowTest.php'));
   }
 
+  // What it takes to build the suite is not said to hang where that has to be
+  // done with the mutant on: a method's visibility is in its declaration.
+  writeFileSync(resolve(project, 'src/Loads.php'), "<?php\n\nnamespace App;\n\nfinal class Loads\n{\n    public static function sum(int $n): int\n    {\n        $sum = 0;\n        while ($n > 0) {\n            $sum += $n;\n            $n--;\n        }\n        return $sum;\n    }\n\n    public static function twice(int $n): int\n    {\n        return $n * 2;\n    }\n}\n");
+  writeFileSync(resolve(project, 'tests/unit/LoadsTest.php'), "<?php\n\nuse App\\Loads;\nuse PHPUnit\\Framework\\TestCase;\n\nrequire_once __DIR__ . '/../../src/Loads.php';\n\nLoads::sum(1500000);\n\nfinal class LoadsTest extends TestCase\n{\n    public function testTwice(): void\n    {\n        $this->assertSame(6, Loads::twice(3));\n    }\n}\n");
+  measured(project, phpunit('unit', '--filter', 'LoadsTest'));
+  const loads = supercov(project, ['runs', 'latest', 'mutants', 'test']);
+  assert.equal(loads.status, 0, loads.stderr);
+  const { mutants: loading } = query(project, ['mutants', '--limit', '100']);
+  const hidden = loading.filter(({ id }) => /^src\/Loads\.php:18:.*:PublicVisibility:/u.test(id));
+  assert.deepEqual(hidden.map(({ strong }) => strong?.status), ['killed'], JSON.stringify(loading));
+  rmSync(resolve(project, 'src/Loads.php'));
+  rmSync(resolve(project, 'tests/unit/LoadsTest.php'));
+
   // A run that cannot be moved into the store says so, and none is published.
   const unpublished = supercov(project, ['--', ...phpunit('unit')], { SUPERCOV_TEST_FAULT: 'fs.rename#lifecycle.publish-run-with-fault.rename' });
   assert.notEqual(unpublished.status, 0, unpublished.stderr);
