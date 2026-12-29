@@ -134,9 +134,7 @@ jobs:
         with:
           shared-key: ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       # What the JVM tests' Maven and Gradle fetch, kept: fetched every run, a
       # plugin Maven Central did not serve failed a test on 2026-11-05. And
       # their own retries turned up for what is still fetched.
@@ -480,9 +478,7 @@ jobs:
       - if: steps.worker-build.outputs.cache-hit != 'true'
         run: cargo install worker-build --version 0.8.7 --locked
       # The cargo-test gate runs its Worker under `cargo nextest run` too.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       - uses: ./.github/actions/npm-ci
       # The mutants gate's suite opens a page too.
       - if: matrix.gate == 'rust-worker-playwright-mutants'

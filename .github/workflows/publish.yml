@@ -287,17 +287,28 @@ jobs:
           set -euo pipefail
           tag="v${RELEASE_VERSION}"
           node scripts/release-notes.mjs > /tmp/release-notes.md
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag already exists; attaching its files again."
-            gh release upload "$tag" \
-              native-release/*.tgz native-release/*.whl native-release/*.gem gemini-release/*.tar.gz --clobber
-          else
-            gh release create "$tag" \
-              --target "$RELEASE_SHA" \
-              --title "Release ${RELEASE_VERSION}" \
-              --notes-file /tmp/release-notes.md \
-              native-release/*.tgz native-release/*.whl native-release/*.gem gemini-release/*.tar.gz
-          fi
+          files=(native-release/*.tgz native-release/*.whl native-release/*.gem gemini-release/*.tar.gz)
+          publish() {
+            if gh release view "$tag" > /dev/null 2>&1; then
+              echo "$tag already exists; attaching its files again."
+              gh release upload "$tag" "${files[@]}" --clobber &&
+                gh release edit "$tag" --draft=false
+            else
+              gh release create "$tag" \
+                --target "$RELEASE_SHA" \
+                --title "Release ${RELEASE_VERSION}" \
+                --notes-file /tmp/release-notes.md \
+                "${files[@]}"
+            fi
+          }
+          # GitHub answered 5.4.2's request with an error of its own (500),
+          # which held back every channel that comes after the release.
+          for wait in 15 60 180; do
+            if publish; then exit 0; fi
+            echo "Not published; trying again in ${wait} s."
+            sleep "$wait"
+          done
+          publish
 
   # The Gradle plugin on the Gradle Plugin Portal, and the Maven plugin on
   # Maven Central. Each is off until its repository variable is set, to `every`

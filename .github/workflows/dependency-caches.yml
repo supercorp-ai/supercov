@@ -94,9 +94,7 @@ jobs:
         with:
           shared-key: ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       - uses: ./.github/actions/npm-ci
       # engine-integrations' and rust-wasm-js's Chromium libraries.
       - uses: ./.github/actions/system-packages
@@ -135,9 +133,7 @@ jobs:
           shared-key: compatibility
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: steps.rust-cache.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+        uses: ./.github/actions/nextest
       # What Compatibility's jobs build: the workspace's tests, the JVM tests,
       # the CLI.
       - if: steps.rust-cache.outputs.cache-hit != 'true'
@@ -173,9 +169,7 @@ jobs:
         with:
           shared-key: compatibility
           save-if: false
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       - name: Build the JVM tests and the CLI
         shell: bash
         run: |
@@ -232,9 +226,7 @@ jobs:
           [ "$RUNNER_OS" = Windows ] && jar=$(cygpath -w "$jar")
           echo "JUNIT_CONSOLE_JAR=$jar" >> "$GITHUB_ENV"
       - uses: ./.github/actions/apache-ant
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.140
+      - uses: ./.github/actions/nextest
       - uses: actions/download-artifact@v5
         with:
           name: jvm-tests-${{ matrix.os }}
