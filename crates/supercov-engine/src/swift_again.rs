@@ -309,9 +309,11 @@ fn made_of(starts: &[Start], copy: &Path) -> Vec<String> {
 /// it had, those and its variables, each with a zero after it.
 fn start_of(said: &[u8]) -> Option<Start> {
     let said = std::str::from_utf8(said.strip_suffix(b"\0")?).ok()?;
+    let (directory, said) = said.split_once('\0')?;
+    let directory = PathBuf::from(directory);
+    let (count, said) = said.split_once('\0')?;
+    let count = count.parse::<usize>().ok()?;
     let mut parts = said.split('\0');
-    let directory = PathBuf::from(parts.next()?);
-    let count = parts.next()?.parse::<usize>().ok()?;
     let words = parts.by_ref().take(count).map(str::to_owned);
     let words = words.collect::<Vec<_>>();
     // One that lists tests says so to SwiftPM alone.
@@ -681,6 +683,7 @@ mod tests {
             &["sh"][..],
             &[],
             &["/bin/sh", "--list-tests"],
+            &["/bin/sh", "/bin/swiftpm-xctest-helper"],
             &["/bin/sh", "/gone/tests.xml"],
         ] {
             copy.started("2", words);
@@ -691,13 +694,30 @@ mod tests {
             &b"\xff\0"[..],
             b"/\0",
             b"/\0many\0",
+            b"/\0many\0/bin/sh\0",
             b"/\x003\0/bin/sh\0",
             b"cut",
         ] {
             write(&second, said).unwrap();
             assert!(!copy.keep(true), "{said:?}");
         }
-        std::fs::remove_file(second).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        assert!(!copy.keep(true));
+        std::fs::remove_dir(second).unwrap();
+        assert!(copy.keep(true));
+        // What was kept, and what the key was, have to be read again.
+        write(&kept_in(&copy.place()), b"cut").unwrap();
+        copy.wanted(|wanted| assert!(wanted.known("a").is_none()));
+        let asked = of_process(&copy.place(), std::process::id(), "asked");
+        let said = std::fs::read(&asked).unwrap();
+        write(&asked, b"cut").unwrap();
+        assert!(!copy.keep(true));
+        std::fs::remove_file(&asked).unwrap();
+        std::fs::create_dir(&asked).unwrap();
+        assert!(!copy.keep(true));
+        std::fs::remove_dir(&asked).unwrap();
+        write(&asked, &said).unwrap();
         assert!(copy.keep(true));
         // Another `swift` of the same run, which nothing is known of.
         write(&of_process(&copy.place(), 1, "asked"), b"{}").unwrap();
