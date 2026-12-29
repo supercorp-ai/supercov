@@ -1,1 +1,1 @@
-- A Rust run after an edit prepares its copy in about a quarter less time: Cargo is asked for the workspace while the compilers are asked for their versions, and only files that can name another file are parsed to find modules.
+- A Rust run after an edit prepares its copy in about a fifth less time: Cargo is asked for the workspace while the compilers are asked for their versions, and only files that can name another file are parsed to find modules.
