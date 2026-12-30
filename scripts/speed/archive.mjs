@@ -5,8 +5,8 @@ import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 
 // Bytes no JSON holds: a record's reference to an id of `result-ids.json`, its
-// list of hits, and its list of decisions.
-const [REFERENCE, HITS, DECISIONS] = [1, 2, 3];
+// list of hits, and its list of decisions and ordered Rust events.
+const [REFERENCE, HITS, DECISIONS, EVENTS] = [1, 2, 3, 4];
 const CONDITION = { '00': null, '01': false, '10': true };
 
 // `record` as it was before it was packed. An id is how far its place is from
@@ -18,6 +18,7 @@ export function withIds(record, ids) {
   const number = () => {
     let sum = 0n;
     for (let shift = 0n; ; shift += 7n) {
+      if (at >= record.length || shift >= 63n) throw new Error('invalid packed number');
       const byte = record[at++];
       sum |= BigInt(byte & 0x7f) << shift;
       if (byte < 0x80) return sum;
@@ -35,10 +36,24 @@ export function withIds(record, ids) {
     const values = bits.slice(1, -1).match(/../g) ?? [];
     return { values: values.map((bits) => CONDITION[bits]), outcome: bits.endsWith('1') };
   };
+  const signed = n => (n >> 1n) ^ -(n & 1n);
+  const events = () => {
+    let phase = 0n;
+    const data = [];
+    const count = Number(number());
+    for (let i = 0; i < count; i += 1) {
+      const code = number();
+      const explicit = code & 1n;
+      const delta = explicit ? signed(number()) : 1;
+      if (explicit) phase = number();
+      data.push(delta, phase, 1, signed(code >> 1n));
+    }
+    return `[${data.join(',')}]`;
+  };
   let from = 0;
   while (at < record.length) {
     const code = record[at];
-    if (code < REFERENCE || code > DECISIONS) {
+    if (code < REFERENCE || code > EVENTS) {
       at += 1;
       continue;
     }
@@ -46,6 +61,7 @@ export function withIds(record, ids) {
     at += 1;
     if (code === REFERENCE) pieces.push(id());
     else if (code === HITS) pieces.push(Buffer.from(JSON.stringify(list(() => id().toString()))));
+    else if (code === EVENTS) pieces.push(Buffer.from(events()));
     else {
       const decisions = list(() => ({ id: id().toString(), vectors: list(evaluation) }));
       pieces.push(Buffer.from(JSON.stringify(decisions)));
