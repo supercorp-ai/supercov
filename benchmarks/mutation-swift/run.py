@@ -332,8 +332,23 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    path = "Sources/Logging/Handlers/StreamLogHandler.swift"
+    try:
+        supercov(0)
+    finally:
+        shutil.copyfile("/tmp/range-observations.jsonl", os.path.join(OUT, "selection.jsonl"))
+    text = open(os.path.join(SRC,path)).read().splitlines(keepends=True)
+    assert text[242][53]=="<"
+    for changed in [False, True]:
+        if changed:
+            text[242]=text[242][:53]+">="+text[242][54:]
+            open(os.path.join(SRC,path),"w").write("".join(text))
+        if run(f"compile-{changed}", ["swift","build","--build-tests"]) != 0:
+            raise SystemExit(1)
+        for group, filters in enumerate([["StreamLogHandlerTest"], ["streamLogHandlerOutputFormatWithOrderedMetadata"], ["streamLogHandlerEscapesControlCharactersByDefault"]]):
+            for trial in range(10):
+                flags = [value for test in filters for value in ["--filter", test]]
+                run(f"direct-{int(changed)}-{group}-{trial}", ["swift","test","--skip-build"]+flags, timeout=90)
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
