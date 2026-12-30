@@ -1,29 +1,14 @@
-name: Check the verdicts for the eShop confirmation page
+name: Check the verdicts for the eShop solution
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --profile measure -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-bin
-          path: target/measure/supercov
-
   compare:
-    needs: build
     name: ${{ matrix.mode }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 115
     strategy:
       fail-fast: false
       matrix:
@@ -39,9 +24,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
+          run-id: 52796027059
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bin
       - name: Record each attempt and each unmutated check
-        timeout-minutes: 27
+        timeout-minutes: 105
         env:
           TRIAL_COPY: ${{ matrix.mode }}
         run: |
@@ -52,12 +39,12 @@ jobs:
           cd "$RUNNER_TEMP/eshop"
           git checkout -q 8a1b25fbb6d1597debbff19489ba9cf2560c0416
           file=src/Web/Areas/Identity/Pages/Account/ConfirmEmail.cshtml.cs
-          for i in 1 2; do
+          for i in 1; do
             export TRIAL_LOG="$RUNNER_TEMP/out/$i"
             mkdir -p "$TRIAL_LOG"
             SUPERCOV_MUTANTS=1 "$cmd" -- dotnet test --project tests/FunctionalTests/FunctionalTests.csproj -f net11.0 > "$TRIAL_LOG/test.log" 2>&1
-            "$cmd" runs latest mutants test --file "$file"
-            "$cmd" runs latest mutants --format jsonl | jq -c --arg file "$file" 'select(.file==$file)' > "$TRIAL_LOG/verdicts.jsonl"
+            "$cmd" runs latest mutants test
+            "$cmd" runs latest mutants --format jsonl | tee "$TRIAL_LOG/all.jsonl" | jq -c --arg file "$file" 'select(.file==$file)' > "$TRIAL_LOG/verdicts.jsonl"
             jq -r '[.id,.strong.status,.strong.tests]|@tsv' "$TRIAL_LOG/verdicts.jsonl"
           done
       - uses: actions/upload-artifact@v4
