@@ -434,8 +434,16 @@ class _Inserter(ast.NodeTransformer):
     def visit_With(self, node: ast.With):
         return self._in_block(self.generic_visit, node)
 
+    def visit_Expr(self, node: ast.Expr) -> ast.AST:
+        if isinstance(node.value, (ast.Yield, ast.YieldFrom)):
+            node._scv_suspends = node.value._scv_statement = True
+            # Reserve the block for the finally that refreshes the slot.
+            return self._in_block(self.generic_visit, node)
+        return self.generic_visit(node)
+
     def visit_Yield(self, node: ast.AST) -> ast.AST:
-        self.askers = None
+        if not getattr(node, "_scv_statement", False):
+            self.askers = None
         return self.generic_visit(node)
 
     visit_YieldFrom = visit_Yield
@@ -676,7 +684,8 @@ class _Inserter(ast.NodeTransformer):
         """
         once: list = []
         repeated: list = []
-        self._hits_of(body, once, repeated)
+        suspends: list = []
+        self._hits_of(body, once, repeated, suspends)
         if len(repeated) < FEWEST_REPEATED:
             return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
@@ -704,29 +713,45 @@ class _Inserter(ast.NodeTransformer):
             targets=[ast.Tuple(elts=targets, ctx=ast.Store())],
             value=ast.Attribute(value=slot, attr="seen", ctx=ast.Load()),
         )
+        # A generator can resume in a different test, even by throw()
+        # or close(). Release the slot before yielding and fetch the
+        # resuming context before running any more of the generator.
+        for statements, index in reversed(suspends):
+            statement = statements[index]
+            release = ast.Assign(
+                targets=[name(of, ast.Store()) for of in names], value=ast.Constant(value=None)
+            )
+            resume = _at(copy.deepcopy(fetch), statement.lineno, statement.col_offset)
+            around = ast.Try(body=[statement], handlers=[], orelse=[], finalbody=[resume])
+            statements[index:index + 1] = [
+                _at(release, statement.lineno, statement.col_offset),
+                ast.copy_location(around, statement),
+            ]
         clear = ast.Delete(targets=[name(of, ast.Del()) for of in names])
         inner = ast.Try(body=body[position:], handlers=[], orelse=[], finalbody=[_at(clear, line, column)])
         inner.lineno, inner.col_offset = line, column
         inner.end_lineno, inner.end_col_offset = body[-1].end_lineno, body[-1].end_col_offset
         body[position:] = [_at(fetch, line, column), inner]
 
-    def _hits_of(self, body: list, once: list, repeated: list) -> None:
+    def _hits_of(self, body: list, once: list, repeated: list, suspends: list) -> None:
         """Where the hits of a function are in its statements: those in the
         body of a loop into `repeated`."""
         for index, statement in enumerate(body):
             if getattr(statement, "_scv_byte", None) is not None:
                 once.append((body, index))
+            elif getattr(statement, "_scv_suspends", False):
+                suspends.append((body, index))
             elif not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 looped = isinstance(statement, (ast.For, ast.While))
                 for field, value in _fields(statement):
                     if type(value) is list and value:
                         into = repeated if looped and field == "body" else once
                         if isinstance(value[0], ast.stmt):
-                            self._hits_of(value, into, repeated)
+                            self._hits_of(value, into, repeated, suspends)
                         # Handlers and cases have statements of their own.
                         elif isinstance(value[0], (ast.ExceptHandler, _CASE)):
                             for item in value:
-                                self._hits_of(item.body, into, repeated)
+                                self._hits_of(item.body, into, repeated, suspends)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         outer = self.vectors, self.askers
