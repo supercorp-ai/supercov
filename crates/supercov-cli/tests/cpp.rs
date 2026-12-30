@@ -374,6 +374,29 @@ fn edit_later(project: &Project, file: &str, from: &str, to: &str) {
     project.edit(file, from, to);
 }
 
+#[test]
+fn the_checkout_of_a_cpp_run_is_known_before_the_build() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project("cpp-checkout", &[(".gitignore", ".supercov/\n")]);
+    let revision = project.git(&["rev-parse", "HEAD"]);
+    for dirty in [false, true] {
+        if dirty {
+            project.write(
+                "src/w.c",
+                &format!("{}\n/* edited */\n", project.read("src/w.c")),
+            );
+        }
+        project.supercov(&["--", "make", "test"]).succeeds();
+        let recorded = project.read(&format!(".supercov/runs/{}/run.json", project.latest()));
+        let run: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+        let git = &run["integrity"]["git"];
+        assert_eq!(git["revision"], revision.trim());
+        assert_eq!(git["dirty"], dirty);
+    }
+}
+
 /// A program is a test, and what the makefile built stays in the copy.
 #[test]
 fn a_program_of_a_makefile_is_a_test() {
