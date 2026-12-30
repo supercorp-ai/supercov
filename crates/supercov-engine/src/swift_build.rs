@@ -1145,8 +1145,31 @@ package.targets += [
         // longer than all that is asked of the package before it is needed.
         let (toolchain, home) = (self.toolchain, self.home);
         let (rewriter, asked) = crate::threads::both(
-            || toolchain.rewriter(home),
-            || self.describe().and_then(|()| self.ask()),
+            || {
+                let start = Instant::now();
+                let made = toolchain.rewriter(home);
+                eprintln!("LAP2 rewriter {:?}", start.elapsed());
+                made
+            },
+            || -> Result<(), String> {
+                self.describe()?;
+                self.ask()?;
+                // While the rewriter is compiling, build just our own target.
+                // The normal build still uses the exact headers after rewriting.
+                if cfg!(target_os = "linux")
+                    && self.launch.tests
+                    && self.package.built.is_empty()
+                    && self.package.files.is_empty()
+                {
+                    self.furnish()?;
+                    let start = Instant::now();
+                    let mut args = vec!["build", "--target", "SupercovTests"];
+                    args.extend(self.launch.options.iter().map(String::as_str));
+                    let built = self.toolchain.run("swift", &args, Some(self.from));
+                    eprintln!("LAP2 runtime {:?} {:?}", start.elapsed(), built.map(drop));
+                }
+                Ok(())
+            },
         );
         asked?;
         let rewriter = rewriter?;
