@@ -1118,6 +1118,13 @@ impl Queue {
     }
 
     fn run(&self, pass: &Pass, projects: &[Project]) {
+        // When each edit needs the entire suite, the first answer can
+        // take several sampling intervals even on a busy machine.
+        let whole = held(&self.0).iter().flatten().all(|job| {
+            let project = &projects[job.project];
+            let choice = &project.choices[job.number];
+            choice.all || choice.likely.len() == project.cases.len()
+        });
         let load = Load::default();
         let work = || {
             let mut place = None;
@@ -1178,7 +1185,7 @@ impl Queue {
                 // is one more process for as long as they do.
                 let cores = load.take() / seen.elapsed().as_secs_f64();
                 seen = Instant::now();
-                idle = idle_looks(idle, cores, first);
+                idle = idle_looks(idle, cores, first, whole);
                 running.retain(|worker| !worker.is_finished());
                 if is_one_more(idle, running.len(), most, self.waiting()) {
                     running.push(start());
@@ -1202,8 +1209,8 @@ fn most_processes(first: usize, is_asked: bool) -> usize {
 }
 
 /// For how many looks on end the machine was idle, with `cores` at work now.
-fn idle_looks(before: u32, cores: f64, first: usize) -> u32 {
-    if cores + 1.2 < first as f64 {
+fn idle_looks(before: u32, cores: f64, first: usize, whole: bool) -> u32 {
+    if (!whole || cores > 0.0) && cores + 1.2 < first as f64 {
         before + 1
     } else {
         0
@@ -1287,7 +1294,9 @@ mod tests {
     #[test]
     fn an_idle_machine_has_more_processes() {
         assert_eq!([true, false].map(|asked| most_processes(4, asked)), [4, 12]);
-        assert_eq!([2.0, 3.5].map(|cores| idle_looks(1, cores, 4)), [2, 0]);
+        let counts = |whole| [0.0, 2.0, 3.5].map(|cores| idle_looks(1, cores, 4, whole));
+        assert_eq!(counts(false), [2, 2, 0]);
+        assert_eq!(counts(true), [0, 2, 0]);
         for (idle, running, most, waiting, expected) in [
             (2, 4, 12, 5, true),
             (1, 4, 12, 5, false),

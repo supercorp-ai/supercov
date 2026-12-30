@@ -1,0 +1,1 @@
+- When every C# mutant needs the entire suite, Supercov waits for a processor reading before adding workers. Starting many test hosts at once could otherwise slow down the run.
