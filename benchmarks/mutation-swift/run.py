@@ -354,9 +354,9 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    counts = [2, 4, 4, 2]
+    counts = [4, 8, 8, 4]
     if NAME == "swift-log":
-        counts += [2, 4, 4, 2]
+        counts += [4, 8, 8, 4]
     reference = {}
     totals = []
     for at, workers in enumerate(counts):
