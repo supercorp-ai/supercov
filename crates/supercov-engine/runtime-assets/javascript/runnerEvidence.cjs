@@ -2,7 +2,7 @@
 const { findSourceMap } = require("node:module");
 const { basename, dirname, isAbsolute, join, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
-const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex } = require("./atomic.cjs");
+const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex, writeFileWhole } = require("./atomic.cjs");
 const { SYNCS_EACH_TEST, callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
 const { closeSync, fsyncSync, openSync, readFileSync } = files;
@@ -370,7 +370,11 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
     if (SYNCS_EACH_TEST && scope)
         syncAttemptJournal(scope);
     if (snapshot) {
-        atomicWriteFileSync(resolve(evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
+        // Bun can stop a callback without running its finally. Publish the
+        // latest complete snapshot immediately, including for a running test.
+        // As with journals, only a durable run also syncs each change to disk.
+        const publish = SYNCS_EACH_TEST ? atomicWriteFileSync : writeFileWhole;
+        publish(resolve(evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
     } else {
         appendEvidenceRecord(evidenceDirectory, recorded.journal, payload);
     }
