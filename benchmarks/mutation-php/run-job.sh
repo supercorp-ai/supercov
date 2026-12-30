@@ -54,14 +54,6 @@ if [ "$project" = php-parser ]; then
   while read -r file; do filter+=(--file "$file"); done < <(find lib -name '*.php' ! -name Php7.php ! -name Php8.php)
 fi
 
-if [ "$tool" = infection ]; then
-  mkdir "$work/infection"
-  (cd "$work/infection" && composer init -q --name=benchmark/infection \
-    && composer config allow-plugins.infection/extension-installer true \
-    && composer require -q infection/infection:0.35.16)
-  jq -n --arg source "$source" --argjson excludes "$excludes" \
-    '{source: ({directories: [$source]} + if $excludes == [] then {} else {excludes: $excludes} end), mutators: {"@default": true}}' > infection.json
-fi
 mkdir "$work/pcov"
 printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$PWD/$source" > "$work/pcov/90.ini"
 with_pcov() { PHP_INI_SCAN_DIR=":$work/pcov" "$@"; }
@@ -79,25 +71,6 @@ seconds() {
     --argjson seconds "$(echo "$to - $from" | bc)" '$ARGS.named' | tee -a "$out/times.jsonl"
 }
 
-infection() {
-  local fresh exclude=()
-  fresh="$(mktemp -d)"
-  mkdir "$fresh/coverage" "$fresh/tmp"
-  [ "$project" != diff ] || exclude=(--exclude-source-from-xml-coverage)
-  seconds infection "$1" coverage "$out/infection-coverage-$1.log" with_pcov php vendor/bin/phpunit \
-    --coverage-xml="$fresh/coverage/coverage-xml" --log-junit="$fresh/coverage/junit.xml" "${exclude[@]}"
-  seconds infection "$1" mutants "$out/infection-$1.log" env TMPDIR="$fresh/tmp" php "$work/infection/vendor/bin/infection" \
-    --configuration=infection.json --threads="$jobs" --skip-initial-tests --coverage="$fresh/coverage" \
-    --no-progress --no-interaction --logger-github=false --logger-json="$out/infection-$1.json"
-  # It ends with 0 or, below a score, with 1: what it writes says that it ran.
-  [ -s "$out/infection-$1.json" ] || { tail -40 "$out/infection-$1.log" >&2; exit 1; }
-}
-
-pest() {
-  seconds pest-parallel "$1" mutants "$out/pest-parallel-$1.log" with_pcov php vendor/bin/pest --mutate --everything --covered-only --parallel
-  seconds pest "$1" mutants "$out/pest-$1.log" with_pcov php vendor/bin/pest --mutate --everything --covered-only
-}
-
 supercov() {
   # What an earlier round recorded is out of the way.
   [ ! -d .supercov ] || mv .supercov "$work/supercov-before-$1"
@@ -112,8 +85,27 @@ supercov() {
 { nproc; lscpu | grep 'Model name'; php -v; composer show 2>/dev/null | grep -E '^(phpunit/phpunit|pestphp/pest) '; } > "$out/machine.txt"
 # Once untimed: what an earlier run leaves in caches is there for both.
 with_pcov php "${command[@]}" > "$out/plain.log" 2>&1 || true
-for ((round = 0; round < rounds; round++)); do
-  if ((round % 2)); then supercov "$round"; "$tool" "$round"; else "$tool" "$round"; supercov "$round"; fi
-done
-php "$here/compare.php" "$project" "$tool" "$out" > "$out/summary.json"
-cat "$out/summary.json"
+after="$SUPERCOV_BIN"
+before="${SUPERCOV_BIN%/*}/before"
+SUPERCOV_BIN="$before" supercov 0
+SUPERCOV_BIN="$after" supercov 1
+if [ "$project" != diff ]; then
+  SUPERCOV_BIN="$after" supercov 2
+  SUPERCOV_BIN="$before" supercov 3
+fi
+python3 - "$out" <<'CHECK'
+import sys,json,pathlib
+out=pathlib.Path(sys.argv[1])
+files=sorted(out.glob('supercov-*.jsonl'))
+def results(file):
+    rows=[json.loads(line) for line in file.open()]
+    decisions={row['id']: (row['strong'] or {}).get('status') for row in rows}
+    assert len(rows)==len(decisions)>0
+    return decisions
+base=results(files[0])
+for path in files[1:]:
+    actual=results(path)
+    diff=[k for k in actual.keys()|base.keys() if actual.get(k)!=base.get(k)]
+    print(path,len(actual),len(diff),diff[:10])
+    assert base==actual
+CHECK

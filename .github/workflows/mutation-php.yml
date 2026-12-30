@@ -43,11 +43,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mutation-php
-      - run: cargo build --release -p supercov
+      - run: |
+          git fetch origin a095547c8956fcac460f6e288a8a06351dd42a8a
+          git checkout --detach a095547c8956fcac460f6e288a8a06351dd42a8a
+          cargo build --release -p supercov
+          mkdir -p "$RUNNER_TEMP/compare"
+          cp target/release/supercov "$RUNNER_TEMP/compare/before"
+          git checkout --detach "$GITHUB_SHA"
+          cargo build --release -p supercov
+          cp target/release/supercov "$RUNNER_TEMP/compare/supercov"
       - uses: actions/upload-artifact@v4
         with:
           name: supercov
-          path: target/release/supercov
+          path: ${{ runner.temp }}/compare
           retention-days: 3
 
   project:
@@ -77,27 +85,10 @@ jobs:
         with:
           name: supercov
           path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
+      - run: chmod +x "$RUNNER_TEMP/bin/supercov" "$RUNNER_TEMP/bin/before"
       - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" benchmarks/mutation-php/run-job.sh ${{ matrix.project }} out ${{ matrix.rounds }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: ${{ matrix.project }}
           path: out
-
-  summary:
-    needs: project
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: results
-      - run: |
-          for summary in results/*/summary.json; do
-            echo "### $(jq -r .project "$summary")"
-            echo '```json'
-            cat "$summary"
-            echo '```'
-          done | tee -a "$GITHUB_STEP_SUMMARY"
