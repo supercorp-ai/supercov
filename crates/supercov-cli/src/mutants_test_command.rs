@@ -564,10 +564,10 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
                 "no run yet"
             } else if stale {
                 "the checkout changed since the latest run"
-            } else if changed_command {
-                "the test command changed"
             } else if let (true, Err(why)) = (own_run, &continued) {
                 why.as_str()
+            } else if changed_command {
+                "the test command changed"
             } else {
                 "the latest run recorded no values for its mutants"
             },
