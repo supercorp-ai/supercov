@@ -1,4 +1,4 @@
-name: Replay the UUID clock check alone and with the package
+name: Compare fresh Go mutation runs against both UUID clock tests
 on: workflow_dispatch
 permissions:
   contents: read
@@ -58,18 +58,30 @@ jobs:
             done
           done
           edit='version7.go:97:9-97:11:EqualityOperator:<'
-          cd unchanged
-          for group in full fixed; do
-            flags=()
-            if [ "$group" = fixed ]; then flags=(-run '^TestVersion7MonotonicityStrict$'); fi
-            for i in {1..8}; do
-              ../bin/supercov mutants --mutant "$edit" -- go test "${flags[@]}" ./... > "../out/$group-$i.log" 2>&1
-              ../bin/supercov runs latest mutants --format jsonl --output "../out/$group-$i.jsonl"
-              jq -ec --arg id "$edit" --arg group "$group" 'select(.id==$id)|[$group,.strong.status,.strong.killedBy,.strong.tests]' "../out/$group-$i.jsonl" >> ../out/answers.jsonl
+          for i in {1..5}; do
+            groups="one all file fixed"
+            if (( i % 2 == 0 )); then groups="fixed file all one"; fi
+            for group in $groups; do
+              copy=$(mktemp -d)
+              cp -R unchanged "$copy/module"
+              flags=()
+              select=()
+              case "$group" in
+                fixed) flags=(-run '^TestVersion7MonotonicityStrict$'); select=(--mutant "$edit") ;;
+                one) select=(--mutant "$edit") ;;
+                file) select=(--file version7.go) ;;
+              esac
+              log="$RUNNER_TEMP/out/$group-$i.log"
+              records="$RUNNER_TEMP/out/$group-$i.jsonl"
+              (cd "$copy/module" && "$RUNNER_TEMP/bin/supercov" mutants "${select[@]}" -- go test "${flags[@]}" ./...) > "$log" 2>&1 || { tail -12 "$log"; exit 1; }
+              grep -F 'switches for ' "$log"
+              grep -E 'ran [1-9][0-9]* mutant' "$log"
+              (cd "$copy/module" && "$RUNNER_TEMP/bin/supercov" runs latest mutants --format jsonl --output "$records")
+              jq -ec --arg id "$edit" --arg group "$group" 'select(.id==$id)|[$group,.strong.status,.strong.killedBy,.strong.tests]' "$records" >> out/answers.jsonl
             done
           done
-          awk '{$3=""; print}' ../out/plain.txt | sort | uniq -c
-          sort ../out/answers.jsonl | uniq -c
+          awk '{$3=""; print}' out/plain.txt | sort | uniq -c
+          sort out/answers.jsonl | uniq -c
       - uses: actions/upload-artifact@v4
         if: always()
         with:
