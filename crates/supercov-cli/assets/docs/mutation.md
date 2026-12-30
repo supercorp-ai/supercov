@@ -1209,19 +1209,23 @@ verdicts against those under CPython 3.12 and `python -m pytest`:
 The one difference is a mutant that passes `None` to `str.splitlines`:
 3.10's test fails with it, 3.12's passes.
 
-Wall time with mutmut at one child per CPU and Supercov's forks one per CPU,
-each tool on a machine of its own, 4-CPU Linux machines (AWS m8a.xlarge),
-2026-11-22, parse's pytest-cov off for both:
+In the [29 December 2026 timing run](https://github.com/supercorp-ai/supercov/actions/runs/52530874155),
+the tools took turns on the same four CPUs, with a separate checkout for
+each. Each suite ran once before timing. Times are medians of five rounds
+and include Supercov's measured run and strong pass.
 
-| Project | Mutants | mutmut | Supercov measure + strong |
-| --- | ---: | ---: | ---: |
-| python-slugify 9.2.0 | 1,124 | 23.6 s | 1.2 + 17.9 s |
-| cachetools 8.0.2 | 1,660 | 44.8 s | 1.6 + 43.6 s |
-| parse 1.22.4 | 1,306 | 56.5 s | 1.4 + 12.6 s |
-| humanize 4.17.0 | 1,348 | 152.3 s | 4.6 + 19.8 s |
+| Project | Mutants listed | Tried by mutmut / Supercov | mutmut | Supercov |
+| --- | ---: | ---: | ---: | ---: |
+| python-slugify 9.2.0 | 1,124 | 1,124 / 1,124 | 44.85 s | 35.77 s |
+| cachetools 8.0.2 | 1,660 | 1,660 / 1,660 | 96.64 s | 32.84 s |
+| parse 1.22.4 | 1,306 | 1,306 / 1,274 | 70.37 s | 20.14 s |
+| humanize 4.17.0 | 1,348 | 1,348 / 1,340 | 217.02 s | 27.56 s |
+| markupsafe 3.0.3 | 336 | 249 / 217 | 7.61 s | 2.27 s |
+| semver 3.0.4 | 765 | 765 / 765 | 26.37 s | 13.02 s |
 
-On the GitHub-hosted runners above: markupsafe, mutmut 7.8 s, Supercov
-0.8 + 1.4 s; semver, mutmut 23.6 s, Supercov 2.0 + 10.3 s.
+Both tools list the same number of mutants. Where Supercov ran fewer, it
+reported no coverage for the rest. The full kill matrix above checks which
+mutants the tests detect. The timing run uses each tool's own test selection.
 
 ### Rust, against cargo-mutants 27.1.0
 
@@ -1282,6 +1286,21 @@ down twice. Each earlier gap the benchmark found is fixed and held by a test (`C
 run, operator mutants that regroup their expression, unviable mutants no
 test reaches.
 
+[Six whole crates, 24 December 2026](https://github.com/supercorp-ai/supercov/actions/runs/51595014694).
+Both tools took turns on one Linux runner per crate, two mutants at a time.
+These are median wall times over three rounds, including builds and
+Supercov's measured run. The larger table above records the separate
+verdict comparison, including the crates that were too slow to finish.
+
+| Crate | Mutants listed | cargo-mutants | Supercov |
+| --- | ---: | ---: | ---: |
+| strsim 0.11.1 | 363 | 174.01 s | 40.28 s |
+| hex 0.4.3 | 104 | 91.73 s | 68.90 s |
+| semver 1.0.27 | 365 | 181.49 s | 23.02 s |
+| itoa 1.0.15 | 46 | 7.14 s | 1.53 s |
+| smallvec 1.15.1 | 458 | 238.68 s | 74.46 s |
+| unicode-width 0.2.1 | 383 | 421.10 s | 134.45 s |
+
 ### Java and Kotlin, against PIT 1.17.1
 
 Eight public projects pinned to a tag (`benchmarks/mutation-jvm/`), every
@@ -1289,26 +1308,29 @@ mutant joined by file, line, mutator and PIT's description (`supercov runs
 latest mutants pit`): PIT as a team runs it (each mutant until its first
 kill) and Supercov's measured run and strong pass, over the same source
 files, each project whole in one job, on GitHub's `ubuntu-latest` (4 vCPUs),
-4 PIT threads and 4 JVMs for the strong pass, 2026-12-23
-(`.github/workflows/mutation-jvm.yml`). Each tool ran once untimed first, so
-neither's downloads count. Times are in seconds, from one run. The runners
-differ, and the same project varies by up to half between runs: two more runs
-took 295 and 299 s on kotlinpoet, and 52 and 46 s on commons-csv.
+4 PIT threads and 4 JVMs for the strong pass. Both tools ran on the same
+machine for each project, after an untimed run to download dependencies.
 
-| Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov (measured + strong) |
+[29 December 2026](https://github.com/supercorp-ai/supercov/actions/runs/52530878883)
+covers commons-cli, typetools and picnic. The other five projects ran on
+[24 December](https://github.com/supercorp-ai/supercov/actions/runs/51588477856).
+Times are in seconds, including Supercov's measured run and strong pass.
+For typetools and picnic the table shows the median of five rounds in
+alternating order. Each other project ran once.
+
+| Project | Shape | PIT mutants | Supercov mutants | Joined | Agree | Soundness violations | PIT | Supercov |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 881 | 0 | 84 | 26 (6 + 20) |
-| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 99 | 86 (15 + 71) |
-| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 12 | 18 (7 + 11) |
-| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 922 | 916 | 915 | 914 | 1 | 656 | 320 (30 + 289) |
-| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,032 | 7 | 84 | 83 (24 + 59) |
-| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 630 | 333 | 322 | 321 | 1 | 38 | 49 (20 + 29) |
-| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle | 2,172 | 1,188 | 1,167 | 1,163 | 4 | 483 | 453 (73 + 380) |
-| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 112 (36 + 76) |
+| commons-cli 1.9.0 | Java, JUnit 5, Maven | 882 | 882 | 881 | 881 | 0 | 82.79 | 31.92 |
+| commons-csv 1.12.0 | Java, JUnit 5, Maven | 720 | 719 | 717 | 717 | 0 | 101.47 | 47.96 |
+| typetools 0.6.3 | Java, TestNG, Maven | 216 | 216 | 216 | 213 | 3 | 14.24 | 12.56 |
+| java-diff-utils 4.12 | Java, JUnit 5, Maven, multi-module | 922 | 916 | 915 | 914 | 1 | 427.92 | 274.22 |
+| Apache Ant 1.10.15 `util` | Java, JUnit 4 under Ant's `<junit>` | 2,083 | 2,056 | 2,039 | 2,032 | 7 | 89.39 | 68.79 |
+| picnic 0.5.0 | Kotlin, JUnit 4, Gradle | 630 | 333 | 322 | 321 | 1 | 55.13 | 52.09 |
+| kotlinpoet 1.14.2 | Kotlin, JUnit 4, Gradle | 2,172 | 1,188 | 1,167 | 1,163 | 4 | 577.79 | 358.64 |
+| aedile 3.0.4 | Kotlin, Kotest, Gradle | — | 28 | — | — | — | — | 216.66 |
 
-Supercov is slower on typetools and picnic, where it starts Maven or Gradle
-twice, to measure and to run the mutants, and the mutants themselves take a
-few seconds.
+The smallest leads were 1.68 s on typetools and 3.04 s on picnic. The Kotlin
+projects also show the largest differences in which mutants the tools list.
 
 PIT does not run Kotest, so aedile has no join: all 28 of its mutants are
 killed. Every soundness violation was checked, the mutant applied to the
@@ -1345,40 +1367,44 @@ compiler refuses (`unviable`). Details in `docs/design/jvm-mutation.md`.
 
 ### Go, against Gremlins 0.6.0
 
-Five modules at their tags, Gremlins with every test per mutant
-(`--integration`, `-count=1`), each tool on its own machine of the same type.
-Supercov's time is the whole of `supercov mutants -- go test ./...`, its
-measured run and builds included. 16 CPUs: AWS c8a.4xlarge, 2026-11-22. 4
-CPUs: GitHub's `ubuntu-latest`, 2026-12-03:
+[Five modules at their tags, 24 December 2026](https://github.com/supercorp-ai/supercov/actions/runs/51588778770).
+Both tools took turns on one GitHub-hosted Linux runner per module. Times
+are medians of three rounds. Gremlins ran every test per mutant
+(`--integration`, `-count=1`). Supercov's time includes the whole
+`supercov mutants -- go test ./...` command, builds and measured run included.
 
-| Module | Mutants | Killed (Gremlins / Supercov) | Unviable | 16 CPUs: Gremlins / Supercov | 4 CPUs: Gremlins / Supercov |
+| Module | Joined | Killed (Gremlins / Supercov) | Unviable | Gremlins | Supercov |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| go-humanize 1.0.1 | 332 | 234 / 211 | 84 | 15.5 / 12.3 s | 62.0 / 24.1 s |
-| btree 1.1.3 | 367 | 140 / 134 | 21 | 11.3 / 11.4 s | 43.7 / 18.5 s |
-| golang-lru 2.0.7 | 165 | 120 / 104 | 11 | 31.7 / 17.9 s | 137.8 / 27.9 s |
-| uuid 1.6.0 | 205 | 130 / 145 | 1 | 15.3 / 13.6 s | 94.8 / 31.5 s |
-| cast 1.7.1 | 190 | 129 / 122 | 7 | 9.4 / 8.8 s | 39.1 / 13.5 s |
+| go-humanize 1.0.1 | 332 | 234 / 211 | 84 | 65.62 s | 11.60 s |
+| btree 1.1.3 | 367 | 140 / 134 | 21 | 64.92 s | 16.25 s |
+| golang-lru 2.0.7 | 165 | 118 / 104 | 11 | 98.31 s | 18.55 s |
+| uuid 1.6.0 | 205 | 129 / 145 | 1 | 49.42 s | 16.09 s |
+| cast 1.7.1 | 190 | 129 / 122 | 7 | 46.04 s | 5.23 s |
 
-Gremlins counts mutants that do not compile as killed; Supercov counts them
-unviable. Supercov kills 16 mutants of go-humanize's and 16 of uuid's constant
-declarations, which Gremlins never runs. Gremlins runs one `go test` per
-mutant; Supercov builds each package's test binary once, and its measured run
-is most of its time on 16 CPUs. The remaining differences are a nested module
-and a `//go:build ignore` file Gremlins mutates and `go test ./...` never
-builds, time-dependent kills of clock arithmetic, and a flaky Example; none is
-a soundness violation.
+Gremlins counts some mutants that do not compile as killed. Supercov
+counts them as unviable. Supercov kills 16 mutants of go-humanize's and
+16 of uuid's constant declarations that Gremlins reports as uncovered.
+A nested module and a `//go:build ignore` file also contribute mutants
+that `go test ./...` never builds.
+
+Six shared mutants had opposite kill and survival verdicts. Applied by
+hand, the three in golang-lru passed all ten runs, as Supercov reported.
+The three in uuid failed 6, 2 and 1 times in ten runs respectively. All
+three outcomes depend on the clock, so a single run can give either verdict.
 
 ### Ruby, against mutant 0.17.1
 
-On GitHub's `ubuntu-24.04` runners (4 CPUs, Ruby 3.4, 4 jobs for both
-tools), 2026-12-03, mutant with every test a candidate for every subject
-(`.github/workflows/mutation-ruby.yml`):
+[24 December 2026](https://github.com/supercorp-ai/supercov/actions/runs/51594933285).
+Each project ran once on one GitHub-hosted Linux runner with four CPUs,
+Ruby 3.4 and four jobs per tool. Every test was a candidate for every
+subject in mutant. Supercov's total includes its measured run and strong
+pass. The two tools agreed on all 4,977 shared mutants.
 
-| Project | mutant's mutants | Joined | Disagreements | mutant | Supercov measure + strong |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| dry-inflector 1.3.1 (RSpec) | 2,061 | 2,061 | 0 | 274.6 s | 2.9 + 181.1 s |
-| dotenv 3.2.0 (RSpec) | 1,345 | 1,345 | 0 | 159.0 s | 1.3 + 146.4 s |
-| erubi 1.13.1 (Minitest) | 1,571 | 1,571 | 0 | 35.4 s | 0.5 + 5.3 s |
+| Project | mutant's mutants | Supercov's mutants | Joined | Disagreements | mutant | Supercov |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| dry-inflector 1.3.1 (RSpec) | 2,061 | 2,061 | 2,061 | 0 | 238.29 s | 155.67 s |
+| dotenv 3.2.0 (RSpec) | 1,345 | 2,330 | 1,345 | 0 | 204.24 s | 188.70 s |
+| erubi 1.13.1 (Minitest) | 1,571 | 1,655 | 1,571 | 0 | 38.48 s | 5.03 s |
 
 mutant has no test-unit or Cucumber integration; on ostruct 0.6.3 (test-unit,
 824 mutants run) and json_test_data 1.2.0 (Cucumber, 1,313, checked in eight
