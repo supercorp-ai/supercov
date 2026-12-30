@@ -656,6 +656,74 @@ with tempfile.TemporaryDirectory() as temporary:
     assert probes._text_of(str(path) + '.none') is None
 `))
 
+test('a comprehension reads the iterator when Python does and marks only its first step', { skip }, () => run(fixture + `
+import ast, asyncio, types
+from supercov_instrument import _Inserter
+from supercov_runtime import Runtime
+source = """
+def stream(it):
+    return (x for x in it)
+def collect(it):
+    return [x for x in it]
+def nested(it):
+    return [x for sub in [it] for x in sub]
+def astream(it):
+    return (x async for x in it)
+async def acollect(it):
+    return [x async for x in it]
+"""
+tree = ast.parse(source)
+plan = probes.FileProbes("file.py", {}, 0)
+plan.loops = {(n.lineno, n.col_offset, n.end_lineno, n.end_col_offset): (1, 2)
+              for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in ("it", "sub")}
+_Inserter(plan, probes.PROBE_NAMES, False).visit(tree)
+rt = Runtime.__new__(Runtime)
+rt.hits_var = types.SimpleNamespace(get=lambda: slot)
+measured = {probes.PROBE_NAMES[p]: getattr(rt, "_" + p) for p in ("iter_probe", "aiter_probe")}
+plain = {}
+exec(source, plain)
+exec(compile(tree, "file.py", "exec"), measured)
+class Source:
+    def __init__(self): self.events = []; self.values = iter([1, 2])
+    def __iter__(self): self.events.append("iter"); return self
+    def __next__(self): self.events.append("next"); return next(self.values)
+    def __aiter__(self): self.events.append("aiter"); return self
+    async def __anext__(self):
+        self.events.append("anext")
+        try: return next(self.values)
+        except StopIteration: raise StopAsyncIteration
+async def inspect(program, name):
+    s = Source()
+    result = program[name](s)
+    initial = list(s.events)
+    if name == "astream": result = [x async for x in result]
+    if name == "acollect": result = await result
+    return initial, list(result), s.events
+for name in ("stream", "collect", "nested", "astream", "acollect"):
+    slot = {}
+    actual = asyncio.run(inspect(measured, name))
+    expected = asyncio.run(inspect(plain, name))
+    assert actual == expected, (name, actual, expected)
+    assert slot == {1: 1}, (name, slot)
+for values in ([3], [], iter([4]), iter([])):
+    slot = {}
+    stream = measured["stream"](values)
+    assert slot == {}
+    creator = slot
+    slot = {}
+    assert slot == ({1: 1} if list(stream) else {2: 1})
+    assert creator == {}
+class Broken:
+    def __iter__(self): return self
+    def __next__(self): raise ValueError("late")
+slot = {}
+stream = measured["stream"](Broken())
+try: next(stream)
+except ValueError as error: assert str(error) == "late"
+else: raise AssertionError("iteration failure was lost")
+assert slot == {}
+`));
+
 test('a generator records each hit for the test that resumed it, including throw and close', { skip }, () => run(fixture + `
 import ast
 from supercov_instrument import _Inserter

@@ -386,6 +386,36 @@ def _same(a, b) -> bool:
     return False
 
 
+class _Iteration:
+    """Let the comprehension drive the original iterator. Python can call
+    iter more than once, and a generator may never ask for an item."""
+
+    __slots__ = ("source", "hits", "entered", "zero")
+
+    def __init__(self, source, hits, entered, zero):
+        self.source = source
+        self.hits = hits
+        self.entered = entered
+        self.zero = zero
+
+    def __iter__(self):
+        self.source = iter(self.source)
+        return self
+
+    def __next__(self):
+        if self.hits is None:
+            return next(self.source)
+        try:
+            item = next(self.source)
+        except StopIteration:
+            self.hits.get()[self.zero] = 1
+            self.hits = None
+            raise
+        self.hits.get()[self.entered] = 1
+        self.hits = None
+        return item
+
+
 class _Tested:
     """Pass the first truth read on to Python. Some versions test the
     same object again in nested expressions, so only reuse it once."""
@@ -1650,34 +1680,30 @@ class Runtime:
                 hits[short_circuited] = 1
         return value
 
-    def _iter_probe(self, entered: int, zero: int, iterable):
-        """A comprehension's loop: `entered` on the first item, `zero` on an
-        empty exhaustion, per evaluation. The rest of the iteration runs in C.
+    def _iter_probe(self, entered: int, zero: int, iterable, deferred=False):
+        """Eager comprehensions over built-in containers can iterate directly.
+        A subclass may provide its own length, truth or iteration method."""
+        if not deferred:
+            kind = type(iterable)
+            if kind is list or kind is tuple or kind is str or kind is dict:
+                self.hits_var.get()[entered if iterable else zero] = 1
+                return iterable
+        return _Iteration(iterable, self.hits_var, entered, zero)
 
-        The array is fetched where it is stored, never held in a local: an
-        iterable that raises leaves this frame in a traceback, and a frame
-        holding a slot pins it until the cycle collector runs.
-        """
-        iterator = iter(iterable)
-        try:
-            first = next(iterator)
-        except StopIteration:
-            self.hits_var.get()[zero] = 1
-            return iter(())
-        self.hits_var.get()[entered] = 1
-        return itertools.chain((first,), iterator)
+    def _aiter_probe(self, entered: int, zero: int, iterable):
+        # Get the async iterator now, including on Python 3.9 without aiter().
+        # Its first item belongs to the context that asks for it.
+        return self._async_items(entered, zero, (item async for item in iterable))
 
-    async def _aiter_probe(self, entered: int, zero: int, iterable):
-        iterator = iterable.__aiter__()
-        try:
-            first = await iterator.__anext__()
-        except StopAsyncIteration:
-            self.hits_var.get()[zero] = 1
-            return
-        self.hits_var.get()[entered] = 1
-        yield first
+    async def _async_items(self, entered: int, zero: int, iterator):
+        first = True
         async for item in iterator:
+            if first:
+                self.hits_var.get()[entered] = 1
+                first = False
             yield item
+        if first:
+            self.hits_var.get()[zero] = 1
 
     def _site_probe(self, file: str, line: int) -> None:
         # The probe on an assertion line marks where the test's assertion
