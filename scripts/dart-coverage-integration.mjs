@@ -201,6 +201,41 @@ async function dart() {
   assert.deepEqual(testsOf(project, 'lib/shapes.dart:33'), ['registers']);
   assert.deepEqual(testsOf(project, 'lib/shapes.dart:38'), ['invokes']);
 
+  // The synchronous caller must recover its own test after a nested call
+  // from a different zone. Both calls run the same body, in opposite roles.
+  const owner = resolve(project, 'lib/owner.dart');
+  const nested = resolve(project, 'suites/nested_test.dart');
+  writeFileSync(owner, `int visit(bool inner, void Function() callback) {
+  var n = 0;
+  n++;
+  n++;
+  callback();
+  n++;
+  if (inner) return n;
+  return n + 1;
+}
+`);
+  writeFileSync(nested, `import 'dart:async';
+import 'package:shop/owner.dart';
+import 'package:test/test.dart';
+
+void main() {
+  late void Function() callback;
+  test('inner', () {
+    callback = Zone.current.bindCallback(() { visit(true, () {}); });
+  });
+  test('outer', () { expect(visit(false, callback), 4); });
+}
+`);
+  measured(project, ['dart', 'test', 'suites/nested_test.dart']);
+  assert.deepEqual(outcomes(project), { passed: 2, failed: 0, skipped: 0 });
+  for (const line of [2, 5, 6]) {
+    assert.deepEqual(testsOf(project, `lib/owner.dart:${line}`), ['inner', 'outer']);
+  }
+  assert.deepEqual(testsOf(project, 'lib/owner.dart:8'), ['outer']);
+  rmSync(nested);
+  rmSync(owner);
+
   // What runs in a program or an isolate that a test starts is that test's.
   measured(project, ['dart', 'test', 'suites/processes_test.dart']);
   assert.deepEqual(outcomes(project), { passed: 4, failed: 0, skipped: 0 });

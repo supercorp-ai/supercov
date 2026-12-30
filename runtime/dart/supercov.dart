@@ -34,6 +34,24 @@ String _entered() {
   return _key = _zoneOver == null ? _epoch : '!';
 }
 
+/// Within one synchronous call the zone is the same when control returns
+/// from a callback. Keep its key in a local without holding on to the test.
+class Scope {
+  String key;
+  Scope(this.key);
+}
+
+final _finished = Scope('!');
+Scope _scope = Scope(_epoch);
+Scope get scope => identical(e, '!') ? _finished : _scope;
+
+/// Even a synchronous caller that spans a test boundary must check again.
+void _resetZone() {
+  _zone = null;
+  _scope.key = '!';
+  _scope = Scope(_epoch);
+}
+
 /// The other side of `P?(a):n`, where P is true.
 Never get n => throw StateError('supercov: nothing gets here');
 
@@ -139,6 +157,9 @@ String h(int number) {
     if (!harness) put(_frame('A', [..._now(), number]));
     return _epoch;
   }
+  // A nested call can have entered a different zone since the caller
+  // captured its key. Resolve the owner again on a cache miss.
+  if (!identical(Zone.current, _zone)) _entered();
   final over = _zoneOver;
   if (over != null) {
     if (over._afterwards.add(number)) over.numbers.add(number);
@@ -216,13 +237,13 @@ void _next(_Unit unit) {
   _put(frames);
   _unit = unit;
   _early = null;
-  _zone = null;
   _epoch = '${++_names}';
+  _resetZone();
 }
 
 /// Notes that a test file's `main` runs, and returns its place.
 int attached(String file) {
-  _zone = null;
+  _resetZone();
   _attached.add(file);
   put(_frame('F', _now(), file));
   return _attached.length - 1;
@@ -242,7 +263,7 @@ void begin(int by, Object invoker, String name, Iterable<String> tags) {
   }
   _over[invoker] = null;
   _early = null;
-  _zone = null;
+  _resetZone();
   _invoker = invoker;
   _by = by;
   _put([
