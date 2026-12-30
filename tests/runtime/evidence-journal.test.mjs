@@ -713,7 +713,7 @@ for (const [durable, shared] of [[false, true], [true, true], [false, false]]) {
       let syncs = 0, interrupt = false;
       const { fsyncSync, renameSync, writeFileSync } = fs;
       fs.writeFileSync = (...args) => {
-        if (interrupt && String(args[0]).endsWith('.bun.jsonl')) throw new Error('interrupted');
+        if (interrupt && String(args[0]).endsWith('.bun')) throw new Error('interrupted');
         return writeFileSync(...args);
       };
       fs.fsyncSync = (fd) => { syncs++; return fsyncSync(fd); };
@@ -727,7 +727,18 @@ for (const [durable, shared] of [[false, true], [true, true], [false, false]]) {
       const dir = path.join(process.env.SUPERCOV_EVIDENCE_DIR, 'attempt-' + scope.attemptId);
       const journal = ${!durable && shared};
       const file = journal ? dir + '.bun.jsonl' : path.join(dir, 'mcdc.json');
-      const lines = () => fs.readFileSync(file, 'utf8').trimEnd().split('\\n');
+      const lines = () => {
+        if (journal && !fs.existsSync(file)) {
+          const name = fs.readdirSync(path.dirname(file)).find(s => s.endsWith('.bun'));
+          const shared = path.join(path.dirname(file), name);
+          return fs.readFileSync(shared, 'utf8').trimEnd().split('\\n').map(line => {
+            const [id, json] = line.split('\\t');
+            assert.equal(id, scope.attemptId);
+            return json;
+          });
+        }
+        return fs.readFileSync(file, 'utf8').trimEnd().split('\\n');
+      };
       const read = () => JSON.parse(lines().at(-1));
       const write = (status, phases) => writeRunnerEvidence(identity, status, scope, undefined, phases, [], true);
       write('unknown', []);
@@ -754,7 +765,10 @@ for (const [durable, shared] of [[false, true], [true, true], [false, false]]) {
       write('passed', ['x'.repeat(8192)]);
       assert.equal(lines().length, 1);
       assert.equal(read().status, 'passed');
-      assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+      write('passed', []);
+      assert.equal(read().phases, undefined);
+      const leftover = fs.readdirSync(path.dirname(file)).filter(s => !s.endsWith('.bun'));
+      assert.deepEqual(leftover, [path.basename(file)]);
       console.log(syncs);
     `], { encoding: 'utf8', env: { ...process.env, SUPERCOV_RUN_ID: 'run', SUPERCOV_EVIDENCE_DIR: directory,
       SUPERCOV_EXECUTION_LOG_SHARD: shared ? undefined : 'guest',

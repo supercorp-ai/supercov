@@ -337,6 +337,9 @@ function syncAttemptJournal(scope) {
         closeSync(descriptor);
     }
 }
+// A test that has moved out of the process's journal stays in its own
+// file, even if a later record (such as "passed") is shorter.
+const separateSnapshots = new Set();
 // `server` is the log of what the test reached in this process
 // (flushBufferedServerEvidence). What its journal has, the report joins. Where
 // a process runs one test at a time, `runtime` is what ran since the one before
@@ -378,13 +381,17 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
             const publish = SYNCS_EACH_TEST ? atomicWriteFileSync : writeFileWhole;
             publish(resolve(evidenceDirectory, attempt, "mcdc.json"), text);
         } else {
-            const path = resolve(evidenceDirectory, `${attempt}.bun.jsonl`);
+            // One file per writer. A line starts with its attempt so the
+            // reader can keep just the last complete line of each test.
             // A long list of assertions would write a quadratic amount
-            // of data to one file. Keep only the latest snapshot then.
-            if (phases.length >= 8 || text.length >= 8192)
-                writeFileWhole(path, text + "\n");
-            else
-                appendJsonLineSync(path, text);
+            // of data. Replace a file of that attempt alone from then on.
+            if (phases.length >= 8 || text.length >= 8192 || separateSnapshots.has(attempt)) {
+                separateSnapshots.add(attempt);
+                writeFileWhole(resolve(evidenceDirectory, `${attempt}.bun.jsonl`), text + "\n");
+            } else {
+                const journal = `snapshots-${processInstanceToken()}.bun`;
+                appendJsonLineSync(resolve(evidenceDirectory, journal), `${scope.attemptId}\t${text}`);
+            }
         }
     } else {
         appendEvidenceRecord(evidenceDirectory, recorded.journal, payload);

@@ -286,13 +286,59 @@ fn last_bun_snapshot(entry: &mut EvidenceArchiveEntry) -> Result<(), String> {
     Ok(())
 }
 
+/// A short Bun callback leaves several snapshots in a single writer's file.
+/// Reduce them to the same entries and order as one file per attempt. Once
+/// an attempt has its own file, that file contains every subsequent update.
+fn bun_snapshots(entries: &mut Vec<EvidenceArchiveEntry>) -> Result<(), String> {
+    let shared = |e: &EvidenceArchiveEntry| {
+        e.path.starts_with("snapshots-") && e.path.ends_with(".bun") && !e.path.contains('/')
+    };
+    if entries.iter().any(shared) {
+        let mut latest = BTreeMap::new();
+        for entry in entries.iter().filter(|e| shared(e)) {
+            let invalid = || format!("invalid Bun snapshot in {}", entry.path);
+            if entry.contents.is_empty() {
+                return Err(invalid());
+            }
+            for line in entry.contents.split_inclusive(|b| *b == b'\n') {
+                let at = memchr::memchr(b'\t', line).ok_or_else(invalid)?;
+                let id = &line[..at];
+                if id.is_empty() || !id.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+                    return Err(invalid());
+                }
+                let id = std::str::from_utf8(id).expect("ASCII");
+                let path = format!("attempt-{id}.bun.jsonl");
+                if line.ends_with(b"\n") {
+                    latest.insert(path, &line[at + 1..]);
+                } else if !latest.contains_key(&path) {
+                    return Err(invalid());
+                }
+            }
+        }
+        for entry in entries.iter() {
+            latest.remove(&entry.path);
+        }
+        let records = latest
+            .into_iter()
+            .map(|(path, line)| EvidenceArchiveEntry {
+                path,
+                contents: line.to_vec(),
+            })
+            .collect::<Vec<_>>();
+        entries.retain(|entry| !shared(entry));
+        entries.extend(records);
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    entries.iter_mut().try_for_each(last_bun_snapshot)
+}
+
 fn javascript_archive_entries(
     mut entries: Vec<EvidenceArchiveEntry>,
     limitations: &[String],
     run_id: &str,
     exit_code: i32,
 ) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
-    entries.iter_mut().try_for_each(last_bun_snapshot)?;
+    bun_snapshots(&mut entries)?;
     let mend = |entry: &mut EvidenceArchiveEntry| crate::recorded_json::mend(&mut entry.contents);
     let mut results = match test_results(&entries) {
         // The archive has what can be read of a test's title.
@@ -3476,6 +3522,40 @@ mod tests {
             parse_records_in_order(&Vec::<usize>::new(), |record| Ok(*record)),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn interleaved_bun_snapshots_keep_the_last_complete_record_per_attempt() {
+        let entry = |path: &str, contents: &[u8]| EvidenceArchiveEntry {
+            path: path.into(),
+            contents: contents.to_vec(),
+        };
+        let shared = |bytes: &[u8]| entry("snapshots-w.bun", bytes);
+        let mut entries = vec![
+            shared(b"b-2\tfirst\na-1\tsecond\nb-2\tthird\nb-2\tlast"),
+            entry("attempt-a-1.bun.jsonl", b"separate\n"),
+            entry("snapshots-x.bun", b"c-1\tother\n"),
+            entry("snapshots-other/more.bun", b"unrelated"),
+        ];
+        bun_snapshots(&mut entries).unwrap();
+        assert_eq!(
+            entries,
+            [
+                entry("attempt-a-1/mcdc.json", b"separate"),
+                entry("attempt-b-2/mcdc.json", b"third"),
+                entry("attempt-c-1/mcdc.json", b"other"),
+                entry("snapshots-other/more.bun", b"unrelated"),
+            ]
+        );
+        for bad in [
+            "",
+            "broken",
+            "a\tfirst\nb\tpartial",
+            "../a\tline\n",
+            "\tline\n",
+        ] {
+            assert!(bun_snapshots(&mut vec![shared(bad.as_bytes())]).is_err());
+        }
     }
 
     #[test]
