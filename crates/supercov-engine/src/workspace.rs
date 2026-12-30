@@ -2799,36 +2799,36 @@ fn walk_output_files(
     directory: &Path,
     entries: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
 ) -> Result<(), WorkspaceError> {
+    // Keep each name once. Asking a directory entry for its name makes an
+    // owned copy, including when a sort asks for it on every comparison.
     // fault-site: workspace.walk-output-files.read-dir
-    let mut listed = fs::read_dir(directory)
+    let mut names = fs::read_dir(directory)
         .map_err(|error| io_error(directory, error))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| io_error(directory, error))?;
     // What Composer installs is a dependency as much as what npm does.
-    let loads = listed
-        .iter()
-        .any(|entry| entry.file_name() == "autoload.php");
-    if loads && crate::php_project::installed_by_composer(directory) {
+    if names.iter().any(|name| name == "autoload.php")
+        && crate::php_project::installed_by_composer(directory)
+    {
         return Ok(());
     }
     // By name, so a walk meets what it cannot read in the same order on
     // every platform.
-    listed.sort_by_key(fs::DirEntry::file_name);
-    for entry in listed {
-        let path = entry.path();
-        let name = entry.file_name();
-        let relative = path.strip_prefix(workspace);
-        let relative = relative
-            .expect("a walked path is in the workspace")
-            .to_owned();
+    names.sort_unstable();
+    let relative = directory
+        .strip_prefix(workspace)
+        .expect("a walked path is in the workspace");
+    for name in names {
         // Supercov's generated state never flows back, `.git` is not a
         // command output, and symlinks (the node_modules link above all) point
         // at the real project already.
-        if relative.components().count() == 1
+        if relative.as_os_str().is_empty()
             && matches!(name.to_str(), Some(".supercov") | Some(".git"))
         {
             continue;
         }
+        let path = directory.join(&name);
         // fault-site: workspace.walk-output-files.symlink-metadata
         let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
         // Dependencies are never command outputs. Nested node_modules may be
@@ -2841,7 +2841,7 @@ fn walk_output_files(
             walk_output_files(workspace, &path, entries)?;
         } else if metadata.is_file() {
             let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-            entries.insert(relative, (metadata.len(), modified));
+            entries.insert(relative.join(name), (metadata.len(), modified));
         }
     }
     Ok(())

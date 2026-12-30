@@ -1,0 +1,1 @@
+- Supercov makes fewer copies of file names when it checks what the test command wrote.
