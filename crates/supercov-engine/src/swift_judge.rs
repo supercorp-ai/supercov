@@ -628,6 +628,26 @@ pub(crate) fn limit(factor: f64, took: Duration) -> Duration {
     SPARE + took.mul_f64(factor.max(1.0))
 }
 
+/// A failure in a mixed selection counts on its own only if that test
+/// consistently fails with the edit and passes without it. A timeout,
+/// missing bundle or incomplete run does not establish either result.
+fn apart(noticed: &[Said], mut ask: impl FnMut(usize, bool) -> Ended) -> Said {
+    let mut tried = BTreeSet::new();
+    for answer in noticed {
+        let Said::Killed { by: Some(test), .. } = *answer else {
+            continue;
+        };
+        if !tried.insert(test) {
+            continue;
+        }
+        let fails = (0..TIMES).all(|_| matches!(ask(test, true), Ended::Failed(..)));
+        if fails && (0..TRIED).all(|_| matches!(ask(test, false), Ended::Passed)) {
+            return answer.clone();
+        }
+    }
+    Said::Survived
+}
+
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
     fn judge_all(&self, judged: &[Judged], workers: usize) -> usize {
@@ -756,6 +776,17 @@ impl Trial<'_> {
         let is_its_own = noticed.len() == OFTEN
             && (other.len() < usize::from(each_time)
                 || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
+        // A selection that always fails with the change can also fail
+        // without it in an unrelated test. Check the named tests alone
+        // before discarding every failure of the selection.
+        if !is_its_own && other.is_empty() && mutant.tests.len() > 1 {
+            return apart(&noticed, |test, changed| {
+                let starts = self.starts_of(&[test], false);
+                starts.first().map_or(Ended::Short, |start| {
+                    self.one(start, if changed { mutant.number } else { NONE })
+                })
+            });
+        }
         let said = if is_its_own { noticed } else { other };
         said.into_iter().next_back().unwrap_or(Said::Survived)
     }
@@ -1341,6 +1372,39 @@ fn observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_failures_cannot_hide_a_consistent_kill() {
+        let killed = |test| Said::Killed {
+            by: Some(test),
+            line: String::new(),
+        };
+        let failure = || Ended::Failed(String::new(), None);
+        let answers = [killed(0), killed(0), killed(1)];
+        let mut counts = [[0; 2]; 2];
+        let result = apart(&answers, |test, changed| {
+            counts[test][usize::from(changed)] += 1;
+            if test == 0 || changed {
+                failure()
+            } else {
+                Ended::Passed
+            }
+        });
+        assert_eq!(result, killed(1));
+        assert_eq!(counts, [[1, TIMES], [TRIED, TIMES]]);
+        let mut asked = 0;
+        let result = apart(&[Said::Late(String::new()), killed(0)], |_, _| {
+            asked += 1;
+            if asked < TIMES {
+                failure()
+            } else {
+                Ended::Short
+            }
+        });
+        assert_eq!(result, Said::Survived);
+        assert_eq!(asked, TIMES);
+        assert_eq!(apart(&answers, |_, _| failure()), Said::Survived);
+    }
 
     #[test]
     fn four_linux_workers_leave_room_for_other_mutants_during_timeouts() {
