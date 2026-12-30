@@ -43187,6 +43187,56 @@ func TestOutside(t *testing.T) { if !Big(10) { t.Fatal("run") } }
     );
 }
 
+/// Neither package asks for TestExcluded. The right package also asks
+/// for a test that skips until the mutation changes its guard.
+#[cfg(unix)]
+#[test]
+fn go_mutants_keep_each_wrapped_packages_own_tests() {
+    let Some(go) = go() else {
+        return;
+    };
+    let project = Project::empty("go-selected-packages");
+    project.write("go.mod", "module example.com/parts\n\ngo 1.22\n");
+    for package in ["left", "right"] {
+        project.write(
+            &format!("{package}/big.go"),
+            "package gate\nfunc Big(n int) bool { return n > 9 }\n",
+        );
+        project.write(
+            &format!("{package}/big_test.go"),
+            r#"package gate
+import "testing"
+func TestKeep(t *testing.T) { if Big(10) != Big(10) { t.Fatal("inconsistent") } }
+func TestExcluded(t *testing.T) { if !Big(10) { t.Fatal("excluded") } }
+func TestSkip(t *testing.T) { if Big(10) { t.SkipNow() }; t.Fatal("changed") }
+"#,
+        );
+    }
+    let directory = std::path::Path::new(go).parent().unwrap().display();
+    project.write(
+        "tests.sh",
+        &format!("set -e\nPATH=\"$PATH:{directory}\"\ngo test -run '^TestKeep$' ./left\ngo test -skip '^TestExcluded$' ./right\n"),
+    );
+    let answer = project
+        .supercov(&["mutants", "--json", "--", "sh", "tests.sh"])
+        .json();
+    assert_eq!(answer["summary"]["killed"], 1, "{answer}");
+    let listed = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let edits = listed["data"]["mutants"].as_array().unwrap();
+    let changed = |package: &str| {
+        edits
+            .iter()
+            .find(|edit| {
+                edit["file"] == format!("{package}/big.go") && edit["replacement"] == "n <= 9"
+            })
+            .unwrap_or_else(|| panic!("{listed}"))
+    };
+    assert_eq!(changed("left")["strong"]["status"], "survived");
+    assert_eq!(changed("right")["strong"]["killedBy"], "right::TestSkip");
+}
+
 /// A Go test the measured run skipped still runs in the strong pass, as
 /// `go test` runs it: its `t.Skip` depends on what the code says, and a
 /// mutant that changes that makes it fail. It was the mutant's only test,

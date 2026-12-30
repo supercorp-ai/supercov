@@ -142,6 +142,8 @@ pub struct GoFlags {
     /// Test and subtest filters, as the user gave them to Go.
     pub run: String,
     pub skip: String,
+    /// The distinct pairs of run and skip filters a wrapper used.
+    pub selections: BTreeSet<(String, String)>,
     /// The command turns `go test`'s vet off (`-vet=off`).
     pub vet_off: bool,
 }
@@ -212,6 +214,9 @@ pub fn recorded_flags(mut flags: GoFlags, invocations: &[Vec<String>]) -> GoFlag
             .chain(invocation.iter().cloned())
             .collect::<Vec<_>>();
         let seen = go_flags(&command);
+        flags
+            .selections
+            .insert((seen.run.clone(), seen.skip.clone()));
         // A wrapper can run different selections in different packages.
         // Only a filter common to every invocation applies to them all.
         if index == 0 {
@@ -637,13 +642,43 @@ fn read_output(text: &str) -> (u64, Vec<String>) {
     (started.len() as u64, failed)
 }
 
+/// A wrapper can ask for different tests in different packages. Recover
+/// the whole top-level selection in each, including skipped tests and tests
+/// that did not touch the mutant. Either can matter when a package runs
+/// together. A test name alone cannot tell which subtests to run.
+fn package_runs(flags: &GoFlags, tests: &[PlanTest]) -> Result<BTreeMap<String, String>, String> {
+    if flags.selections.len() <= 1 {
+        return Ok(BTreeMap::new());
+    }
+    if flags
+        .selections
+        .iter()
+        .any(|(run, skip)| run.contains('/') || skip.contains('/'))
+    {
+        return Err("the Go command used different filters including subtest paths; run mutation testing separately for each filter so excluded subtests cannot decide a mutant".into());
+    }
+    let mut names = BTreeMap::<String, BTreeSet<String>>::new();
+    for (directory, test) in tests.iter().filter_map(|test| split_test(&test.id)) {
+        let top = test.split_once('/').map_or(test, |(name, _)| name);
+        names
+            .entry(directory.to_owned())
+            .or_default()
+            .insert(top.to_owned());
+    }
+    Ok(names
+        .into_iter()
+        .map(|(directory, names)| (directory, anchored(&names.into_iter().collect::<Vec<_>>())))
+        .collect())
+}
+
 /// Keep the package's original selection, including subtest paths. A
 /// top-level | adds another path in Go's test matcher. Put the complete
 /// exclusion first so a partial subtest match cannot override it.
-fn selection(flags: &GoFlags, failed: &[String]) -> Vec<String> {
+fn selection(flags: &GoFlags, package: Option<&String>, failed: &[String]) -> Vec<String> {
     let mut args = Vec::new();
-    if !flags.run.is_empty() {
-        args.push(format!("-test.run={}", flags.run));
+    let run = package.unwrap_or(&flags.run);
+    if !run.is_empty() {
+        args.push(format!("-test.run={run}"));
     }
     let skip = match (failed.is_empty(), flags.skip.is_empty()) {
         (true, true) => return args,
@@ -663,6 +698,7 @@ fn anchored(names: &[String]) -> String {
 struct Pass<'a> {
     request: &'a GoStrongRequest<'a>,
     flags: GoFlags,
+    package_runs: BTreeMap<String, String>,
     workspace: PathBuf,
     bins: PathBuf,
     scratch: PathBuf,
@@ -740,7 +776,11 @@ impl Pass<'_> {
             .arg("-test.paniconexit0")
             .arg(format!("-test.timeout={}ms", limit.as_millis() + 60_000))
             .args(&self.flags.test)
-            .args(selection(&self.flags, skip))
+            .args(selection(
+                &self.flags,
+                self.package_runs.get(directory),
+                skip,
+            ))
             .args(mutant.map(|_| "-test.failfast"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1021,12 +1061,14 @@ pub fn run_go_strong(
     let _guard = crate::child_signal_guard::ChildSignalGuard::install();
     let (plan, results) = open(request)?;
     let work = request.plan.with_file_name("");
+    let flags = recorded_flags(
+        go_flags(request.command),
+        &crate::go_run::recorded_go_invocations(request.root, request.command),
+    );
     let pass = Pass {
         request,
-        flags: recorded_flags(
-            go_flags(request.command),
-            &crate::go_run::recorded_go_invocations(request.root, request.command),
-        ),
+        package_runs: package_runs(&flags, &plan.tests)?,
+        flags,
         workspace: work.join("workspace"),
         bins: work.join("bin"),
         scratch: work.join("scratch"),
@@ -1913,18 +1955,18 @@ mod tests {
         );
         let bad = ["TestB".to_owned()];
         assert_eq!(
-            selection(&flags, &[]),
+            selection(&flags, None, &[]),
             ["-test.run=^TestA$/part", "-test.skip=TestA/slow"]
         );
         assert_eq!(
-            selection(&flags, &bad),
+            selection(&flags, None, &bad),
             [
                 "-test.run=^TestA$/part",
                 "-test.skip=^(?:TestB)$|TestA/slow"
             ]
         );
         assert_eq!(
-            selection(&GoFlags::default(), &bad),
+            selection(&GoFlags::default(), None, &bad),
             ["-test.skip=^(?:TestB)$"]
         );
         let first = ["test", "-run=A", "-test.skip=B"]
@@ -1932,9 +1974,29 @@ mod tests {
             .to_vec();
         let other = ["test", "-run=C", "-skip=D"].map(String::from).to_vec();
         let same = recorded_flags(GoFlags::default(), &[first.clone(), first.clone()]);
-        assert_eq!(selection(&same, &[]), ["-test.run=A", "-test.skip=B"]);
+        assert_eq!(selection(&same, None, &[]), ["-test.run=A", "-test.skip=B"]);
         let mixed = recorded_flags(GoFlags::default(), &[first, other]);
-        assert!(selection(&mixed, &[]).is_empty());
+        let tests = ["left::TestA", "left::TestA/child", "right::TestC"].map(|name| PlanTest {
+            id: name.to_owned(),
+        });
+        let runs = package_runs(&mixed, &tests).unwrap();
+        assert_eq!(
+            selection(&mixed, runs.get("left"), &[]),
+            ["-test.run=^(?:TestA)$"]
+        );
+        assert_eq!(
+            selection(&mixed, runs.get("right"), &[]),
+            ["-test.run=^(?:TestC)$"]
+        );
+        for (run, skip) in [("A/part", ""), ("", "B/part")] {
+            let mut paths = mixed.clone();
+            paths.selections.insert((run.to_owned(), skip.to_owned()));
+            assert!(
+                package_runs(&paths, &tests)
+                    .unwrap_err()
+                    .contains("subtest paths")
+            );
+        }
     }
 
     #[test]
