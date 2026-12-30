@@ -10,6 +10,7 @@ each job's files.
 """
 import collections
 import json
+import os
 import pathlib
 import statistics
 import sys
@@ -21,7 +22,28 @@ categories = collections.defaultdict(collections.Counter)
 profiles = collections.defaultdict(collections.Counter)
 violations = []
 
-for path in root.rglob("*.json"):
+# Older artifacts held only the final pair. Keep that table comparable
+# and show the agreement and disputes of every timed round below it.
+reports = list(root.glob("*/*/supercov-*.json"))
+details = []
+for job in json.loads(os.environ.get("JOBS", "[]")):
+    shard = root / job["project"] / str(job["shard"])
+    if not (shard / "rounds.json").exists() or not (shard / "times.jsonl").exists():
+        raise SystemExit(f"{shard}: missing validated results")
+for path in sorted(root.glob("*/*/rounds.json")):
+    result = json.loads(path.read_text())
+    for row in result["rounds"]:
+        pair = path.parent / "rounds" / str(row["round"])
+        label = str(pair.relative_to(root))
+        details.append((label, row))
+        if "matched" in row:
+            joined = json.loads((pair / "supercov-pit.json").read_text())
+            violations.extend((label, v) for v in joined["soundnessViolations"]["mutants"])
+    reports.extend(pair.glob("supercov-*.json"))
+    for edit, statuses in result["changed"].items():
+        details.append((str(path.parent.relative_to(root)), [edit, statuses]))
+
+for path in reports:
     name = path.name
     try:
         data = json.loads(path.read_text())
@@ -45,7 +67,8 @@ for path in root.rglob("*.json"):
             row["not compared"] += count
         for category, mutators in data["onlyPit"]["byCategory"].items():
             categories[project][category] += sum(mutators.values())
-        violations.extend((project, v) for v in data["soundnessViolations"]["mutants"])
+        if path.parent.parent.name != "rounds":
+            violations.extend((project, v) for v in data["soundnessViolations"]["mutants"])
     elif name == "supercov-strong.json":
         summary = data.get("summary", {})
         for key in ("killed", "timeout", "survived", "noCoverage", "error", "ran"):
@@ -82,6 +105,8 @@ for path in root.rglob("times.jsonl"):
         times[project][name] += statistics.median(values)
         profiles[project][name + " rounds s"] = " ".join(f"{value / 1000:.1f}" for value in values)
 
+if details:
+    print("Counts from the last round, times from all validated rounds. Each round follows the table.\n")
 columns = ["pit", "supercov", "matched", "agree", "violations", "only PIT", "only Supercov",
            "not compared", "strong ran", "strong killed", "strong survived", "strong timeout",
            "strong error", "join failed"]
@@ -93,6 +118,8 @@ for project in sorted(set(rows) | set(times)):
     print(f"| {project} | " + " | ".join(str(row[c]) for c in columns)
           + f" | {t['pit'] / 1000:.0f} | {t['pit-matrix'] / 1000:.0f} | {t['total'] / 1000:.0f} | {t['measure'] / 1000:.0f} | {t['strong'] / 1000:.0f} |")
 print()
+for label, detail in details:
+    print(label, json.dumps(detail))
 for project, profile in sorted(profiles.items()):
     print("PROFILE", project, dict(profile))
 print()
