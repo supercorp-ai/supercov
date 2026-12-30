@@ -158,7 +158,8 @@ pub(crate) struct Decision {
     /// The number of the first way, and what the decision is known by when a
     /// compiler refuses it.
     pub(crate) number: u32,
-    /// Whether the compiler may evaluate it itself.
+    /// One call with the selected path, for constant evaluation in C++
+    /// and to keep the code for each arm small in static C functions.
     pub(crate) guarded: bool,
     /// Whether each way is written out. If not, the conditions add up to the
     /// way that was taken.
