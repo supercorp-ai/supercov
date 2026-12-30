@@ -1,5 +1,6 @@
 """Compare Swift mutations from the same timed round, at original source positions."""
 import collections
+import re
 
 
 def original(added, line):
@@ -144,5 +145,6 @@ def verify_tests(rows):
     if not any(plain):
         raise ValueError("plain Swift run reported no test totals")
     for row in rows:
-        if row["label"].startswith("supercov-mutants-") and row["code"] == 0 and totals(row) != plain:
+        checked = row["label"].startswith("supercov-mutants-") or re.fullmatch(r"hand-[0-9]+-test-[0-9]+", row["label"])
+        if checked and row["code"] == 0 and totals(row) != plain:
             raise ValueError(f'{row["label"]} reported {totals(row)} tests, expected {plain}')

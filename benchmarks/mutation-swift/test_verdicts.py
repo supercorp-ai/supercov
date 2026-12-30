@@ -88,3 +88,7 @@ class SwiftVerdicts(unittest.TestCase):
             verify_tests([dict(timed, testing=2, xctest=3), plain])
         with self.assertRaisesRegex(ValueError, "no test totals"):
             verify_tests([timed, dict(label="hand-plain", code=0)])
+
+        with self.assertRaisesRegex(ValueError, "hand-1-test-0"):
+            verify_tests([timed, plain, dict(plain, label="hand-1-test-0", xctest=1)])
+        verify_tests([timed, plain, dict(plain, label="hand-1-test-0", xctest=1, code=1)])

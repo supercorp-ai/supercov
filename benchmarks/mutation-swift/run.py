@@ -292,7 +292,9 @@ def by_hand(differ):
                 continue
             for again in range(3):
                 code = run(f"hand-{number}-test-{again}", test, timeout=limit)
-                one["by hand"].append("survived" if code == 0 else "killed")
+                if code == 0:
+                    verify_tests(ROWS)
+                one["by hand"].append("survived" if code == 0 else "timeout" if code == "timeout" else "killed")
         finally:
             open(path, "wb").write(source)
     return differ
