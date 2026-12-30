@@ -190,6 +190,11 @@ public class Harness {{
 }
 
 const KOTLIN_SOURCE: &str = r#"object Classify {
+    fun size(s: String?): Int {
+        if (s != null) return s.length
+        return 0
+    }
+
     @JvmStatic
     fun classify(a: Int, b: Boolean): String {
         if (a > 10 && b) {
@@ -274,9 +279,11 @@ fun main() {{
     Supercov.arm(intArrayOf({widths}))
     Supercov.enterTest("testZero")
     Classify.classify(0, false)
+    Classify.size(null)
     Supercov.exitTest()
     Supercov.enterTest("testBig")
     Classify.classify(20, true)
+    Classify.size("text")
     Supercov.exitTest()
     Supercov.write("evidence.bin")
 }}
@@ -337,6 +344,41 @@ fun main() {{
     assert!(seen.contains(&(0b01, 0b00, false)), "{seen:?}");
     assert!(seen.contains(&(0b11, 0b11, true)), "{seen:?}");
     assert_eq!(evidence.tests.len(), 2);
+
+    // A nullable guard has two outcomes, including the implicit else.
+    // Each test must see only its own outcome, even with no wrapper.
+    assert!(obligations.manifest.limitations.is_empty());
+    let guard = obligations
+        .manifest
+        .branches
+        .iter()
+        .find(|branch| branch.source.contains("s != null"))
+        .unwrap();
+    use supercov_engine::go_instrumenter::GoProbeTarget;
+    assert_eq!(guard.alternatives.len(), 2);
+    for arm in &guard.alternatives {
+        let target = GoProbeTarget::Alternative {
+            branch: guard.id.clone(),
+            alternative: arm.id.clone(),
+        };
+        let probe = obligations
+            .probes
+            .values()
+            .find(|p| p.target == target)
+            .unwrap();
+        let tests = evidence
+            .tests
+            .iter()
+            .filter(|test| test.probes.keys().any(|id| u64::from(*id) == probe.id))
+            .map(|test| test.name.as_str())
+            .collect::<Vec<_>>();
+        let name = match arm.label.as_str() {
+            "true" => "testBig",
+            "false" => "testZero",
+            _ => panic!("unexpected alternative {arm:?}"),
+        };
+        assert_eq!(tests, [name]);
+    }
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -2079,19 +2121,13 @@ fun main() {
         &mut decisions,
     )
     .expect("obligations");
-    // The cast alone stays as written.
-    let left = obligations
-        .manifest
-        .limitations
-        .iter()
-        .map(|limitation| limitation["source"].as_str().unwrap_or_default())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        left,
-        ["if ((x as? String)?.length == 2) x.length else 0"],
-        "{left:?}"
-    );
+    // The safe cast stays as written, with its outcomes recorded in the arms.
     let instrumented = rewrite(NARROWED, &obligations.edits);
+    assert!(
+        instrumented.contains("if ((x as? String)?.length == 2)"),
+        "{instrumented}"
+    );
+    assert!(obligations.manifest.limitations.is_empty());
     let Some(printed) = kotlin_prints(
         "Narrowed",
         &instrumented,

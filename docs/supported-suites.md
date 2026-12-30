@@ -948,9 +948,10 @@ type for the code beneath them; wrapping such a condition to observe its
 operands would take the narrowing away and the code would stop compiling.
 (Kotlin's `x == "a"` and `x?.length == 2` narrow too, and are measured like any
 other: a contract in the copy tells the compiler what it needs to know.) An
-`if` is still measured — which way it went is recorded from inside its arms
-instead — but it carries no condition vectors, so it contributes no MC/DC
-obligation. A loop is a harder case: it has one arm, and no place to record an
+`if` records both outcomes from inside its arms. That fully measures a single
+condition. For `&&` or `||`, the arm alone cannot say which operands ran.
+Supercov reports that limitation and leaves the decision out of MC/DC.
+A loop has one arm and no place to record an
 exit a `break` would not also reach, so a loop whose condition narrows a type
 carries no branch obligation at all rather than one no test could close. The
 same goes for a loop over a constant, `while (true)`, which can only go one

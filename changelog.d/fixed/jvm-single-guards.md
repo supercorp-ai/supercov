@@ -1,0 +1,1 @@
+- Java and Kotlin no longer report a measurement gap for a single type or null check when both branch outcomes are measured. Compound conditions still report missing condition vectors.
