@@ -124,9 +124,9 @@ const yaml = cmake({
   edit: 'src/tag.cpp', source: ['include/', 'src/'], programs: 'yaml-cpp-tests',
   options: '-DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_TESTS=ON', repo: 'https://github.com/jbeder/yaml-cpp', ref: '0.8.0',
 });
-const jsonc = cmake({
+const jsonc = (seed) => cmake({
   edit: 'json_object.c', source: ['^[^/]+\\.[ch]$'], programs: 'test*',
-  options: '-DBUILD_SHARED_LIBS=OFF', repo: 'https://github.com/json-c/json-c', ref: 'json-c-0.18-20240915',
+  options: `-DBUILD_SHARED_LIBS=OFF -DOVERRIDE_GET_RANDOM_SEED:STRING="return ${seed}"`, repo: 'https://github.com/json-c/json-c', ref: 'json-c-0.18-20240915',
 });
 const cjson = cmake({
   edit: 'cJSON.c', source: ['cJSON'], programs: '*_test*',
@@ -324,8 +324,10 @@ const projects = {
   'cpp-fmt-clang': fmt.clang,
   'cpp-yaml': yaml.gcc,
   'cpp-yaml-clang': yaml.clang,
-  'cpp-jsonc': jsonc.gcc,
-  'cpp-jsonc-clang': jsonc.clang,
+  'cpp-jsonc': jsonc(42).gcc,
+  'cpp-jsonc-clang': jsonc(42).clang,
+  'cpp-jsonc-seed2': jsonc(87654).gcc,
+  'cpp-jsonc-seed2-clang': jsonc(87654).clang,
   'cpp-cjson': cjson.gcc,
   'cpp-cjson-clang': cjson.clang,
   'cpp-cli11': cli11.gcc,
