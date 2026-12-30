@@ -42,6 +42,12 @@ sealed record Failure(string Type, string Method, string Name, string Why);
 static class Program
 {
     static string tests = "", home = "";
+    static bool Isolated => Environment.GetEnvironmentVariable("TRIAL_COPY") == "isolated";
+    static void Check(object value)
+    {
+        if (Environment.GetEnvironmentVariable("TRIAL_LOG") is { } folder)
+            File.AppendAllText(Path.Combine(folder, $"trace-{Environment.ProcessId}.txt"), JsonSerializer.Serialize(value) + Environment.NewLine);
+    }
     static Stream reply = null!;
 
     static void Main(string[] arguments)
@@ -68,7 +74,7 @@ static class Program
                     foreach (var (one, seconds) in cases.Zip(Numbers(asked, "seconds", n => n.GetDouble())))
                         foreach (var name in new[] { one.Name, Method(one.Type, one.Method) }) Usual[name] = Math.Max(Usual.GetValueOrDefault(name), seconds);
                     // A process for a single mutant has no use for a second copy.
-                    var twice = asked.GetProperty("single").GetBoolean() || IsSetUpTwice();
+                    var twice = Isolated || asked.GetProperty("single").GetBoolean() || IsSetUpTwice();
                     if (!twice) Own.Find(tests, own, everything: true);
                     Answer(new { twice });
                     break;
@@ -189,6 +195,7 @@ static class Program
                 }
             }
             catch (Exception thrown) { error = thrown.ToString(); }
+            Check(new { mutant, active, selected = tests.Length, ran, spent = copy.Spent, error, killer, known });
             copy.Active = 0;
             return new(ran, killer, error, copy.Spent);
 
@@ -202,6 +209,7 @@ static class Program
                     return true;
                 }
                 Allow(15, name);
+                Check(new { mutant, active, name, status = told[3], ignored = known.Contains(name), why = told.ElementAtOrDefault(4) });
                 ran++;
                 if (told[3] == "1" || known.Contains(name)) return true;
                 killer ??= new(type, method, name, told[4]);
@@ -234,10 +242,10 @@ static class Program
         void Reply(Outcome outcome, string sure) => Answer(new
         {
             ran = outcome.Ran, killer = outcome.Killer?.Name, method = outcome.Killer is { } k ? Method(k.Type, k.Method) : null, why = outcome.Killer?.Why, spent = outcome.Spent, error = outcome.Error,
-            sure, failing, memory = Environment.WorkingSet, processor = Processor,
+            sure, failing, memory = Isolated ? long.MaxValue : Environment.WorkingSet, processor = Processor,
         });
 
-        if (!asked.GetProperty("fresh").GetBoolean())
+        if (!Isolated && !asked.GetProperty("fresh").GetBoolean())
         {
             warm ??= new Copy(tests);
             var quick = trial.Attempt(warm, true);
@@ -251,7 +259,7 @@ static class Program
             if (quick.Error != null || quick.Killer != null) warm = null;
             if (asked.GetProperty("single").GetBoolean())
             {
-                Answer(new { undecided = true, memory = Environment.WorkingSet, processor = Processor });
+                Answer(new { undecided = true, memory = Isolated ? long.MaxValue : Environment.WorkingSet, processor = Processor });
                 return;
             }
         }
