@@ -423,7 +423,19 @@ impl Collector<'_> {
                 // reached, so a wrapped right-hand operand runs exactly when the
                 // unwrapped one would have.
                 let call = self.recorder("c", kotlin_conditions::CONDITION);
-                self.wrap(*leaf, 20, &format!("{call}({index}, {position}, "));
+                // Keep the earlier operands on the caller's stack. The
+                // operand itself can enter this same decision recursively.
+                let call = format!("{call}({index}, {position}, ");
+                if position == 0 {
+                    self.wrap(*leaf, 20, &format!("{call}0L, "));
+                } else {
+                    let prefix = format!("{RUNTIME_CLASS}.prefix({index})");
+                    if self.language == JvmLanguage::Java && may_assign(*leaf, self.source) {
+                        self.wrap_assigning_operand(*leaf, &call, &prefix);
+                    } else {
+                        self.wrap(*leaf, 20, &format!("{call}{prefix}, "));
+                    }
+                }
             });
         self.decisions.push(DecisionMeta {
             id,
@@ -456,8 +468,8 @@ impl Collector<'_> {
     fn wrap(&mut self, node: Node, rank: i32, call: &str) {
         let (open, close) = match self.language {
             JvmLanguage::Java if may_assign(node, self.source) => (
-                "(".to_owned(),
-                format!(" ? {call}true) || true : {call}false) && false)"),
+                "((".to_owned(),
+                format!(") ? {call}true) || true : {call}false) && false)"),
             ),
             JvmLanguage::Java => (call.to_owned(), ")".to_owned()),
             JvmLanguage::Kotlin => {
@@ -469,6 +481,44 @@ impl Collector<'_> {
         self.edit(node.start_byte(), rank, open);
         // The inner the lower: a decision's end is its last condition's.
         self.edit(node.end_byte(), 40 - rank, close);
+    }
+
+    /// In Java an operand can assign a local only on the path to one
+    /// result. The recorder then goes in the two arms *after* the operand
+    /// (see `wrap`), but its prefix must still be saved *before* it runs.
+    /// The assignment followed by `|| true` always continues into the
+    /// operand, including for Java's definite assignment analysis.
+    fn wrap_assigning_operand(&mut self, node: Node, call: &str, prefix: &str) {
+        let statement = std::iter::successors(node.parent(), Node::parent)
+            .take_while(|n| {
+                !matches!(
+                    n.kind(),
+                    "lambda_expression" | "field_declaration" | "explicit_constructor_invocation"
+                )
+            })
+            .find(|n| in_statement_position(*n, self.source, self.language));
+        let Some(statement) = statement else {
+            // No enclosing statement in this scope: there is no unassigned
+            // local whose value can depend on this operand's result.
+            self.edit(node.start_byte(), 20, format!("{call}{prefix}, "));
+            self.edit(node.end_byte(), 20, ")".into());
+            return;
+        };
+        let mut saved = format!("$supercov${}", node.start_byte());
+        while self.source.contains(&saved) {
+            saved.push('$');
+        }
+        self.edit(statement.start_byte(), 0, format!("long {saved}; "));
+        self.edit(
+            node.start_byte(),
+            20,
+            format!("(((({saved} = {prefix}) == 0L || true) && ("),
+        );
+        self.edit(
+            node.end_byte(),
+            20,
+            format!(")) ? {call}{saved}, true) || true : {call}{saved}, false) && false)"),
+        );
     }
 
     /// What records a condition: the runtime's method, or Kotlin's helper.
@@ -1242,12 +1292,14 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
         .flatten()
         .for_each(|arm| collector.ensure_block(arm));
     if narrows {
-        // The condition stays exactly as written, and the branch is
-        // recorded from inside the arms instead. Which way it went
-        // is still measured; only the vectors are lost, because
-        // those need the operands wrapped.
+        // For a single condition both arm probes say everything the
+        // ordinary branch wrapper would. Only a compound expression
+        // needs a vector to distinguish paths to the same arm.
         if measured {
             collector.record_arms(node, language, &probes);
+            if !contains_logical(condition, collector.source) {
+                return Some(());
+            }
         }
         let limitation = collector.limitation_id(node, "condition-narrows-a-type");
         collector.limitations.push(serde_json::json!({
@@ -1325,7 +1377,16 @@ fn is_statement(node: Node, source: &str, language: JvmLanguage) -> bool {
     }
 }
 
-/// A Java `&&` or `||`.
+/// Look through negations and calls too. Their outer expression has
+/// one result, but the arm cannot tell which operands ran inside it.
+fn contains_logical(node: Node, source: &str) -> bool {
+    is_logical(node, source)
+        || node
+            .named_children(&mut node.walk())
+            .any(|child| contains_logical(child, source))
+}
+
+/// A Java or Kotlin `&&` or `||`.
 fn is_logical(node: Node, source: &str) -> bool {
     node.kind() == "binary_expression"
         && node
@@ -1785,7 +1846,7 @@ class Outer {
     int walk(java.util.List<Object> items) {
         int sum = 0;
         for (Object item : items) {
-            if (item instanceof Integer value) {
+            if (item instanceof Integer value && value > 0) {
                 sum += value;
             }
         }
@@ -2459,7 +2520,7 @@ class Outer {
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static boolean c(int id, int index, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int end) { return (end & 1) != 0; }\n  public static int path(String operator, int end) { return end; }\n}\n";
+    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static long prefix(int id) { return 0L; }\n  public static boolean c(int id, int index, long prefix, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int end) { return (end & 1) != 0; }\n  public static int path(String operator, int end) { return end; }\n}\n";
 
     /// What class `X`, compiled with the stub runtime, prints.
     fn java_prints(root: &std::path::Path, source: &str) -> String {
@@ -2592,6 +2653,35 @@ class Outer {
     }
 
     #[test]
+    fn only_a_compound_guard_needs_more_than_its_two_arms() {
+        for (obligations, _) in [
+            java(
+                "class X { int f(Object o) { if (o instanceof String s) return s.length(); return 0; } }",
+            ),
+            kotlin("fun f(o: Any): Int { if (o is String) return o.length; return 0 }"),
+            kotlin("fun f(s: String?): Int { if (s != null) return s.length; return 0 }"),
+        ] {
+            assert!(obligations.manifest.limitations.is_empty());
+            assert!(obligations.manifest.decisions.is_empty());
+            assert_eq!(obligations.manifest.branches.len(), 1);
+            assert_eq!(obligations.manifest.branches[0].alternatives.len(), 2);
+        }
+        for (obligations, _) in [
+            java(
+                "class X { boolean f(Object o) { if (!(o instanceof String s && s.isEmpty())) return false; return true; } }",
+            ),
+            kotlin(
+                "fun f(s: String?): Boolean { if (s != null && s.isEmpty()) return true; return false }",
+            ),
+        ] {
+            assert_eq!(
+                obligations.manifest.limitations[0]["kind"],
+                "condition-narrows-a-type"
+            );
+        }
+    }
+
+    #[test]
     fn the_arms_of_a_condition_that_narrows_a_type_are_measured() {
         let (obligations, probed) = java_runs_alike(
             "class X {\n  static int f(Object o) {\n    if (o instanceof String s) {\n      if (s.isEmpty() || s.length() > 3) return 1;\n      return 2;\n    }\n    return 3;\n  }\n  public static void main(String[] args) {\n    System.out.println(f(\"\") + \" \" + f(\"ab\") + \" \" + f(1));\n  }\n}\n",
@@ -2703,6 +2793,29 @@ class Outer {
             assert!(obligations.manifest.decisions.is_empty());
             assert!(obligations.manifest.limitations.is_empty());
         }
+    }
+
+    #[test]
+    fn conditional_assignments_keep_their_scope_and_their_result() {
+        let field = "static int n; static boolean flag = n == 0 && (n == 0 ? (n = 2) > 0 : false);";
+        let method = "static int f(boolean a, boolean b) { int x; if (a && (b ? (x=2)>1 : false)) return x; return 0; }";
+        let source = format!(
+            r#"class X {{
+    {field}
+    {method}
+    public static void main(String[] args) {{
+        java.util.function.BooleanSupplier check = () -> flag && (n == 2 ? (n = 3) > 0 : false);
+        System.out.println(check.getAsBoolean() + ":" + f(true, true) + ":" + f(false, true) + ":" + f(true, false));
+    }}
+}}"#
+        );
+        let at = source.find("b ? (x=2)").unwrap();
+        let source = format!("{source} // $supercov${at}");
+        let (_, probed) = java_runs_alike(&source);
+        assert!(
+            probed.contains(&format!("long $supercov${at}$;")),
+            "{probed}"
+        );
     }
 
     /// A Java condition that assigns only where an operator lets it is
@@ -2866,25 +2979,26 @@ class Outer {
     /// condition stays as written.
     #[test]
     fn an_equality_on_a_safe_cast_stays_as_written() {
-        for (after, limited) in [("x.length", true), ("1", false)] {
+        for (after, narrows) in [("x.length", true), ("1", false)] {
             let source = format!(
                 "fun f(x: Any?): Int {{\n    if ((x as? String)?.length == 3) return {after}\n    return 0\n}}\n"
             );
             let (obligations, out) = kotlin(&source);
-            assert_eq!(
-                !obligations.manifest.limitations.is_empty(),
-                limited,
-                "{out}"
-            );
-            assert_eq!(out.contains(kotlin_conditions::BRANCH), !limited, "{out}");
+            assert!(obligations.manifest.limitations.is_empty(), "{out}");
+            assert_eq!(obligations.manifest.branches[0].alternatives.len(), 2);
+            assert_eq!(out.contains(kotlin_conditions::BRANCH), !narrows, "{out}");
         }
         // One on the name itself is measured, and says what is not null.
         let (obligations, out) = kotlin(
             "fun f(x: String?): Int {\n    if (x == \"a\" || x?.length == 2) return x.length\n    return 0\n}\n",
         );
         assert!(obligations.manifest.limitations.is_empty());
-        for index in 0..2 {
-            let call = format!("{}(0, {index}, x, \"\", ", kotlin_conditions::CONDITION);
+        let prefixes = ["0L".into(), format!("{RUNTIME_CLASS}.prefix(0)")];
+        for (index, prefix) in prefixes.iter().enumerate() {
+            let call = format!(
+                "{}(0, {index}, {prefix}, x, \"\", ",
+                kotlin_conditions::CONDITION
+            );
             assert!(out.contains(&call), "{out}");
         }
     }

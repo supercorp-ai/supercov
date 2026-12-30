@@ -1,0 +1,1 @@
+- Java and Kotlin coverage keeps the earlier operands of a condition when a later operand calls the same method recursively.

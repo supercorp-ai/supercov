@@ -57,20 +57,20 @@ public fun supercovDecision(yes: Int, no: Int, decision: Int, value: Boolean): B
 }
 
 /** One condition of a decision. */
-public fun supercovCondition(decision: Int, index: Int, value: Boolean): Boolean {
+public fun supercovCondition(decision: Int, index: Int, prefix: Long, value: Boolean): Boolean {
     contract {
         returns(true) implies (value)
         returns(false) implies (!value)
     }
-    return Supercov.c(decision, index, value)
+    return Supercov.c(decision, index, prefix, value)
 }
 
-public fun supercovCondition(decision: Int, index: Int, whenTrue: Any?, whenFalse: Any?, value: Boolean): Boolean {
+public fun supercovCondition(decision: Int, index: Int, prefix: Long, whenTrue: Any?, whenFalse: Any?, value: Boolean): Boolean {
     contract {
         returns(true) implies (value && whenTrue != null)
         returns(false) implies (!value && whenFalse != null)
     }
-    return Supercov.c(decision, index, value)
+    return Supercov.c(decision, index, prefix, value)
 }
 
 /**

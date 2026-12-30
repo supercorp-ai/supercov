@@ -235,8 +235,9 @@ try {
   // Counted by hand: each way a condition or a loop can go, once, the two of
   // a compound condition too; and each part of a compound one.
   assert.deepEqual([entry.totals.branches, entry.totals.mcdcConditions], [22, 7], report);
-  // A narrowing `instanceof` cannot carry operand probes: the two say so.
-  assert.equal(entry.measurementLimitations, 2, report);
+  // Only the String guard needs separate operands. The Point guard is a
+  // single check and the probes in its two arms cover both outcomes.
+  assert.equal(entry.measurementLimitations, 1, report);
   // Every construct is read for what a test would have to catch, too.
   const assessed = await assessWithStandIn(binary, root, environment);
   assert.equal(assessed.status, 0, assessed.output);
