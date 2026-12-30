@@ -29,6 +29,20 @@ export function report(rows) {
     const checks = group.filter((row) => row.countsChecked).length;
     lines.push(`| ${language} | ${group.length} | ${ratios.map(ratio).join(' | ')} | ${ratios[1] <= target ? 'Yes' : 'No'} | ${wins}/${group.length} | ${checks}/${group.length} |`);
   }
+  const checked = valid.filter((row) => row.blocking === 0);
+  const limited = valid.filter((row) => row.blocking > 0);
+  if (checked.length || limited.length) {
+    lines.push('', '### Coverage checks', '',
+      'The times above include runs with reported measurement limits. A limit means Supercov could not measure part of the code. A valid run can still have limits.');
+    if (checked.length) {
+      const wins = checked.filter(({ warm }) => warm.supercov < warm.native).length;
+      lines.push('', `Without reported limits in any round, Supercov was faster on repeat in ${wins} of ${checked.length} comparisons.`);
+    }
+    if (limited.length) {
+      lines.push('', 'Cases with measurement limits, with the highest number of blocking limits in a single run', '',
+        limited.map((row) => `${row.project} (${row.blocking})`).join(', '));
+    }
+  }
   const go = valid.filter((row) => row.goTestCount);
   if (go.length) {
     lines.push('', 'Go checks the packages in every timed round. A separate untimed run compares test and subtest names and outcomes, including skips.', '',

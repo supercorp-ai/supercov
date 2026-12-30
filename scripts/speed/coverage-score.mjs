@@ -145,9 +145,37 @@ export function score(project, edit, samples, readLog, expected = {}) {
   return row;
 }
 
+// The benchmark already times the first query of every Supercov run.
+// Read it after timing, including the warm-up and both builds of a trial.
+function measurement(sample, readLog) {
+  const { kind, round, variant, run } = sample;
+  let reply;
+  try {
+    const log = readLog(`${kind}-${round}-${variant}-first-query`);
+    reply = JSON.parse(log.replace(/^\$ [^\n]+\nexit 0\n/, ''));
+  } catch {
+    return { reason: 'missing or malformed first query' };
+  }
+  const data = reply?.data;
+  if (!run || reply?.command !== 'coverage.summary' || reply.ok !== true || data?.run !== run ||
+      data.valid !== true || data.stale !== false || data.testExitCode !== 0) {
+    return { reason: 'invalid or stale coverage run' };
+  }
+  const { measurement: status, testOutcomes: tests } = data;
+  if (status?.evidenceCorruptions !== 0 || !(data.coverage?.lines?.covered > 0) ||
+      !Number.isSafeInteger(status.blocking) || status.blocking < 0 ||
+      status.complete !== (status.blocking === 0)) {
+    return { reason: 'missing or corrupt coverage evidence' };
+  }
+  if (!(tests?.passed > 0) || ['failed', 'flaky', 'timedOut', 'interrupted', 'unknown', 'unstarted'].some((k) => tests[k] !== 0)) {
+    return { reason: 'unsuccessful or unfinished tests in coverage report' };
+  }
+  return { blocking: status.blocking };
+}
+
 function scoreVariants(project, edit, samples, readLog, expected, variants) {
   const language = languageOf(project, edit);
-  const row = { project, language, countsChecked: true };
+  const row = { project, language, countsChecked: true, blocking: 0 };
   const omit = (reason) => ({ project, language, reason });
   if (!language) return omit('unrecognized language');
   const failed = failedCommands(project, edit, samples.filter((run) => variants.includes(run.variant)));
@@ -184,6 +212,19 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
         return omit(`check test counts in ${kind} round ${round} (${results})`);
       }
+    }
+    const limits = new Map();
+    for (const sample of runs.filter(({ variant }) => variant === 'supercov' || variant === 'before')) {
+      const result = measurement(sample, readLog);
+      if (result.reason) return omit(`${kind} ${sample.round} ${sample.variant}: ${result.reason}`);
+      if (!limits.has(sample.round)) limits.set(sample.round, {});
+      limits.get(sample.round)[sample.variant] = result.blocking;
+    }
+    for (const [round, { supercov, before }] of limits) {
+      if (before !== undefined && supercov > before) {
+        return omit(`more blocking limits in ${kind} round ${round} (before ${before}, supercov ${supercov})`);
+      }
+      row.blocking = Math.max(row.blocking, supercov);
     }
     if (kind === 'second') continue;
     row[kind] = Object.fromEntries(variants.map((variant) =>
