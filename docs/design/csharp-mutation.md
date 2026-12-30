@@ -109,7 +109,7 @@ those that wait for a timer do, there are up to three times as many.
 
 The tests and the code they test are loaded into a context of their own
 (`AssemblyLoadContext`), so a second copy starts with static fields as they
-were at first. A mutant is tried twice at most:
+were at first. Within a process a mutant can run in two kinds of copy.
 
 1. In a copy that other mutants were tried in, whose code is compiled
    already. Only a kill counts here, and only a certain one: the test fails by
@@ -121,6 +121,12 @@ If a test also fails without the mutant in a process used for earlier
 mutants, a new process checks it again. A test that still fails without
 the mutant is set aside for that mutant only. The next one may run the
 tests in a different order.
+
+Service discovery can find every assembly in the process. A service
+registered for a type in one copy cannot satisfy a request for the same
+type in another. If the reported failure names
+`Microsoft.Extensions.DependencyInjection`, the worker tries the edit in
+a process of its own before counting a kill. A failure there still counts.
 
 **Code that runs once.** A value kept in a static field is made by whichever
 test comes first, and any other may depend on it. So the tests are run twice

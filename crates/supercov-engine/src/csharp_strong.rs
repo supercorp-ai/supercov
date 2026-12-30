@@ -909,9 +909,11 @@ impl Project<'_> {
         let limit = Duration::from_secs_f64(12.0 * seconds + 60.0);
         let mut known = self.known.iter().cloned().collect::<BTreeSet<_>>();
         let mut fresh = choice.all;
+        let mut separate = false;
+        let alone = |separate: bool| separate || self.alone.load(Ordering::Relaxed);
         let mut unsure = String::new();
         for _ in 0..TRIES {
-            let is_alone = self.alone.load(Ordering::Relaxed);
+            let is_alone = alone(separate);
             // One of its own is for a mutant that needs the code anew where
             // that cannot be had twice in a process.
             if is_alone && fresh {
@@ -929,7 +931,7 @@ impl Project<'_> {
             if !is_alone && fresh && self.alone.load(Ordering::Relaxed) {
                 continue;
             }
-            let is_alone = self.alone.load(Ordering::Relaxed);
+            let is_alone = alone(separate);
             let work = json!({
                 "do": "run", "mutant": number, "cases": order, "cuts": cuts,
                 "turns": turns.saturating_add(1_000_000), "known": known, "fresh": fresh, "single": is_alone, "brief": running.is_used,
@@ -959,6 +961,19 @@ impl Project<'_> {
             };
             load.add(answer.processor - running.processor);
             running.processor = answer.processor;
+            // Service discovery can see types from other copies of the
+            // application in this process. Even a repeat with a new copy
+            // can then fail to resolve a service that is registered.
+            let private = is_alone && fresh;
+            let dependency_failure = answer
+                .why
+                .as_deref()
+                .is_some_and(|why| why.contains("Microsoft.Extensions.DependencyInjection."));
+            if !private && dependency_failure {
+                separate = true;
+                fresh = true;
+                continue;
+            }
             // An earlier edit can leave the process unable to run even the
             // original tests. Check again before ruling out a test.
             if running.is_used && answer.sure == "no" {
@@ -966,7 +981,7 @@ impl Project<'_> {
                 continue;
             }
             running.is_used = true;
-            if !(is_alone && fresh) && answer.memory < LARGE {
+            if !private && answer.memory < LARGE {
                 *place = Some(running);
             }
             if answer.undecided {

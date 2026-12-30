@@ -727,6 +727,28 @@ fn a_process_is_kept_for_the_next_mutant_where_it_can_be() {
 }
 
 #[test]
+fn a_service_resolution_failure_is_confirmed_without_other_copies_loaded() {
+    let failure = r#"echo '{"ran":1,"killer":"T.0","why":"at Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance"}'"#;
+    let only_shared = format!(
+        r#"*'"do":"ready"'*'"single":true'*) private=yes; echo '{{"twice":true}}' ;;
+*'"do":"run"'*)
+    if [ "$private" = yes ]; then echo '{{"ran":1}}'; else {failure}; fi ;;"#
+    );
+    for all in [true, false] {
+        let answer = tried(&only_shared, all, false, false);
+        assert_eq!(answer.found, SURVIVED);
+        assert!(!answer.is_kept);
+        assert!(!answer.alone);
+    }
+    // A real failure still counts, including for a suite with a single setup.
+    let always = format!(r#"*'"do":"run"'*) {failure} ;;"#);
+    for alone in [false, true] {
+        let answer = tried(&always, true, alone, false);
+        assert!(matches!(answer.found, Some((Found::Killed(..), 1))));
+    }
+}
+
+#[test]
 fn a_mutant_is_tried_again_where_a_try_says_nothing() {
     let run = |does: &str| format!("*'\"do\":\"run\"'*) {does} ;;");
     let undecided = run(&format!("{ONCE}echo '{{\"undecided\":true}}'; fi"));
