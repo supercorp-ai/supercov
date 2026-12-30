@@ -712,6 +712,14 @@ const linesOnly = { nativeSetup: simplecov.replace(' { enable_coverage :branch }
 another('ruby-rack', 'lines', linesOnly);
 another('ruby-liquid', 'lines', linesOnly);
 
+// Diagnostic only. Every pytest process gets the same generated input
+// for each Jinja test. Keep these out of the public times.
+for (const name of ['python-jinja', 'python-jinja-slipcover']) {
+  const p = projects[name];
+  p.setup += ` && printf '%s\\n' 'import random' 'def pytest_runtest_setup(item):' '    random.seed(item.nodeid)' > "$( .venv/bin/python -c 'import site; print(site.getsitepackages()[0])' )/seed_coverage_comparison.py"`;
+  p.env = { ...p.env, PYTHONHASHSEED: '31415', PYTEST_ADDOPTS: '-p seed_coverage_comparison' };
+}
+
 // The workflow asks which projects there are.
 if (process.argv[2] === '--projects') {
   console.log(Object.keys(projects).join('\n'));
