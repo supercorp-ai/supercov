@@ -14,7 +14,9 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import collections, json, os, re, shutil, signal, statistics, subprocess, sys, time
+import json, os, re, shutil, signal, statistics, subprocess, sys, time
+
+from verdicts import Source, compare_round, original, verify_tests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -146,7 +148,8 @@ def supercov(at):
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
     found = [json.loads(line) for line in open(rows)]
-    return [row for row in found if row.get("file") in set(files())]
+    wanted = set(files())
+    return [row for row in found if row.get("file") in wanted]
 
 
 def commented(copy, pristine, wanted):
@@ -161,14 +164,6 @@ def commented(copy, pristine, wanted):
             out.append(line)
         open(os.path.join(copy, name), "w").write("\n".join(out))
     return added
-
-
-def original(added, line):
-    """A line of the commented file as a line of the package's."""
-    for before, number in enumerate(added):
-        if number + before >= line:
-            return line - before
-    return line - len(added)
 
 
 def enclosing(text, at):
@@ -254,10 +249,12 @@ def prepare(copy, refused):
 def muter(at, ready, chosen):
     report = os.path.join(OUT, f"muter-{at}.json")
     for _ in range(TRIES):
-        muter_once(at, ready, chosen, report)
         if os.path.exists(report):
-            return json.load(open(report))
-    return None
+            os.unlink(report)
+        if muter_once(at, ready, chosen, report) == 0:
+            with open(report) as stream:
+                return json.load(stream)
+    raise SystemExit(f"Muter failed in round {at}")
 
 
 def muter_once(at, ready, chosen, report):
@@ -265,52 +262,26 @@ def muter_once(at, ready, chosen, report):
     shutil.rmtree(folder, ignore_errors=True)
     copy = os.path.join(folder, NAME)
     shutil.copytree(ready, copy, symlinks=True)
-    run(f"muter-mutants-{at}", [os.environ["MUTER"], "run", *[word for name in chosen for word in ("--files-to-mutate", name)], "--format", "stryker", "--output", report, "--skip-update-check", "-c", os.path.join(copy, "muter.conf.yml")],
+    code = run(f"muter-mutants-{at}", [os.environ["MUTER"], "run", *[word for name in chosen for word in ("--files-to-mutate", name)], "--format", "stryker", "--output", report, "--skip-update-check", "-c", os.path.join(copy, "muter.conf.yml")],
         cwd=copy, timeout=int(os.environ.get("MUTER_LIMIT", "7200")))
     shutil.rmtree(folder, ignore_errors=True)
-
-
-THEIRS = {"Killed": "killed", "Survived": "survived", "Timeout": "killed", "RuntimeError": "killed", "NoCoverage": "survived"}
-OURS = {"killed": "killed", "survived": "survived", "timeout": "killed", "no-coverage": "survived"}
-
-
-def join(report, rows, added):
-    theirs, ours = {}, {}
-    for name, file in report["files"].items():
-        for one in file["mutants"]:
-            if one["status"] != "Ignored":
-                # Muter's range of a ternary begins where the whole expression does.
-                place = one["location"]["end" if one["mutatorName"] == "SwapTernary" else "start"]
-                theirs[(name, original(added.get(name, []), place["line"]), place["column"], one["mutatorName"])] = one["status"]
-    for row in rows:
-        place = row["span"]["end" if row["mutator"] == "SwapTernary" else "start"]
-        ours[(row["file"], *place, row["mutator"])] = row
-    both = sorted(set(theirs) & set(ours))
-    differ, same, unjudged = [], 0, 0
-    for key in both:
-        one, other = THEIRS.get(theirs[key]), OURS.get((ours[key].get("strong") or {}).get("status"))
-        if one is None or other is None:
-            unjudged += 1
-        elif one == other:
-            same += 1
-        else:
-            differ.append({"at": key, "muter": theirs[key], "supercov": ours[key]["strong"]["status"], "row": ours[key]})
-    alone = lambda keys: dict(collections.Counter(key[3] for key in keys))
-    return {"muter": len(theirs), "supercov": len(ours), "joined": len(both), "same": same, "no verdict of one": unjudged,
-            "only muter": alone(set(theirs) - set(ours)), "only supercov": alone(set(ours) - set(theirs))}, differ
+    return code
 
 
 def by_hand(differ):
     """What `swift test` says of each with nothing but the mutant in the package."""
     scratch = ["--scratch-path", ".build-hand"]
     test = ["swift", "test", *scratch, *TESTS]
-    run("hand-plain", test)
+    if run("hand-plain", test) != 0:
+        raise SystemExit("swift test failed before applying any changes")
+    verify_tests(ROWS)
     limit = max(120.0, 5 * ROWS[-1]["seconds"])
     for number, one in enumerate(differ):
         row, path = one.pop("row"), os.path.join(SRC, one["at"][0])
         source = open(path, "rb").read()
-        starts = [0] + [at + 1 for at, letter in enumerate(source) if letter == 10]
-        begin, end = (starts[line - 1] + column - 1 for line, column in (row["span"]["start"], row["span"]["end"]))
+        begin, end = Source(source).span(row["span"])
+        if source[begin:end].decode() != row["original"]:
+            raise ValueError(f'source differs from the report for {row["id"]}')
         one |= {"original": row["original"], "replacement": row["replacement"], "by hand": []}
         try:
             open(path, "wb").write(source[:begin] + row["replacement"].encode() + source[end:])
@@ -321,7 +292,9 @@ def by_hand(differ):
                 continue
             for again in range(3):
                 code = run(f"hand-{number}-test-{again}", test, timeout=limit)
-                one["by hand"].append("survived" if code == 0 else "killed")
+                if code == 0:
+                    verify_tests(ROWS)
+                one["by hand"].append("survived" if code == 0 else "timeout" if code == "timeout" else "killed")
         finally:
             open(path, "wb").write(source)
     return differ
@@ -334,18 +307,20 @@ def mutants():
     shutil.rmtree(os.path.dirname(ready), ignore_errors=True)
     shutil.copytree(SRC, ready, symlinks=True, ignore=lambda _, names: [name for name in names if name.startswith(".build") or name == ".supercov"])
     added, chosen = prepare(ready, refused)
-    report = None
+    disputes = {}
+    rounds = SUMMARY["rounds"] = []
     for at in range(ROUNDS):
-        turns = [lambda: muter(at, ready, chosen), lambda: supercov(at)]
-        done = [turn() for turn in (turns if at % 2 == 0 else turns[::-1])]
-        report = report or next((it for it in done if isinstance(it, dict)), None)
+        if at % 2:
+            measured = supercov(at)
+            report = muter(at, ready, chosen)
+        else:
+            report = muter(at, ready, chosen)
+            measured = supercov(at)
+        result = compare_round(at, report, measured, added, disputes)
+        rounds.append(result)
+        print(json.dumps(result), flush=True)
     SUMMARY["mutants seconds"] = {"muter": median("muter-mutants"), "supercov": median("supercov-mutants")}
-    SUMMARY["supercov verdicts"] = dict(collections.Counter((row.get("strong") or {}).get("status") for row in rows))
-    if not report:
-        raise SystemExit("muter gave no report")
-    SUMMARY["joined"], differ = join(report, rows, added)
-    print(json.dumps(SUMMARY["joined"]), flush=True)
-    SUMMARY["differ"] = by_hand(differ)
+    SUMMARY["differ"] = by_hand(list(disputes.values()))
 
 
 os.makedirs(OUT, exist_ok=True)
