@@ -755,6 +755,17 @@ fn run_direct_rust_timed(
             .join(&request.run_id)
             .join("evidence.raw.gz");
         let mut entries = run.entries_with_events(&events);
+        // The entries own the recordings now. Empty the scratch directory
+        // while compressing them, including on runs with thousands of files.
+        // fault-site: rust-run.discard-evidence
+        crate::lifecycle::remove_scratch_tree_deferred(
+            &root,
+            &workspace
+                .join(".supercov/rust-evidence")
+                .join(&request.run_id),
+        )
+        .map_err(|error| error.to_string())?;
+        crate::lifecycle::sweep_trash_in_background(&root);
         if mutants {
             let listed = crate::mutant_list::list_rust_run(
                 &root,
@@ -782,16 +793,6 @@ fn run_direct_rust_timed(
             .len();
         let (raw, archived) =
             crate::lifecycle::archive_entries(entries, source_manifest, &archive_path)?;
-        // Scratch of the copy, which no crash needs undone: synced, it took
-        // every test's evidence to the disk with it.
-        // fault-site: rust-run.discard-evidence
-        crate::lifecycle::remove_scratch_tree_deferred(
-            &root,
-            &workspace
-                .join(".supercov/rust-evidence")
-                .join(&request.run_id),
-        )
-        .map_err(|error| error.to_string())?;
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,
