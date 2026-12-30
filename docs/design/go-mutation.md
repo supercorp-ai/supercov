@@ -185,7 +185,13 @@ alone, all constant declarations; no switch was refused.
    `version6.go` variant mutants fail `TestVersion6` alone but not after
    the tests before it. Running the candidates by name (`-test.run`), as a
    first version did, called the first survived and the second killed;
-   the suite as written says the opposite. Which packages run is still the
+   the suite as written says the opposite. The package keeps the user's
+   `-run` and `-skip` filters in the control and for every mutation. A
+   wrapper that uses different filters keeps each package's full list
+   of measured top-level tests. Where the filters also name subtests, run
+   them separately. The top-level list cannot say which subtests the
+   wrapper chose. A test skipped by `t.Skip` still gets its turn, since
+   the change may cause it to run. Which packages run is still the
    plan's: a package with no candidate cannot run the mutant's code.
    Workers run mutants side by side (`SUPERCOV_STRONG_WORKERS`, default
    every CPU).
