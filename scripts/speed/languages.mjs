@@ -877,7 +877,7 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
+  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`, true);
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
@@ -1028,3 +1028,5 @@ lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
 writeFileSync(join(output, 'summary.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+
+assert.ok(!all.some((x) => x.status !== 0), "at least one command failed, inspect the logs for every variant");
