@@ -29722,27 +29722,24 @@ fn a_rust_run_whose_step_after_the_build_fails_says_so() {
     }
 }
 
-/// A test binary of the project's own harness answers `--list` as it likes:
-/// one that fails to list, or lists a name no test can have, ends the run.
+/// A libtest target must answer `--list`. Replace its entry point to simulate
+/// a broken binary without opting out of discovery with `harness = false`.
 #[test]
 fn a_rust_test_binary_that_cannot_list_its_tests_ends_the_run() {
-    for (main, said) in [
-        (
-            "fn main() {\n    std::process::exit(3);\n}\n",
-            "when asked to --list",
-        ),
-        (
-            "fn main() {\n    println!(\"bad\\0name: test\");\n}\n",
-            "test name",
-        ),
+    for (body, said) in [
+        ("3", "when asked to --list"),
+        ("println!(\"bad\\0name: test\"); 0", "test name"),
     ] {
-        let project = Project::empty("rust-own-harness");
+        let project = Project::empty("rust-broken-list");
         project.write(
             "Cargo.toml",
-            "[package]\nname = \"h\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[test]]\nname = \"own\"\nharness = false\n\n[workspace]\n",
+            "[package]\nname = \"h\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
         );
         project.write("src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
-        project.write("tests/own.rs", main);
+        project.write(
+            "tests/broken.rs",
+            &format!("#![no_main]\n#[no_mangle]\npub extern \"C\" fn main() -> i32 {{ {body} }}\n"),
+        );
         project.write(".gitignore", "target/\n");
         project.git(&["init", "-q"]);
         project.commit("fixture");
