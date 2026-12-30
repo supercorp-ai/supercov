@@ -1,0 +1,1 @@
+- Rust records ordered test events more compactly. On ripgrep, saving a run took about 40 ms instead of 80 ms. Supercov still reads older runs. To read or merge new Rust runs that use this encoding, use this release or later.

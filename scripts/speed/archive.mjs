@@ -36,19 +36,19 @@ export function withIds(record, ids) {
     const values = bits.slice(1, -1).match(/../g) ?? [];
     return { values: values.map((bits) => CONDITION[bits]), outcome: bits.endsWith('1') };
   };
-  const signed = n => Number((n >> 1n) ^ -(n & 1n));
+  const signed = n => (n >> 1n) ^ -(n & 1n);
   const events = () => {
-    let phase = 0;
+    let phase = 0n;
     const data = [];
     const count = Number(number());
     for (let i = 0; i < count; i += 1) {
       const code = number();
       const explicit = code & 1n;
       const delta = explicit ? signed(number()) : 1;
-      if (explicit) phase = Number(number());
+      if (explicit) phase = number();
       data.push(delta, phase, 1, signed(code >> 1n));
     }
-    return data;
+    return `[${data.join(',')}]`;
   };
   let from = 0;
   while (at < record.length) {
@@ -61,7 +61,7 @@ export function withIds(record, ids) {
     at += 1;
     if (code === REFERENCE) pieces.push(id());
     else if (code === HITS) pieces.push(Buffer.from(JSON.stringify(list(() => id().toString()))));
-    else if (code === EVENTS) pieces.push(Buffer.from(JSON.stringify(events())));
+    else if (code === EVENTS) pieces.push(Buffer.from(events()));
     else {
       const decisions = list(() => ({ id: id().toString(), vectors: list(evaluation) }));
       pieces.push(Buffer.from(JSON.stringify(decisions)));
