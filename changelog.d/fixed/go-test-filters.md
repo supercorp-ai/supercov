@@ -1,0 +1,1 @@
+- Changing the test command on an unchanged checkout no longer reuses the last mutation score. A command that produces no new run cannot supply an old score. Go mutation testing respects `-run` and `-skip` in the control and for every change.

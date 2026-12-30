@@ -43129,6 +43129,64 @@ fn a_go_file_behind_a_build_tag_gets_value_probes() {
     assert_eq!(mutant["status"], "infected", "{listed}");
 }
 
+/// Changing the requested tests changes the pass even on an unchanged
+/// checkout. The tests left out by each filter could both kill the mutant.
+#[cfg(unix)]
+#[test]
+fn go_mutants_keep_the_test_commands_run_and_skip_filters() {
+    let Some(go) = go() else {
+        return;
+    };
+    let project = Project::empty("go-selected");
+    project.write("go.mod", "module example.com/gate\n\ngo 1.22\n");
+    project.write(
+        "gate.go",
+        "package gate\n\nfunc Big(n int) bool { return n > 9 }\n",
+    );
+    project.write(
+        "gate_test.go",
+        r#"package gate
+
+import "testing"
+
+func TestKeep(t *testing.T) { if Big(10) != Big(10) { t.Fatal("inconsistent") } }
+func TestExcluded(t *testing.T) { if !Big(10) { t.Fatal("skip") } }
+func TestOutside(t *testing.T) { if !Big(10) { t.Fatal("run") } }
+"#,
+    );
+    let all = project
+        .supercov(&["mutants", "--json", "--", go, "test", "./..."])
+        .json();
+    assert_eq!(all["summary"]["killed"], 1, "{all}");
+    let selected = [
+        "mutants",
+        "--json",
+        "--",
+        go,
+        "test",
+        "-run",
+        "^Test(Keep|Excluded)$",
+        "-skip",
+        "^TestExcluded$",
+        "./...",
+    ];
+    let one = project.supercov(&selected).json();
+    assert_ne!(all["run"], one["run"], "{one}");
+    assert_eq!(one["summary"]["killed"], 0, "{one}");
+    assert_eq!(one["summary"]["survived"], 2, "{one}");
+    assert_eq!(one["summary"]["ran"], 1, "{one}");
+    let again = project.supercov(&selected).json();
+    assert_eq!(again["run"], one["run"]);
+    assert_eq!(again["summary"]["ran"], 0, "{again}");
+    let missing = project.supercov(&["mutants", "--", "./no-such-go-test-command"]);
+    missing.exits(2);
+    assert!(
+        missing.stderr().contains("published no new run"),
+        "{}",
+        missing.stderr()
+    );
+}
+
 /// A Go test the measured run skipped still runs in the strong pass, as
 /// `go test` runs it: its `t.Skip` depends on what the code says, and a
 /// mutant that changes that makes it fail. It was the mutant's only test,

@@ -353,8 +353,8 @@ TypeScript, cargo-mutants for Rust, PIT for Java and Kotlin, mutmut for
 Python, Infection for PHP, Gremlins for Go, mutant for Ruby, Mull for C and C++),
 runs each against only the tests that run its code, and saves the verdicts (killed, survived, timeout) into the run.
 It reads the latest run, and measures one first, with the latest run's test
-command or the one after --, when there is none, the checkout changed since,
-or it is a plain run (supercov -- <tests>), which does nothing for mutants
+command or the one after --, when there is none, the checkout or command
+changed, or it is a plain run (supercov -- <tests>), which does nothing for mutants
 and costs nothing more for them. Its own run records the values the mutants'
 expressions take, which spares the strong pass the tests that cannot tell a
 mutant apart; while the checkout is unchanged, the next supercov mutants
@@ -440,7 +440,14 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
     let stale = latest
         .as_ref()
         .is_none_or(|run| crate::checkout_comparison(&root, run).stale);
+    // The same checkout with a different command can select a different
+    // suite. A verdict from an excluded test cannot decide this pass.
+    let changed_command = latest
+        .as_ref()
+        .zip(given.as_ref())
+        .is_some_and(|(run, command)| test_command_of(run).as_ref().ok() != Some(command));
     let valued = !stale
+        && !changed_command
         && latest
             .as_ref()
             .is_some_and(|run| supercov_engine::strong_plan::plans_as_it_is(&run.evidence_path));
@@ -557,6 +564,8 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
                 "no run yet"
             } else if stale {
                 "the checkout changed since the latest run"
+            } else if changed_command {
+                "the test command changed"
             } else if let (true, Err(why)) = (own_run, &continued) {
                 why.as_str()
             } else {
@@ -583,6 +592,7 @@ pub fn mutants_command(args: Vec<String>) -> ExitCode {
             return ExitCode::from(2);
         }
         before.measuring = Some(measuring.elapsed());
+        before.previous = latest.map(|run| run.id);
     }
     let mut forwarded = vec!["latest".to_owned(), "mutants".to_owned(), "test".to_owned()];
     forwarded.extend(args);
@@ -600,6 +610,8 @@ struct Before {
     started: Option<std::time::Instant>,
     /// How long measuring the run took, where one was measured.
     measuring: Option<std::time::Duration>,
+    /// A failed command that publishes no run leaves this one as latest.
+    previous: Option<String>,
     /// The run a shard's own run was made from, where it was not measured.
     derived_from: Option<String>,
     /// The tests that failed in that run, where its command failed: none is
@@ -1288,6 +1300,12 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let inventory = discover_runs(&root).map_err(|e| e.to_string())?;
     let run = select_run(&inventory, Some(selector)).map_err(|e| e.to_string())?;
+    if options.before.previous.as_ref() == Some(&run.id) {
+        return Err(Stop::Refused(format!(
+            "the test command published no new run, so no mutants were tested against the previous run {}",
+            run.id
+        )));
+    }
     let factor = resolved_timeout_factor(
         options.timeout_factor,
         std::env::var(TIMEOUT_FACTOR_VARIABLE).ok().as_deref(),
