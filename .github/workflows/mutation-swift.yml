@@ -1,26 +1,57 @@
-name: Check short XCTest selections in front of long ones
+name: Recheck Swift test order and replay the disputed edit in Swift
 on:
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
-  build:
+  replay:
     runs-on: ubuntu-24.04
+    container: swift:6.4
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --profile measure -p supercov
+      - name: Run the named XCTest with no instrumentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir results
+          git init -q project
+          cd project
+          git remote add origin https://github.com/apple/swift-collections.git
+          git fetch -q --depth=1 origin c423e344e9d88520855da70b8e51c38624895e8b
+          git checkout -q FETCH_HEAD
+          src=Sources/DequeModule/Deque/Deque+Collection.swift
+          for stage in original changed restored;do
+            case "$stage" in
+              changed)
+                grep -q '^    i += 1$' <(sed -n '240p' "$src")
+                sed -i '240s/i += 1/i -= 1/' "$src"
+                git diff > ../results/edit.diff
+                ;;
+              restored) git restore "$src";;
+            esac
+            swift build --build-tests > "../results/$stage-build.log" 2>&1
+            for n in {1..5}; do
+              log="../results/$stage-$n.log"
+              code=0
+              timeout -k 5s 45s swift test --skip-build --filter 'DequeTests/test_customMirror' > "$log" 2>&1 || code=$?
+              echo "$stage $n $code" | tee -a ../results/exit.txt
+              grep -Eq 'test_customMirror.*started' "$log"
+              if [ "$stage" = changed ];then
+                test "$code" -gt 0 && test "$code" -ne 124 && test "$code" -ne 137 || exit 1
+                grep -Ei 'index out of range|index out of bounds|assertion failed|fatal error|test_customMirror.*failed|signal code' "$log" | head -3
+              else
+                test "$code" = 0
+                grep -q 'test_customMirror.*passed' "$log"
+              fi
+            done
+          done
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: supercov
-          path: target/measure/supercov
+          name: replay
+          path: results
   project:
-    needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     container: swift:6.4
@@ -28,12 +59,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [swift-algorithms, swift-collections]
+        project: [swift-argument-parser, swift-collections]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           name: supercov
+          run-id: 52836254308
           github-token: ${{ github.token }}
           path: tools/after
       - uses: actions/download-artifact@v4

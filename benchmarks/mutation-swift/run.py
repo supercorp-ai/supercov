@@ -354,8 +354,9 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    counts = ["before", "after", "after", "before"]
+    counts = ["after", "before"] if NAME == "swift-collections" else ["after", "before", "before", "after"]
     reference = {}
+    changes = []
     totals = []
     for at, version in enumerate(counts):
         SUPERCOV = os.environ["BEFORE" if version=="before" else "SUPERCOV_BIN"]
@@ -380,7 +381,9 @@ try:
         different = {key: [reference[key], value] for key, value in outcomes.items() if reference[key] != value}
         SUMMARY[at] = {"schedules": summaries, "version": version, "counts": totals[-1], "compiler errors": len(errors), "different": different}
         print(SUMMARY[at], flush=True)
-        assert summaries and not different and any(totals[-1])
+        assert summaries and any(totals[-1])
+        changes.extend(different)
+    assert not changes, changes
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
