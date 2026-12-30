@@ -37,7 +37,7 @@ class ReportTest(unittest.TestCase):
             (out / "edit-mutant" / "report.json").write_text(json.dumps(dict(summary=dict(total=1), mutants=[REFERENCE])))
             (out / "edit-supercov.jsonl").write_text(json.dumps(CANDIDATE) + "\n" + json.dumps(dict(file="other", strong=None)))
             for count in (1, 2):
-                summary = dict(mutants=count, commandExitCode=0, notRun={})
+                summary = dict(mutants=count, commandExitCode=1, error=0, notRun={})
                 (out / "edit-supercov.stdout").write_text(json.dumps(dict(summary=summary)))
                 if count == 1:
                     self.assertIn("1.00×", read_stage(out, "edit", times))

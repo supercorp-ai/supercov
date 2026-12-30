@@ -89,7 +89,9 @@ def read_stage(out, stage, times):
     if (not reference or rival["summary"]["total"] != len(reference)
             or any(m["status"] == "pending" or (a["file"] and m["file"] != a["file"]) for m in reference)):
         raise ValueError("incomplete or out-of-scope mutant report")
-    if (not candidate or summary["commandExitCode"] != 0 or any(summary["notRun"].values())
+    # The outer command's status is in times.jsonl. commandExitCode inside
+    # a strong pass belongs to the test process and can reflect a kill.
+    if (not candidate or summary["error"] or any(summary["notRun"].values())
             or summary["mutants"] != len(candidate) or any(not m["strong"] for m in candidate)
             or len({m["id"] for m in candidate}) != len(candidate)):
         raise ValueError("incomplete Supercov strong pass")
