@@ -237,6 +237,9 @@ const projects = {
     test: 'go test -count=1 ./...',
   },
   'ruby-rack': {
+    // TESTOPTS reaches the combined suite. Rack also starts Minitest
+    // directly for each file, where the first request initializes a parser.
+    env: { SEED: '1' },
     edit: 'lib/rack/utils.rb',
     native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
     nativeSetup: simplecov,
