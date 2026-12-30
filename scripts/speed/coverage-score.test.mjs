@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { compareSamples } from './compare-samples.mjs';
 import { failedCommands, goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
@@ -172,4 +176,53 @@ test('one additional blocking limit fails a paired comparison even on a warm-up'
   const result = score('swift-log', '', [...before, ...samples], (name) =>
     name === 'second-1-supercov-first-query' ? limited : logs(() => swift(7))(name));
   assert.match(result.reason, /more blocking limits in second round 1/);
+});
+
+function samplesDirectory(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'coverage-samples-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('two samples separate stable coverage differences from variation in either build', (t) => {
+  const dir = samplesDirectory(t);
+  const write = (label, values, hits = ['one', 'two']) => {
+    const row = { evidence: { test: 'example', hits, values } };
+    writeFileSync(join(dir, label + '.json'), JSON.stringify(row));
+  };
+  write('before', [true, false]);
+  write('supercov', [true, false], ['two', 'one']);
+  assert.equal(compareSamples(dir, true), 'single match');
+  write('before-2', [true, false]);
+  write('supercov-2', [true, false]);
+  assert.equal(compareSamples(dir, false), 'identical');
+  write('supercov', [false, true]);
+  assert.equal(compareSamples(dir, true), 'single difference');
+  assert.equal(compareSamples(dir, false), 'variable');
+  write('supercov-2', [false, true]);
+  assert.equal(compareSamples(dir, false), 'different');
+  write('before-2', [false, true]);
+  assert.equal(compareSamples(dir, false), 'variable');
+});
+
+test('the summary names variable cases and distinguishes a single sample', () => {
+  const rows = ['variable', 'single match', 'identical'].map((answers, i) =>
+    ({ ...evaluate(samples), project: 'case-' + i, answers }));
+  const text = report(rows);
+  assert.match(text, /both builds matched after normalization in 1 of 3/);
+  assert.match(text, /varied within a build[^]*case-0/);
+  assert.match(text, /one matching sample per build was available for case-1/);
+});
+
+test('one variable test cannot hide a repeatable change to another', (t) => {
+  const dir = samplesDirectory(t);
+  for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+    const records = [
+      { test: 'variable', hits: [name] },
+      { test: 'stable', hits: name.startsWith('before') ? ['old'] : ['new'] },
+    ];
+    const evidence = { 'results/00000000/mcdc.json': records };
+    writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+  }
+  assert.equal(compareSamples(dir, false), 'different');
 });

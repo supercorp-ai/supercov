@@ -29,6 +29,21 @@ export function report(rows) {
     const checks = group.filter((row) => row.countsChecked).length;
     lines.push(`| ${language} | ${group.length} | ${ratios.map(ratio).join(' | ')} | ${ratios[1] <= target ? 'Yes' : 'No'} | ${wins}/${group.length} | ${checks}/${group.length} |`);
   }
+  const paired = valid.filter((row) => row.answers);
+  if (paired.length) {
+    const matched = paired.filter((row) => row.answers === 'identical').length;
+    const varying = paired.filter((row) => row.answers === 'variable');
+    const once = paired.filter((row) => row.answers === 'single match');
+    lines.push('', '### Coverage answers from paired builds', '',
+      `Both samples from both builds matched after normalization in ${matched} of ${paired.length} included cases.`);
+    if (varying.length) {
+      lines.push('', 'Answers varied within a build. These times need a separate accuracy check.', '',
+        varying.map((row) => row.project).join(', '));
+    }
+    if (once.length) {
+      lines.push('', 'Only one matching sample per build was available for ' + once.map((row) => row.project).join(', ') + '.');
+    }
+  }
   const checked = valid.filter((row) => row.blocking === 0);
   const limited = valid.filter((row) => row.blocking > 0);
   if (checked.length || limited.length) {
