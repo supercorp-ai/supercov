@@ -82,7 +82,7 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 20
+PROBE_VERSION = 21
 # What a function's locals are called, after the name its slot is fetched by:
 # the slot, the list of which slot each byte was last stored into, and the
 # slot's mark there.

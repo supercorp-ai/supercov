@@ -669,11 +669,10 @@ class _Inserter(ast.NodeTransformer):
     def _hold(self, body: list, position: int) -> None:
         """Have a function with a loop take its slot once, `last, mark, own =
         hits().seen`, for its hits to store into: fetching it, a call, is most
-        of what a store costs. One in a loop first asks whether its byte was
+        of what a store costs. Each probe first asks whether its byte was
         last stored for this very slot, `if last[k] is not mark: own[k] = 1;
-        last[k] = mark`: a loop stores the same few bytes over and over, and a
-        look into a list costs a quarter of a store. A function without a loop
-        does each store once, and gains nothing.
+        last[k] = mark`. A test can call the same function in a loop of
+        its own, so the probes outside the loop can repeat too.
 
         A byte is in the slot as soon as anything has reached it, as ever: a
         process that is killed keeps it. Nothing is cleared between tests:
@@ -695,17 +694,21 @@ class _Inserter(ast.NodeTransformer):
             return ast.Name(id=of, ctx=context, lineno=line, col_offset=column, end_lineno=line, end_col_offset=column)
 
         for statements, index in once + repeated:
-            statements[index]._scv_byte.value = name(own, ast.Load())
-        for statements, index in repeated:
             hit = statements[index]
+            at = {"lineno": hit.lineno, "col_offset": hit.col_offset,
+                  "end_lineno": hit.lineno, "end_col_offset": hit.col_offset}
+            hit._scv_byte.value = ast.Name(id=own, ctx=_LOAD, **at)
+            # Its index is already positioned, either a constant or the
+            # local that accumulated a decision's vector. All three uses
+            # read it, no visitor changes it after this.
             byte = hit._scv_byte.slice
-
-            def asked(context: ast.expr_context) -> ast.expr:
-                return ast.Subscript(value=name(last, ast.Load()), slice=copy.deepcopy(byte), ctx=context)
-
-            other = ast.Compare(left=asked(ast.Load()), ops=[ast.IsNot()], comparators=[name(mark, ast.Load())])
-            kept = ast.Assign(targets=[asked(ast.Store())], value=name(mark, ast.Load()))
-            statements[index] = _at(ast.If(test=other, body=[hit, kept], orelse=[]), hit.lineno, hit.col_offset)
+            seen = ast.Name(id=last, ctx=_LOAD, **at)
+            tick = ast.Name(id=mark, ctx=_LOAD, **at)
+            check = ast.Subscript(value=seen, slice=byte, ctx=_LOAD, **at)
+            write = ast.Subscript(value=seen, slice=byte, ctx=_STORE, **at)
+            other = ast.Compare(left=check, ops=[ast.IsNot()], comparators=[tick], **at)
+            kept = ast.Assign(targets=[write], value=tick, **at)
+            statements[index] = ast.If(test=other, body=[hit, kept], orelse=[], **at)
         names = last, mark, own
         targets = [name(of, ast.Store()) for of in names]
         slot = ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[])

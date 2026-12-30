@@ -643,6 +643,27 @@ for action in ('throw', 'close', 'next'):
         stream_in_use.close()
         assert set(slot) == {12}
 
+# The caller itself can loop. Even the probes before and after the
+# inner loop need only one store apiece for each test's mark.
+class Counting(Slot):
+    def __setitem__(self, k, v):
+        assert k not in self
+        super().__setitem__(k, v)
+
+tree = instrument("""def called():
+    start = 1
+    for i in [3, 4]:
+        x = i
+        y = x + 1
+    return y
+""")
+exec(compile(tree, 'file.py', 'exec'))
+for _ in range(2):
+    slot = Counting()
+    slot.mark = object()
+    assert called() == called() == 5
+    assert set(slot) == {2, 3, 4, 5, 6}
+
 # A yield inside a larger expression cannot be wrapped on its own.
 for expression in ['result = yield y', 'yield (yield y)']:
     tree = instrument(source.replace('yield y', expression))
