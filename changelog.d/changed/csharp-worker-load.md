@@ -1,0 +1,1 @@
+- C# mutation testing checks how much processor time completed attempts used before starting extra workers. Long, busy tests could previously trigger more workers every few seconds.

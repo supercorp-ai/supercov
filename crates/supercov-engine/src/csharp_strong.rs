@@ -919,6 +919,8 @@ impl Project<'_> {
             if is_alone && fresh {
                 *place = None;
             }
+            // The first processor reading includes process startup.
+            let started = Instant::now();
             let mut running = match place.take() {
                 Some(running) => running,
                 None => match self.ready(pass, is_alone && fresh) {
@@ -959,7 +961,7 @@ impl Project<'_> {
                     return Some((Found::Killed(None, Some(why)), 1));
                 }
             };
-            load.add(answer.processor - running.processor);
+            load.add(answer.processor - running.processor, started.elapsed());
             running.processor = answer.processor;
             // Service discovery can see types from other copies of the
             // application in this process. Even a repeat with a new copy
@@ -1174,12 +1176,14 @@ impl Queue {
                 if seen.elapsed() < LOOK {
                     continue;
                 }
-                // Tests that wait for a timer leave the machine idle: there
-                // is one more process for as long as they do.
-                let cores = load.take() / seen.elapsed().as_secs_f64();
                 seen = Instant::now();
-                idle = idle_looks(idle, cores, first);
                 running.retain(|worker| !worker.is_finished());
+                // A long-running test can keep a processor busy for several
+                // looks before it sends its first reading.
+                let Some(cores) = load.take(running.len()) else {
+                    continue;
+                };
+                idle = idle_looks(idle, cores, first);
                 if is_one_more(idle, running.len(), most, self.waiting()) {
                     running.push(start());
                     idle = 1;
@@ -1215,17 +1219,22 @@ fn is_one_more(idle: u32, running: usize, most: usize, waiting: usize) -> bool {
     idle >= 2 && running < most && waiting > running
 }
 
-/// Seconds of processor time that the tests took since it was last asked.
+/// A worker reports processor time only when it finishes an attempt.
+/// Compare it with the elapsed time of the same attempts. A look with
+/// no replies tells us nothing about how busy those workers are.
 #[derive(Default)]
-struct Load(Mutex<f64>);
+struct Load(Mutex<(f64, Duration)>);
 
 impl Load {
-    fn add(&self, seconds: f64) {
-        *held(&self.0) += seconds.max(0.0);
+    fn add(&self, seconds: f64, elapsed: Duration) {
+        let mut load = held(&self.0);
+        load.0 += seconds.max(0.0);
+        load.1 += elapsed;
     }
 
-    fn take(&self) -> f64 {
-        std::mem::take(&mut held(&self.0))
+    fn take(&self, workers: usize) -> Option<f64> {
+        let (cpu, elapsed) = std::mem::take(&mut *held(&self.0));
+        (!elapsed.is_zero()).then(|| workers as f64 * cpu / elapsed.as_secs_f64())
     }
 }
 
@@ -1283,6 +1292,24 @@ mod stand_in;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_completed_attempts_tell_how_busy_the_workers_are() {
+        let load = Load::default();
+        assert_eq!(load.take(4), None);
+        // Long, CPU-bound jobs need no help even when there were no
+        // replies in several successive two-second windows.
+        load.add(12.0, Duration::from_secs(12));
+        load.add(8.0, Duration::from_secs(8));
+        assert_eq!(load.take(4), Some(4.0));
+        assert_eq!(load.take(4), None);
+        // Workers waiting for timers still leave room for more.
+        load.add(0.5, Duration::from_secs(1));
+        load.add(1.0, Duration::from_secs(5));
+        assert_eq!(load.take(6), Some(1.5));
+        load.add(0.0, Duration::from_secs(1));
+        assert_eq!(load.take(4), Some(0.0));
+    }
 
     #[test]
     fn an_idle_machine_has_more_processes() {
