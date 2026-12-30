@@ -37,6 +37,7 @@ jobs:
                   102:("unsafe.putBoolean(accessibleObject, overrideFieldOffset, true);",";","LambdaTest#shouldResolveArgumentsFromArbitraryObjectMethodRefs"),
                   185:("TYPE_VARIABLE_CACHE.clear();",";","TypeResolverTest#shouldReifyGenericArrayTypeWithClass")}
           full=None
+          selections={}
           def attempt(label,test=None):
               global full
               args=['mvn','-B','-q','-Dmaven.javadoc.skip','clean','test']
@@ -51,7 +52,11 @@ jobs:
               with (out/'trials.jsonl').open('a') as log:print(json.dumps(result),file=log)
               print(result,flush=True)
               assert names and not skipped and bool(code)==bool(failed)
-              if test:assert len(names)==1 and test in names[0]
+              if test:
+                  print(names,flush=True)
+                  assert all(test in name for name in names)
+                  if label.startswith("plain"):selections[test]=names
+                  else:assert names==selections[test]
               elif full is None:full=names
               else:assert names==full
               if label.startswith("plain"):assert code==0
