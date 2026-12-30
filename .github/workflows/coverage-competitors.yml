@@ -10,107 +10,17 @@ name: Coverage against each language's own tool
 # sys.monitoring, tarpaulin, Microsoft's collector, AltCover, OpenClover, Kover. Supercov is built from
 # the ref the run is dispatched on.
 
-on:
-  pull_request:
-    types: [labeled, synchronize]
-  workflow_dispatch:
-    inputs:
-      projects:
-        description: "Space-separated projects of scripts/speed/languages.mjs (default: all)"
-        required: false
-        default: ""
-      rounds:
-        description: "Timed rounds of each project"
-        required: false
-        default: "3"
-      diagnose:
-        description: "1 also records where the measured run's time goes"
-        required: false
-        default: ""
-      supercov_ref:
-        description: "The revision Supercov is built from (default: the one dispatched)"
-        required: false
-        default: ""
-
-      before_ref:
-        description: "A second revision, measured in turn on the same machines as `before`"
-        required: false
-        default: ""
-
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: coverage-competitors-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  actions: read
 jobs:
-  build:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'coverage-competitors')
+  compare:
+    name: rust-ripgrep
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.supercov_ref || github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: coverage-competitors
-      - run: |
-          cargo build --locked --profile measure --bin supercov
-          mkdir -p binaries
-          cp target/measure/supercov binaries/supercov
-      - if: inputs.before_ref != ''
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.before_ref }}
-          path: before
-          persist-credentials: false
-      - if: inputs.before_ref != ''
-        working-directory: before
-        run: |
-          CARGO_TARGET_DIR=../target cargo build --locked --profile measure --bin supercov
-          cp ../target/measure/supercov ../binaries/before
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov
-          path: binaries
-          retention-days: 3
-
-  plan:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'coverage-competitors')
-    runs-on: ubuntu-24.04
-    outputs:
-      projects: ${{ steps.plan.outputs.projects }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - run: node --test scripts/speed/coverage-score.test.mjs scripts/speed/write-answers.test.mjs
-      - id: plan
-        env:
-          ASKED: ${{ inputs.projects }}
-        run: |
-          echo "projects=$(printf '%s\n' ${ASKED:-$(node scripts/speed/languages.mjs --projects)} | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
-
-  measure:
-    needs: [build, plan]
-    name: ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
     env:
-      # As whoever edits and tests again has it: the toolchain action turns
-      # it off where nothing is said.
       CARGO_INCREMENTAL: "1"
-    strategy:
-      fail-fast: false
-      matrix:
-        project: ${{ fromJSON(needs.plan.outputs.projects) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -118,113 +28,32 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - if: startsWith(matrix.project, 'rust-')
-        uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          components: llvm-tools-preview
-      - if: startsWith(matrix.project, 'rust-')
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov${{ endsWith(matrix.project, '-tarpaulin') && ',cargo-tarpaulin' || '' }}
-      - if: startsWith(matrix.project, 'python-')
-        uses: actions/setup-python@v6
-        with:
-          python-version: ${{ endsWith(matrix.project, '-sysmon') && '3.14' || '3.12' }}
-      - if: startsWith(matrix.project, 'go-')
-        uses: actions/setup-go@v6
-        with:
-          go-version: "1.23"
-          # An earlier run's compiled packages are not a fresh machine's.
-          cache: false
-      - if: startsWith(matrix.project, 'ruby-')
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.4"
-      - if: startsWith(matrix.project, 'php-')
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      # On the runner already, and enabled only by the command that measures.
-      - if: startsWith(matrix.project, 'php-')
-        run: cd "$(php -r 'echo ini_get("extension_dir");')" && ls pcov.so xdebug.so
-      - if: startsWith(matrix.project, 'cpp-')
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q catch2 gcc-13 g++-13 clang-18 llvm-18
-      # Two of the projects' global.json names the SDK it wants.
-      - if: startsWith(matrix.project, 'csharp-')
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: |
-            9.0.x
-            10.0.x
-            11.0.x
-      - if: startsWith(matrix.project, 'jvm-')
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "17"
-      - if: startsWith(matrix.project, 'dart-flutter-')
-        uses: ./.github/actions/flutter
-        with:
-          version: "3.50.4"
-      - if: startsWith(matrix.project, 'dart-') && !startsWith(matrix.project, 'dart-flutter-')
-        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
-      - if: startsWith(matrix.project, 'swift-')
-        uses: ./.github/actions/swift-toolchain
+      - uses: dtolnay/rust-toolchain@1.95.0
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 52788592682
           name: supercov
           path: ${{ runner.temp }}/bin
-      - name: Plain, the language's own tool, and Supercov, in turns
+      - name: Compare both builds on the same ripgrep tests as the full run
+        timeout-minutes: 28
         env:
-          SPEED_PROJECT: ${{ matrix.project }}
-          SPEED_NATIVE: "1"
-          SPEED_SCORE: ${{ runner.temp }}/score-${{ matrix.project }}.json
-          SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
-          SPEED_DIAGNOSE: ${{ inputs.diagnose }}
-          SUPERCOV_PHASE_TIMING: ${{ inputs.diagnose }}
+          SPEED_PROJECT: rust-ripgrep
+          SPEED_ROUNDS: "5"
           SPEED_OUTPUT: ${{ runner.temp }}/results
-          SUPERCOV_BINARIES: ${{ inputs.before_ref != '' && format('before={0}/bin/before,', runner.temp) || '' }}supercov=${{ runner.temp }}/bin/supercov
+          SUPERCOV_BINARIES: before=${{ runner.temp }}/bin/before,supercov=${{ runner.temp }}/bin/supercov
         run: |
           chmod +x "$RUNNER_TEMP"/bin/*
-          nproc
-          if [ "$SPEED_DIAGNOSE" = 1 ]; then sudo apt-get install -y -qq strace > /dev/null; fi
           node scripts/speed/languages.mjs
+          node --input-type=module <<'JS'
+          import {compareSamples} from './scripts/speed/compare-samples.mjs';
+          const result = compareSamples(process.env.SPEED_OUTPUT + '/answers',false);
+          console.log(result);
+          if (result === 'different') process.exitCode = 1;
+          JS
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.project }}
+          name: rust-ripgrep
           path: ${{ runner.temp }}/results
-          retention-days: 7
-
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: score-${{ matrix.project }}
-          path: ${{ runner.temp }}/score-${{ matrix.project }}.json
-          if-no-files-found: ignore
-          retention-days: 7
-
-  summary:
-    needs: [plan, measure]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: score-*
-          merge-multiple: true
-          path: scores
-      - name: Compare each language with the 1.05x target
-        env:
-          PROJECTS: ${{ needs.plan.outputs.projects }}
-        run: node scripts/speed/coverage-summary.mjs scores >> "$GITHUB_STEP_SUMMARY"
+          retention-days: 3

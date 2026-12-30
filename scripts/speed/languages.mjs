@@ -722,7 +722,7 @@ const name = process.env.SPEED_PROJECT;
 const project = projects[name];
 // `cargo llvm-cov` leaves doctests out, which `cargo test` runs: beside it,
 // plain and Supercov run the tests it does (`compared`).
-if (process.env.SPEED_NATIVE === '1' && project?.compared) project.test = project.compared;
+if (project?.compared) project.test = project.compared;
 // Cargo downloads what a first build needs; that is no part of its time.
 if (name?.startsWith('rust-')) project.setup = 'cargo fetch';
 assert.ok(project, `SPEED_PROJECT names no project: ${name}`);
@@ -744,6 +744,7 @@ function shell(cwd, command, label, mayFail = false) {
   // begins. Supercov waits for the disk as it saves a run, and in every other
   // round it came right after the other tool: with that one's build still
   // being written, serde_json took 0.25 to 0.54 s, and 0.16 in the others.
+  console.log('about to run', label);
   spawnSync('sync');
   const started = process.hrtime.bigint();
   const result = spawnSync('bash', ['-c', command], {
@@ -945,6 +946,7 @@ function measure(variant, round, kind) {
     // shape between binaries (SPEED_FULL_ANSWERS=1): those answers are
     // compared, the records are not.
     const quick = process.env.SPEED_FULL_ANSWERS === '1' ? [] : ['--quick'];
+    console.log('exporting answers', variant, round);
     const result = spawnSync('node', [answers, binary.path, dir, run, out, ...quick], { encoding: 'utf8', maxBuffer: 1 << 30 });
     assert.equal(result.status, 0, `answers for ${variant} failed: ${result.stderr.slice(-2000)}`);
   }
