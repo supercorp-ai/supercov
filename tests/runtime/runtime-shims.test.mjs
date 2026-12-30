@@ -1985,6 +1985,45 @@ test("the mutants' probes record whether Stryker's replacement would differ, run
   });
 });
 
+test("shared exports reveal the same workspace builder in either property order", (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-exports-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const preload = resolve(import.meta.dirname, "../../runtime/javascript");
+  for (const [file, properties] of [["far", "far: { holder }, holder"], ["near", "holder, far: { holder }"]]) {
+    writeFileSync(resolve(root, file + ".cjs"), `
+      class Builder { static build(options) { return options; } }
+      const holder = { Builder };
+      holder.self = holder;
+      module.exports = { ${properties} };
+    `);
+  }
+  writeFileSync(resolve(root, "indirect.cjs"), `
+    class Builder { static build(options) { return options; } }
+    module.exports = { shared: { holder: { Builder } } };
+  `);
+  writeFileSync(resolve(root, "direct.cjs"), 'module.exports = require("./indirect.cjs").shared;');
+  const code = `
+    const { shared } = require("./indirect.cjs");
+    const options = { hostPath: process.env.SUPERCOV_PROJECT_ROOT, guestPath: "/guest/workspace", snapshotTag: "base" };
+    const build = holder => holder.Builder.build(options).snapshotTag;
+    const tags = [build(shared.holder)];
+    for (const file of ["far", "near", "direct"]) tags.push(build(require("./" + file + ".cjs").holder));
+    console.log(JSON.stringify(tags));
+  `;
+  const { status, stderr, stdout } = spawnSync(process.execPath, [
+    "--require", resolve(preload, "v8CoverageHook.cjs"),
+    "--import", pathToFileURL(resolve(preload, "register.mjs")).href, "--input-type=commonjs", "-e", code,
+  ], {
+    cwd: root, encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, NODE_OPTIONS: "", SUPERCOV_PROJECT_ROOT: root,
+      SUPERCOV_EXECUTION_FINGERPRINT: "abcdef0123456789abcdef0123456789",
+      SUPERCOV_RUN_ID: "exports", SUPERCOV_EVIDENCE_DIR: resolve(root, "evidence") },
+  });
+  assert.equal(status, 0, stdout + stderr);
+  const scoped = "base-supercov-abcdef0123456789abcd";
+  assert.deepEqual(JSON.parse(stdout), ["base", scoped, scoped, scoped]);
+});
+
 // Node's compile cache goes where the run keeps compiled code, and a
 // command's own NODE_COMPILE_CACHE is left alone.
 test("a process compiles into the run's cache unless the command named its own", () => {
