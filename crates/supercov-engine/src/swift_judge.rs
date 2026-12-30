@@ -368,7 +368,7 @@ fn run(
             results.record(id, &verdict("error", Some(why.into())));
         });
     let environment = environment_of_tests(&built.toolchain);
-    let (workers, usual, limit) = workers();
+    let (workers, usual, limit) = workers(whole);
     let trial = Trial {
         bundles: bundles_of(&built),
         directory: built.from.join(&built.launch.package),
@@ -491,7 +491,24 @@ fn schedule(
     (workers, usual, limit)
 }
 
-fn workers() -> (usize, usize, usize) {
+/// A long suite can keep the machine busy with useful work even after
+/// several seconds. Share a turn only when the entire control run took
+/// less than half the spare time allowed for a single mutant. A container
+/// can have much less memory than sysconf reports for the machine.
+fn can_share(whole: Duration, per_worker: u64, read: impl Fn(&str) -> Option<String>) -> bool {
+    whole < SPARE / 2
+        && per_worker > 1 << 30
+        && [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ]
+        .iter()
+        .filter_map(|path| read(path))
+        .filter_map(|text| text.trim().parse::<u64>().ok())
+        .all(|bytes| bytes / 9 >= per_worker)
+}
+
+fn workers(whole: Duration) -> (usize, usize, usize) {
     let asked = std::env::var("SUPERCOV_STRONG_WORKERS").ok();
     let asked = asked
         .and_then(|asked| asked.parse::<usize>().ok())
@@ -501,7 +518,9 @@ fn workers() -> (usize, usize, usize) {
         processors,
         cfg!(target_os = "linux"),
         asked,
-        memory_of_one(8) > 1 << 30,
+        can_share(whole, memory_of_one(8), |path| {
+            fs::read_to_string(path).ok()
+        }),
     )
 }
 
@@ -1418,6 +1437,25 @@ mod tests {
         ] {
             assert_eq!(default_workers(cpus, true), (linux, other));
             assert_eq!(default_workers(cpus, false), (other, other));
+        }
+    }
+
+    #[test]
+    fn long_suites_and_small_containers_keep_their_turns() {
+        let short = SPARE / 2 - Duration::from_millis(1);
+        let share = 2 << 30;
+        assert!(can_share(short, share, |_| None));
+        assert!(can_share(short, share, |_| Some("max\n".into())));
+        assert!(can_share(short, share, |_| Some(format!(
+            "{}\n",
+            share * 9
+        ))));
+        assert!(!can_share(SPARE / 2, share, |_| None));
+        assert!(!can_share(short, 1 << 30, |_| None));
+        for file in ["memory.max", "memory.limit_in_bytes"] {
+            assert!(!can_share(short, share, |path| path
+                .ends_with(file)
+                .then(|| (share * 9 - 1).to_string())));
         }
     }
 
