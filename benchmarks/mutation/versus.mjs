@@ -1,66 +1,144 @@
 #!/usr/bin/env node
-// StrykerJS against a published Supercov, from the result.json files of
-// run-job.mjs's stryker-cold and supercov-cold jobs (one directory each):
-//
-//   node benchmarks/mutation/versus.mjs <dir> [<dir> ...]
-//
-// Prints a Markdown table: each tool's whole wall time (StrykerJS: set-up,
-// dry run and mutants; Supercov: the measured run and the strong pass), the
-// mutants each decided and its mutation score, and the machine.
+// node benchmarks/mutation/versus.mjs <artifacts dir> [<dir> ...]
+// Each workflow run puts three sibling directories in one results artifact.
+import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { joinMutants, readStrykerMutants, readSupercovMutants } from './supercov-join.mjs';
 
-const results = process.argv
-  .slice(2)
-  .flatMap((dir) => readdirSync(dir, { recursive: true }).filter((f) => String(f).split('/').pop() === 'result.json').map((f) => join(dir, String(f))))
-  .map((file) => ({ file, ...JSON.parse(readFileSync(file, 'utf8')) }));
+const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
+const corpus = json(new URL('./corpus.json', import.meta.url)).projects;
+const variants = [
+  ['stryker-cold', ['stryker-cold']],
+  ['supercov-mutants', ['supercov-strong']],
+  ['supercov-after-run', ['supercov-measure', 'supercov-strong']],
+];
 
-const wall = (result, names) => result.phases.filter((p) => names.includes(p.name)).reduce((sum, p) => sum + p.wallS, 0);
-
-// StrykerJS's mutation-testing-elements report, copied beside result.json.
-function strykerScore(result) {
-  const report = join(dirname(result.file), 'stryker-cold.json');
-  if (!existsSync(report)) return null;
-  const counts = {};
-  for (const file of Object.values(JSON.parse(readFileSync(report, 'utf8')).files)) {
-    for (const mutant of file.mutants) counts[mutant.status] = (counts[mutant.status] ?? 0) + 1;
+function readRun(dir, [name, phases]) {
+  const root = join(dir, name);
+  const result = json(join(root, 'result.json'));
+  const { project, commit, scenario, variant, machine, versions } = result;
+  const stryker = name === 'stryker-cold';
+  assert.equal(scenario, stryker ? 'stryker-cold' : 'supercov-cold');
+  assert.equal(variant ?? null, name === 'supercov-mutants' ? 'first' : null);
+  assert.ok(commit && machine?.cpus && versions?.node, 'missing revision or environment');
+  const spec = corpus.find((p) => p.name === project);
+  assert.ok(spec, 'unknown project');
+  let seconds = 0;
+  for (const phase of ['tests', ...phases]) {
+    const matches = result.phases.filter((p) => p.name === phase);
+    assert.ok(matches.length === 1 && matches[0].exitCode === 0, `${name} did not finish ${phase} successfully`);
+    if (phase === 'tests') continue;
+    const { wallS } = matches[0];
+    assert.ok(Number.isFinite(wallS) && wallS > 0, `missing time for ${phase}`);
+    seconds += wallS;
   }
-  return counts;
+  const tests = json(join(root, 'tests.json'));
+  // pathe embeds the absolute checkout path in some test names.
+  const relativeName = (text) => text.replaceAll(`/${name}/mutation-bench/`, '/mutation-bench/');
+  const outcomes = tests.testResults.flatMap((suite) => suite.assertionResults.map((a) =>
+    JSON.stringify([relativeName(suite.name), relativeName(a.fullName), a.status]))).sort();
+  assert.ok(outcomes.length && outcomes.length === tests.numTotalTests && tests.numFailedTests === 0, 'incomplete baseline tests');
+  let mutants;
+  if (stryker) {
+    mutants = readStrykerMutants(json(join(root, 'stryker-cold.json')));
+  } else {
+    const { summary } = json(join(root, 'supercov-strong.result.json'));
+    assert.ok(summary.commandExitCode === 0 && !Object.values(summary.notRun).some(Boolean), 'incomplete strong pass');
+    const lines = readFileSync(join(root, 'supercov-strong.mutants.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    mutants = readSupercovMutants(JSON.stringify(lines), spec.mutate);
+    assert.ok(summary.mutants === lines.length && mutants.length === lines.length, 'incomplete or out-of-scope mutant list');
+    assert.equal(new Set(mutants.map((m) => m.id)).size, mutants.length, 'duplicate mutant IDs');
+  }
+  assert.ok(mutants.length, 'empty mutant report');
+  return { project, commit, machine, versions, outcomes, mutants, seconds };
 }
 
-// Supercov's mutants with their strong verdicts, one JSON object a line.
-function supercovScore(result) {
-  const list = join(dirname(result.file), 'supercov-strong.mutants.jsonl');
-  if (!existsSync(list)) return null;
-  const counts = {};
-  for (const line of readFileSync(list, 'utf8').split('\n').filter(Boolean)) {
-    const mutant = JSON.parse(line);
-    const verdict = mutant.strong?.status ?? (mutant.status === 'not-reached' ? 'no-coverage' : `weak ${mutant.status}`);
-    counts[verdict] = (counts[verdict] ?? 0) + 1;
-  }
-  return counts;
+function detected({ status }) {
+  if (['Killed', 'Timeout'].includes(status)) return true;
+  if (['Survived', 'NoCoverage'].includes(status)) return false;
+  return null;
 }
 
-const score = (c) => {
-  if (!c) return '';
-  const get = (...keys) => keys.reduce((sum, k) => sum + (c[k] ?? 0), 0);
-  const detected = get('Killed', 'Timeout', 'killed', 'timeout');
-  const total = detected + get('Survived', 'NoCoverage', 'survived', 'no-coverage', 'noCoverage');
-  return total ? `${((100 * detected) / total).toFixed(1)}% of ${total}` : '';
-};
-
-const rows = [];
-for (const r of results) {
-  if (r.scenario === 'stryker-cold') rows.push(['StrykerJS', wall(r, ['stryker-cold']), score(strykerScore(r)), r]);
-  if (r.scenario === 'supercov-cold') {
-    const label = r.variant === 'first' ? '`supercov mutants`' : 'measured run, then `supercov runs latest mutants test`';
-    rows.push([`${r.versions?.supercov ?? 'Supercov'}: ${label}`, wall(r, ['supercov-measure', 'supercov-strong']), score(supercovScore(r)), r]);
-  }
+function score(mutants) {
+  const verdicts = mutants.map(detected).filter((v) => v !== null);
+  assert.ok(verdicts.length, 'no verdicts');
+  return `${(100 * verdicts.filter(Boolean).length / verdicts.length).toFixed(1)}% of ${verdicts.length}`;
 }
-rows.sort((a, b) => a[1] - b[1]);
-console.log('| tool | project | wall time | mutation score | machine |');
-console.log('| --- | --- | ---: | --- | --- |');
-for (const [tool, seconds, scored, r] of rows) {
-  const m = r.machine ?? {};
-  console.log(`| ${tool} | ${r.project} | ${seconds.toFixed(1)} s | ${scored} | ${m.cpus ?? '?'} CPUs ${m.cpuModel ?? ''} |`);
+
+export function compare(reference, candidate) {
+  const { pairs, supercovOnly, strykerOnly, ambiguous } = joinMutants(candidate, reference);
+  const disagreements = [];
+  let agree = 0;
+  let undecided = 0;
+  for (const [s, r] of pairs) {
+    if (detected(s) === null || detected(r) === null) undecided++;
+    else if (detected(s) === detected(r)) agree++;
+    else disagreements.push(`${s.id} (StrykerJS ${r.status}, Supercov ${s.status})`);
+  }
+  return { agree, disagreements, undecided, unmatched: [strykerOnly.length, supercovOnly.length], ambiguous: ambiguous.length };
+}
+
+export function report(roots) {
+  const rows = [];
+  const details = [];
+  const machines = [];
+  const excluded = [];
+  for (const root of roots) {
+    const groups = new Set(readdirSync(root, { recursive: true })
+      .filter((f) => basename(f) === 'result.json')
+      .map((f) => dirname(dirname(resolve(root, f)))));
+    for (const dir of groups) {
+      const label = relative(resolve(root), dir) || basename(resolve(root));
+      try {
+        const [ref, first, after] = variants.map((variant) => readRun(dir, variant));
+        const lines = [];
+        const differences = [];
+        for (const run of [first, after]) {
+          const method = run === first ? 'mutants' : 'measure + test';
+          for (const key of ['project', 'commit', 'machine', 'outcomes']) {
+            assert.deepEqual(run[key], ref[key], `different ${key} across runs`);
+          }
+          for (const key of ['node', 'vitestProject']) assert.equal(run.versions[key], ref.versions[key], `${key} differs`);
+          const { agree, disagreements, undecided, unmatched, ambiguous } = compare(ref.mutants, run.mutants);
+          assert.ok(agree + disagreements.length, 'no shared verdicts');
+          const title = `${ref.project} (${label}), ${method}`;
+          for (const diff of disagreements) differences.push(`- ${title} — ${diff}`);
+          const times = [ref, run].map(({ seconds }) => seconds.toFixed(2) + ' s');
+          lines.push(`| ${title} | ${ref.versions.stryker} / ${run.versions.supercovBinaryKey || run.versions.supercov} | ${times.join(' | ')} | ${(ref.seconds / run.seconds).toFixed(2)}× | ${score(ref.mutants)} | ${score(run.mutants)} | ${agree} | ${disagreements.length} | ${undecided} | ${unmatched.join(' / ')} | ${ambiguous} |`);
+        }
+        assert.equal(first.versions.supercov, after.versions.supercov, 'different Supercov versions');
+        assert.equal(first.versions.supercovBinaryKey, after.versions.supercovBinaryKey, 'different Supercov revisions');
+        rows.push(...lines);
+        machines.push(`- ${ref.project} (${label}) at ${ref.commit} — ${ref.outcomes.length} tests, ${ref.machine.cpus} CPUs ${ref.machine.cpuModel ?? ''}`);
+        details.push(...differences);
+      } catch (error) {
+        const path = variants.map(([name]) => join(dir, name, 'result.json')).find(existsSync);
+        let project;
+        try { project = json(path).project; } catch { project = 'unknown project'; }
+        excluded.push(`- ${project} (${label}) — ${error.code === 'ENOENT' ? 'missing ' + basename(error.path) : error.message.split('\n')[0]}`);
+      }
+    }
+  }
+  const lines = [
+    'Each pair uses one runner, revision and set of baseline test outcomes. Speed is StrykerJS time divided by Supercov time. Both Supercov paths include measurement.',
+    '',
+    'Scores use each tool’s own decided mutants. Agreement compares detection on matched mutants, counting killed and timed out as detected, survived and uncovered as undetected. Undecided pairs are separate. Ambiguous matches count as unmatched.',
+    '',
+    '| Project and command | Versions (StrykerJS / Supercov) | StrykerJS | Supercov | Speed | StrykerJS score | Supercov score | Agree | Differ | Undecided | Unmatched (S / SC) | Ambiguous |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    ...rows,
+  ];
+  if (machines.length) lines.push('', '### Workloads', '', ...machines);
+  if (details.length) lines.push('', '### Different verdicts', '', ...details);
+  if (!rows.length && !excluded.length) excluded.push('- No results found');
+  if (excluded.length) lines.push('', '### Excluded runs', '', ...excluded);
+  return { markdown: lines.join('\n'), excluded };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { markdown, excluded } = report(process.argv.slice(2));
+  console.log(markdown);
+  if (excluded.length) process.exitCode = 1;
 }

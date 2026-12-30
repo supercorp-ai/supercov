@@ -10,7 +10,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { joinMutants, originalCode, readSupercovMutants } from './supercov-join.mjs';
+import { joinMutants, readStrykerMutants, readSupercovMutants } from './supercov-join.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { values: args, positionals } = parseArgs({
@@ -38,55 +38,6 @@ function findResults(dir) {
 }
 
 // ---- mutants
-
-/** Mutants of a mutation-testing-elements report, each with a join key. */
-function readMutants(file) {
-  const report = JSON.parse(readFileSync(file, 'utf8'));
-  const mutants = [];
-  const testNames = new Map();
-  for (const [testFile, tf] of Object.entries(report.testFiles ?? {})) for (const t of tf.tests ?? []) testNames.set(t.id, `${testFile ? `${testFile} > ` : ''}${t.name}`);
-  for (const [path, entry] of Object.entries(report.files ?? {})) {
-    const filePath = path.replace(/\\/g, '/');
-    const source = entry.source ?? null;
-    for (const m of entry.mutants) {
-      const { start, end } = m.location;
-      const span = `${start.line}:${start.column}-${end.line}:${end.column}`;
-      const replacement = normalizeReplacement(m.replacement ?? '');
-      mutants.push({
-        file: filePath,
-        span,
-        mutator: m.mutatorName,
-        replacement,
-        rawReplacement: m.replacement ?? '',
-        original: originalCode(source, m.location),
-        status: m.status,
-        static: m.static ?? false,
-        killedBy: (m.killedBy ?? []).map((id) => testNames.get(id) ?? id),
-        coveredBy: m.coveredBy ?? [],
-        statusReason: m.statusReason,
-        key: `${filePath}|${span}|${m.mutatorName}|${replacement}`,
-        looseKey: `${filePath}|${span}|${replacement}`,
-      });
-    }
-  }
-  return mutants;
-}
-
-/** The cosmetic differences the mutator benchmark also ignores: outer parentheses, trailing block comments, whitespace. */
-function normalizeReplacement(text) {
-  let s = text.replace(/\/\*[\s\S]*?\*\/\s*$/g, '').replace(/\s+/g, '');
-  while (s.startsWith('(') && s.endsWith(')') && balanced(s.slice(1, -1))) s = s.slice(1, -1);
-  return s;
-}
-
-function balanced(s) {
-  let depth = 0;
-  for (const c of s) {
-    if (c === '(') depth++;
-    else if (c === ')' && --depth < 0) return false;
-  }
-  return depth === 0;
-}
 
 function tally(mutants) {
   const statuses = {};
@@ -198,7 +149,7 @@ for (const file of findResults(root)) {
       }
     }
     if (p.report && existsSync(join(dir, p.report))) {
-      const mutants = readMutants(join(dir, p.report));
+      const mutants = readStrykerMutants(JSON.parse(readFileSync(join(dir, p.report), 'utf8')));
       Object.assign(entry, tally(mutants));
       entry._mutants = mutants;
     }
