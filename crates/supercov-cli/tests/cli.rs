@@ -23834,6 +23834,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             // The copy's own path, resolved to read its module tree.
             "fs.canonicalize#rust-project.resolve-module-tree => rust-project.resolve-module-tree",
             "spawn#rust-test-runner.build-test-artifacts => rust-test-runner.build-test-artifacts",
+            "fs.read_to_string#rust-test-runner.harness-manifest => rust-test-runner.harness-manifest",
             "spawn#rust-test-runner.rustc-print-path => rust-test-runner.rustc-print-path",
             "spawn#rust-test-runner.rustc-print-path@2 => rust-test-runner.rustc-print-path",
             "spawn#rust-test-runner.list-tests => rust-test-runner.list-tests",

@@ -213,8 +213,14 @@ loses nothing there either.
 | Runner | Attribution | Current requirement | Mutation testing |
 | --- | --- | --- | --- |
 | Cargo's standard libtest runner | Exact test, attempt, and passing-assertion identity | Rust 1.95; run with `npx supercov -- cargo test` | Yes |
+| Cargo targets with `harness = false` | One result per test executable, including its coverage and exit status | `cargo test` | Yes |
 | rustdoc doctests | Exact doctest identity; every doctest runs in a process of its own | Rust 1.95; part of `npx supercov -- cargo test` | Yes |
 | cargo-nextest | Exact test, attempt, retry, and binary identity | cargo-nextest 0.9.138 or newer (tested with 0.9.140 and 0.9.148) | Yes, with the project's nextest configuration |
+
+A target with `harness = false` has its own entry point. Supercov passes the
+test name and arguments after `--` to that program and shows its output.
+Coverage belongs to the whole executable. Supercov cannot distinguish
+individual checks that the program runs internally.
 
 Supercov preserves Cargo's test selection, scheduling, fail-fast behavior,
 environment and exit status. Doctests run with their own identities; nextest
