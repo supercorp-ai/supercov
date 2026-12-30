@@ -205,6 +205,15 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
           return omit(`check Go packages in ${kind} round ${round}`);
         }
       }
+      if (project === 'rust-url' || project === 'rust-url-tarpaulin') {
+        // url_wpt uses its own main, so none of its cases appear in the
+        // libtest summary. The order of the setter tests varies per process.
+        const cases = logs.map((log) => stripVTControlCharacters(log).split(/\r?\n/)
+          .filter((line) => /^<.*> \.\.\. (?:✅|🟠|❌)/u.test(line)).sort());
+        if (!cases[0].length || new Set(cases.map((rows) => JSON.stringify(rows))).size !== 1) {
+          return omit(`check URL web-platform tests in ${kind} round ${round} (${cases.map((rows) => rows.length).join(' / ')})`);
+        }
+      }
       const counts = logs.map((log) => testCounts(project, log));
       if (counts.some((value) => !value)) row.countsChecked = false;
       const seen = new Set(counts.filter(Boolean).map(String));
