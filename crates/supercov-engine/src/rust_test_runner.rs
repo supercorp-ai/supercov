@@ -3883,6 +3883,9 @@ harness = false
         }
         assert!(!custom_harness(&manifest, "test", "unit"));
         assert!(!custom_harness(&manifest, "test", "absent"));
+        // A single table is not a list of test targets.
+        let malformed = "[test]\nname = 'web'\nharness = false".parse().unwrap();
+        assert!(!custom_harness(&malformed, "test", "web"));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Cargo.toml");
         assert!(target_manifest(&path).is_err());

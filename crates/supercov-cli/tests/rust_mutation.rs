@@ -1615,7 +1615,7 @@ harness = false
         "tests/checks.rs",
         r#"fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    assert!(args.is_empty() || args == ["query", "--cases"]);
+    assert!(args.is_empty() || args == ["query", "--cases", "--nocapture"]);
     println!("custom cases {args:?}");
     assert_eq!(sample::sum(4), 5);
 }
@@ -1631,12 +1631,20 @@ harness = false
     let summary = project.supercov(&["runs", "latest", "--json"]).json();
     assert_eq!(summary["data"]["testOutcomes"]["passed"], 2, "{summary}");
     let one = project.supercov(&[
-        "--", "cargo", "test", "--test", "web", "query", "--", "--cases",
+        "--",
+        "cargo",
+        "test",
+        "--test",
+        "web",
+        "query",
+        "--",
+        "--cases",
+        "--nocapture",
     ]);
     one.succeeds();
     assert!(
         one.stdout()
-            .contains(r#"custom cases ["query", "--cases"]"#)
+            .contains(r#"custom cases ["query", "--cases", "--nocapture"]"#)
     );
     let coverage = project
         .supercov(&["runs", "latest", "test", "tests/checks.rs::web", "--json"])
