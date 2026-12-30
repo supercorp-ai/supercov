@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { kinds, languageOf, score, testCounts } from './coverage-score.mjs';
+import { goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
 const samples = [...kinds, 'second'].flatMap((kind) =>
@@ -60,4 +60,41 @@ test('geometric mean of ratios, one median per runner, no rounding before the ta
   assert.match(output, /Swift \| 2 \| 1.000× \| >1.050× \| 1.000× \| No \| 0\/2 \| 2\/2/);
   assert.match(output, /incomplete cold/);
   assert.match(output, /5260.0 ms/);
+});
+
+test('quiet runs use suite reports or a separate check of the Go tests', () => {
+  const xml = '<testsuite name="X" tests="9" failures="0" errors="0" skipped="2">';
+  assert.deepEqual(junitCounts([xml, xml]), [18, 4, 0, 0]);
+  assert.throws(() => junitCounts(['<testsuite tests="1">']), /missing skipped/);
+  assert.deepEqual(testCounts('jvm-a', 'JUnit totals: 18 4 0 0'), [18, 4, 0, 0]);
+  assert.deepEqual(goPackages('ok  b  1s\n? c [no test files]\nok  a  2s'), ['a', 'b']);
+  const results = goResults('diagnostic\n{"Action":"pass","Package":"a"}\n{"Action":"skip","Package":"a","Test":"TestA"}\n');
+  assert.deepEqual(results, [['a', 'TestA', 'skip']]);
+  assert.match(score('go-a', '', samples, (id) => id.endsWith('native') ? 'ok b' : 'ok a').reason, /Go packages/);
+});
+
+test('Testify names retain pointer aliasing, arguments, outcomes and duplicates', () => {
+  const tests = (Test, Action = 'pass', Package = 'github.com/stretchr/testify/assert') =>
+    goResults(JSON.stringify({ Test, Action, Package }));
+  const first = 'TestA/(*assert.A)(0xab),_(*assert.A)(0xab)';
+  const second = first.replaceAll('0xab', '0x42');
+  assert.deepEqual(tests(first), tests(second));
+  assert.notDeepEqual(tests(first), tests(first.replace('0xab', '0x42')));
+  assert.notDeepEqual(tests(first), tests(second, 'skip'));
+  assert.notDeepEqual(tests(first, 'pass', 'other'), tests(second, 'pass', 'other'));
+  assert.notDeepEqual(tests('TestA/0xff'), tests('TestA/0x42'));
+  const now = 'TestObjectsAreEqualValues/ObjectsAreEqualValues(time.Date(1,_time.Local),_time.Date(1,_time.Local))';
+  assert.deepEqual(tests(now), tests(now.replaceAll('1', '2')));
+  assert.notDeepEqual(tests(now), tests(now.replace('1', '2')));
+  const line = JSON.stringify({ Package: 'p', Test: 'TestA', Action: 'pass' });
+  assert.equal(goResults(line + '\n' + line).length, 2);
+});
+
+test('checking individual Go results separately does not imply totals in timed logs', () => {
+  const go = score('go-a', '', samples, () => 'ok a');
+  const output = report([{ ...go, goTestCount: 7 }]);
+  assert.match(output, /Test totals checked in every timed run/);
+  assert.match(output, /Go \| 1 .* \| 0\/1 \|/);
+  assert.match(output, /go-a \(7\)/);
+  assert.match(output, /Provisional times/);
 });
