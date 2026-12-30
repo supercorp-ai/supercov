@@ -81,3 +81,29 @@ test('a checkout-specific fixture key must identify the original test', () => {
   assert.equal(fixtureScope(scope, '/elsewhere'), scope);
   assert.equal(fixtureScope({}, '/tmp/build').testKey, undefined);
 });
+
+test('JUnit File parameters retain the fixture, case and verified key across copies', () => {
+  const scope = {
+    workerId: '.',
+    testId: '.::Test#parse(File)#[1] /tmp/build/.supercov/workspaces/workspace/build/target/a b.txt',
+    testKey: 'owned-test:89ec9b6a88be54981611bb3d',
+  };
+  const expected = '.::Test#parse(File)#[1] PROJECTWORKSPACE/target/a b.txt';
+  const other = {
+    ...scope,
+    testId: scope.testId.replaceAll('build', 'other'),
+    testKey: 'owned-test:2d51de54ae3dc11ee273afe5',
+  };
+  assert.equal(answerPaths(scope.testId, '/tmp/build'), expected);
+  assert.equal(answerPaths(other.testId, '/tmp/other'), expected);
+  assert.equal(answerPaths(scope.testId + '#call', '/tmp/build'), expected + '#call');
+  assert.equal(fixtureScope(scope, '/tmp/build').testKey, 'owned-test:7eb11a55b7320644fe87c2d0');
+  assert.equal(fixtureScope(other, '/tmp/other').testKey, fixtureScope(scope, '/tmp/build').testKey);
+  for (const testId of [scope.testId.replace('a b', 'x b'), scope.testId.replace('[1]', '[2]')]) {
+    assert.notEqual(answerPaths(testId, '/tmp/build'), expected);
+    assert.throws(() => fixtureScope({ ...scope, testId }, '/tmp/build'), /identify its fixture/);
+  }
+  assert.equal(fixtureScope(scope, '/tmp/other'), scope);
+  const external = { ...scope, testId: scope.testId.replace('build/target', 'foreign/target') };
+  assert.equal(fixtureScope(external, '/tmp/build'), external);
+});
