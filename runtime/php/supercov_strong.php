@@ -60,9 +60,6 @@ final class PHPUnit_Supercov
     /** @var int How many turns of loops it takes to build the suite, with what makes data sets. */
     private static $loading = 0;
 
-    /** @var int How many seconds more a job may take that has to build it. */
-    private static $building = 0;
-
     /** @var array|null The job this process does. */
     private static $job;
 
@@ -287,8 +284,6 @@ final class PHPUnit_Supercov
             self::doTheJob(self::present(json_decode((string) file_get_contents(self::$cold), true)));
         }
         self::$loading = PHP_INT_MAX - self::$n;
-        // The driver waits for a job a minute longer than it may take.
-        self::$building = min(50, (int) (3 * (microtime(true) - $_SERVER['REQUEST_TIME_FLOAT'])));
         [$port, $token] = explode(':', self::$driver);
         $connection = stream_socket_client("tcp://127.0.0.1:{$port}", $_, $_, 60);
         if ($connection === false) {
@@ -370,7 +365,6 @@ final class PHPUnit_Supercov
             $job[$needs] = $list['tests'] === [] ? [] : array_combine($list['tests'], $list[$needs]);
         }
         $job['loading'] = self::$loading;
-        $job['seconds'] += $job['cold'] || !self::forks() ? self::$building : 0;
         $job['log'] = __DIR__ . '/' . self::$name . '.log';
         file_put_contents($job['log'], '');
         self::forget($job['files']);
