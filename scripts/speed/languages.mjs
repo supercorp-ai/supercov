@@ -973,12 +973,32 @@ if (diagnose) {
     const { seconds } = shell(dir, `${diagnose.path} -- ${project.test.replace('go test', 'go test -x')}`, 'diag-go-x', true);
     record({ project: name, variant: 'diag-go-x', round: 0, kind: 'diag', seconds });
   }
+  if (name.startsWith('cpp-')) {
+    for (const [label, directory, command] of [['plain', plainDir, project.test], ['native', native, project.native], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]]) {
+      for (const kind of ['cold', 'warm']) {
+        if (kind === 'cold') asSetUp(label);
+        shell(directory, `strace -f -qq -tt -T -e trace=execve,execveat,fsync,fdatasync,rename,renameat,renameat2 -s 220 -o ${diag}/${kind}-${label}.txt sh -c '${command.replaceAll("'", "'\\''")}'`, `diag-${kind}-${label}`, true);
+      }
+    }
+  }
   if (name.startsWith('ruby-')) {
-    process.env.SUPERCOV_STACKPROF = diag;
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test}`, 'diag-ruby-stackprof', true);
-    delete process.env.SUPERCOV_STACKPROF;
-    record({ project: name, variant: 'diag-stackprof', round: 0, kind: 'diag', seconds });
-    shell(dir, `stackprof --text --limit 60 ${diag}/*.dump > ${diag}/stackprof.txt 2>&1; stackprof --text --limit 60 --method 'Supercov::Runtime#probe_decision' ${diag}/*.dump > ${diag}/stackprof-decision.txt 2>&1 || true`, 'diag-ruby-report', true);
+    shell(dir, 'gem install stackprof --no-document && gem which stackprof', 'diag-ruby-install', true);
+    const hook = join(diag, 'collect.rb');
+    writeFileSync(hook, `
+unless defined? StackProf
+  $LOAD_PATH.unshift ENV.fetch("STACK_PATH")
+  require 'stackprof'
+  StackProf.start(mode: :cpu, interval: 200)
+  at_exit do
+    StackProf.stop
+    File.binwrite("#{ENV['SUPERCOV_STACKPROF']}/#{ENV['PROF_LABEL']}-#{Process.pid}.dump", Marshal.dump(StackProf.results))
+  end
+end
+`);
+    for (const [label, directory, command] of [['plain', plainDir, project.test], ['supercov', dir, `${diagnose.path} -- ${project.test}`]]) {
+      shell(directory, `STACK_PATH=$(dirname "$(gem which stackprof)") PROF_LABEL=${label} SUPERCOV_STACKPROF=${diag} RUBYOPT=-r${hook} ${command}`, `diag-${label}`, true);
+    }
+    shell(dir, `for file in ${diag}/*.dump; do stackprof --text --limit 60 "$file" > "$file.txt"; done`, 'diag-ruby-report', true);
   }
   if (process.env.SPEED_PERF && (name.startsWith('python-') || name.startsWith('ruby-') || name.startsWith('go-') || name.startsWith('rust-'))) {
     // Supercov's own process: where its evidence and publication time goes.
