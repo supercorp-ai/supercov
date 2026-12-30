@@ -840,7 +840,27 @@ impl SlotLayout {
     }
 
     /// What the set bytes of a slot stand for, from `start` on.
-    fn marks(&self, bytes: &[u8], start: usize, into: &mut Vec<u32>) -> Result<(), &'static str> {
+    fn marks(
+        &self,
+        mut bytes: &[u8],
+        mut start: usize,
+        into: &mut Vec<u32>,
+    ) -> Result<(), &'static str> {
+        // Most bytes are zero. Check all eight at once, then visit only the
+        // set bytes. Little endian puts the first byte at the low end even
+        // when the slot is unaligned or the host is big endian.
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            let mut word = u64::from_le_bytes(*chunk);
+            if word & !0x0101_0101_0101_0101 != 0 {
+                return Err("slot byte is neither 0 nor 1");
+            }
+            while word != 0 {
+                self.decode(start + word.trailing_zeros() as usize / 8, into);
+                word &= word - 1;
+            }
+            bytes = rest;
+            start += 8;
+        }
         bytes
             .iter()
             .zip(start..)
@@ -3197,6 +3217,28 @@ pub(crate) mod tests {
                              "previousLeaves": [0], "operandLeaves": [1]}]
             }]
         })
+    }
+
+    #[test]
+    fn a_partial_slot_keeps_byte_order_and_checks_each_byte() {
+        let mut layout: SlotLayout = serde_json::from_value(slot_layout()).unwrap();
+        layout.implied_at = vec![0; layout.bytes];
+        let mut bytes = slot_bytes(1, None, &[17, 18, 24, 33, 35]);
+        let mut decoded = Vec::new();
+        // An unaligned start, an empty group, and a three-byte tail.
+        layout.marks(&bytes[17..], 17, &mut decoded).unwrap();
+        assert_eq!(decoded, [1, 2, 8, 17, 19]);
+        for index in 17..bytes.len() {
+            let saved = bytes[index];
+            for invalid in [2, 3, 128, 255] {
+                bytes[index] = invalid;
+                assert_eq!(
+                    layout.marks(&bytes[17..], 17, &mut Vec::new()),
+                    Err("slot byte is neither 0 nor 1")
+                );
+            }
+            bytes[index] = saved;
+        }
     }
 
     /// A slot of `slot_layout` for `context`, with `set` bytes at 1.
