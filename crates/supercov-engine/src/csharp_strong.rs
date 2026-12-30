@@ -1176,7 +1176,10 @@ impl Queue {
                 }
                 // Tests that wait for a timer leave the machine idle: there
                 // is one more process for as long as they do.
-                let cores = load.take() / seen.elapsed().as_secs_f64();
+                let Some(seconds) = load.take(first) else {
+                    continue;
+                };
+                let cores = seconds / seen.elapsed().as_secs_f64();
                 seen = Instant::now();
                 idle = idle_looks(idle, cores, first);
                 running.retain(|worker| !worker.is_finished());
@@ -1215,17 +1218,22 @@ fn is_one_more(idle: u32, running: usize, most: usize, waiting: usize) -> bool {
     idle >= 2 && running < most && waiting > running
 }
 
-/// Seconds of processor time that the tests took since it was last asked.
+/// Workers report processor time only when an attempt finishes. A long
+/// startup can fill several looks without a single report. Keep the
+/// window open until at least a batch of attempts has reported.
 #[derive(Default)]
-struct Load(Mutex<f64>);
+struct Load(Mutex<(usize, f64)>);
 
 impl Load {
     fn add(&self, seconds: f64) {
-        *held(&self.0) += seconds.max(0.0);
+        let mut load = held(&self.0);
+        load.0 += 1;
+        load.1 += seconds.max(0.0);
     }
 
-    fn take(&self) -> f64 {
-        std::mem::take(&mut held(&self.0))
+    fn take(&self, minimum: usize) -> Option<f64> {
+        let mut load = held(&self.0);
+        (load.0 >= minimum).then(|| std::mem::take(&mut *load).1)
     }
 }
 
@@ -1283,6 +1291,22 @@ mod stand_in;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_start_is_not_an_idle_machine() {
+        let load = Load::default();
+        assert_eq!(load.take(2), None);
+        load.add(7.5);
+        assert_eq!(load.take(2), None);
+        load.add(9.0);
+        assert_eq!(load.take(2), Some(16.5));
+        assert_eq!(load.take(2), None);
+        // Keep real zero readings, including when many attempts fit in a look.
+        for _ in 0..5 {
+            load.add(0.0);
+        }
+        assert_eq!(load.take(2), Some(0.0));
+    }
 
     #[test]
     fn an_idle_machine_has_more_processes() {

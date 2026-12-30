@@ -1,0 +1,1 @@
+- C# mutation testing waits for a batch of worker reports before starting extra processes. A slow test startup could make a busy machine appear idle.
