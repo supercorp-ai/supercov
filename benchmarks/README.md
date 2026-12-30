@@ -1,0 +1,102 @@
+# Compare coverage and mutation testing
+
+Run the workflows from the repository root with GitHub CLI. A fork with Actions
+enabled also works. Record the workflow URL and revision with each result. A
+project name selects a pinned checkout, its test command and a comparison tool.
+
+## Coverage
+
+The target for each language is at most 1.05x the plain test time. For a small
+comparison of the current code on main with the previous release, run
+
+```sh
+node scripts/speed/languages.mjs --projects
+gh workflow run coverage-competitors.yml --ref main \
+  -f projects='swift-rainbow python-jinja-slipcover' \
+  -f before_ref="$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --abbrev=0)" \
+  -f rounds=5
+```
+
+Omit `projects` for the whole matrix. Omit `before_ref` to compare plain
+tests, the other tool and one Supercov revision. The revision defaults to
+the dispatch commit. Set `supercov_ref` to test another revision with the
+same [benchmark commands](../scripts/speed/languages.mjs).
+
+Every project and tool pair runs on one Linux machine. The order reverses
+each round. Read first runs, repeats and edits separately. First runs start
+from the checkout and relevant caches as setup left them. Repeats keep builds.
+Each edit changes one source file. The report uses the median for each
+command and the geometric mean of the per-case ratios for each language.
+A language can meet the target while some projects still miss it.
+
+The workflow summary lists exclusions, test count checks and milliseconds
+above the repeat target. To regenerate it, set `RUN` to the run number in
+the Actions URL and use the checkout that supplied the workflow.
+
+```sh
+scores=$(mktemp -d)
+gh run download "$RUN" --pattern 'score-*' --dir "$scores"
+cp "$scores"/score-*/score-*.json "$scores/"
+PROJECTS=$(node scripts/speed/languages.mjs --projects | jq -R . | jq -cs .) \
+  node scripts/speed/coverage-summary.mjs "$scores"
+```
+
+For a subset, set `PROJECTS` to a JSON array of the cases requested. A failed
+command, a missing round or inconsistent totals cannot establish a win. Go
+checks package names while timing and compares individual test outcomes in
+a separate, untimed run.
+
+### Check the answers
+
+Download the project artifact as well. This example compares both repeat
+samples of Rainbow when `before_ref` was set.
+
+```sh
+out=$(mktemp -d)
+gh run download "$RUN" --name swift-rainbow --dir "$out"
+for suffix in '' '-2'; do
+  node scripts/speed/canonical-answers.mjs \
+    "$out/answers/before$suffix.json" "$out/answers/supercov$suffix.json"
+done
+```
+
+A difference needs investigation. Compare the two samples from each build
+with one another too. Check which test, phase, hit or ordered decision vector
+changed. Randomized inputs and concurrent tests may require a separate replay
+with fixed inputs. Matching test totals alone cannot establish equal coverage.
+The workflow saves a quick export. For the individual line, decision and test
+queries, follow [the full comparison](../docs/performance.md#prove-a-speed-up-changes-nothing).
+
+## Mutation testing
+
+Use a complete measured run plus the strong pass. Check how many changes
+each tool tried and compare the verdicts for the same changes. A different
+set of mutants, a missing verdict or a timeout can affect the comparison.
+The [results and known disagreements](../docs/mutation.md#compared-with-the-established-tools)
+describe each tool's scope.
+
+| Language or runner | Workflow | Comparison |
+| --- | --- | --- |
+| JavaScript and TypeScript | [mutation-vs-stryker](../.github/workflows/mutation-vs-stryker.yml) | StrykerJS |
+| Python | [mutation-python](../.github/workflows/mutation-python.yml) | mutmut |
+| Rust | [mutation-rust](../.github/workflows/mutation-rust.yml) | cargo-mutants |
+| Java and Kotlin | [mutation-jvm](../.github/workflows/mutation-jvm.yml) | PIT |
+| Go | [mutation-go](../.github/workflows/mutation-go.yml) | Gremlins |
+| Ruby | [mutation-ruby](../.github/workflows/mutation-ruby.yml) | mutant |
+| PHP | [mutation-php](../.github/workflows/mutation-php.yml) | Infection and Pest |
+| C# | [mutation-csharp](../.github/workflows/mutation-csharp.yml) | Stryker.NET |
+| Dart and Flutter | [mutation-dart](../.github/workflows/mutation-dart.yml) | mutant |
+| C and C++ | [mutation-cpp](../.github/workflows/mutation-cpp.yml) | Mull |
+| Swift | [mutation-swift](../.github/workflows/mutation-swift.yml) | Muter |
+
+```sh
+gh workflow run mutation-vs-stryker.yml --ref main -f project=defu -f supercov_ref=main
+gh workflow run mutation-cpp.yml --ref main -f project=cJSON
+```
+
+On Python and Rust, `-f timing=true` runs the tools in turns without
+joining verdicts. Use the default mode as well to check the individual
+changes. On C and C++, look at the separate uncached Mull run for verdicts
+and the JSON Lines files for each timed round. The report flags Supercov
+results that varied between rounds. Reproduce unexplained differences by
+applying one change at a time and running the same tests without either tool.
