@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { kinds, languageOf, score, testCounts } from './coverage-score.mjs';
+import { report } from './coverage-summary.mjs';
+
+const samples = kinds.flatMap((kind) =>
+  [1, 3].flatMap((seconds, round) =>
+    ['plain', 'native', 'supercov'].map((variant) => ({ kind, variant, round, seconds, status: 0 }))));
+const swift = (n) => `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`;
+const evaluate = (runs, log = () => swift(7)) => score('swift-log', 'log.swift', runs, log);
+
+test('the target is separate for languages that share an adapter', () => {
+  assert.equal(languageOf('jvm-project', 'Util.kt'), 'Kotlin');
+  assert.equal(languageOf('jvm-project', 'Util.java'), 'Java');
+  assert.equal(languageOf('js-a', 'a.ts'), 'TypeScript');
+  assert.equal(languageOf('js-a', 'a.js'), 'JavaScript');
+  assert.equal(languageOf('cpp-a', 'a.c'), 'C');
+  assert.equal(languageOf('cpp-a', 'a.hpp'), 'C++');
+  assert.equal(languageOf('dart-flutter-a', 'a.dart'), 'Flutter');
+});
+
+test('both Swift runners count, including multiple test bundles', () => {
+  const xctest = 'Executed 2 tests, with 0 failures\nExecuted 129 tests, with 0 failures';
+  assert.deepEqual(testCounts('swift-a', xctest + '\n' + swift(0)), [129, 0, 0]);
+  assert.deepEqual(testCounts('swift-a', swift(177) + '\n' + swift(10)), [0, 0, 187]);
+  assert.match(evaluate(samples, (id) => swift(id === 'edited-1-supercov' ? 0 : 7)).reason, /counts/);
+  assert.match(evaluate(samples, () => swift(0)).reason, /counts/);
+});
+
+test('runner totals include all processes and skipped tests', () => {
+  const result = 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out';
+  assert.deepEqual(testCounts('rust-a', result + '\n' + result), [4, 0, 2, 0, 0]);
+  assert.deepEqual(testCounts('python-a', '851 passed, 1 skipped in 1.23s'), [851, 1, 0]);
+  assert.deepEqual(testCounts('ruby-a', '813 runs, 1957 assertions, 0 failures, 0 errors, 0 skips'), [813, 1957, 0, 0, 0]);
+  assert.deepEqual(testCounts('php-a', 'Tests: 1405, Assertions: 3073, Skipped: 5, Incomplete: 1.'), [1405, 3073, 5]);
+  assert.deepEqual(testCounts('cpp-a', '100% tests passed, 0 tests failed out of 22'), [0, 22]);
+  assert.deepEqual(testCounts('csharp-a', 'Failed: 0, Passed: 9, Skipped: 1, Total: 10'), [0, 9, 1, 10]);
+  assert.deepEqual(testCounts('dart-a', '🎉 277 tests passed, 3 skipped.'), [277, 3]);
+  assert.deepEqual(testCounts('js-a', ' Tests  42 passed | 5 skipped (47)'), [0, 42, 5]);
+  assert.deepEqual(testCounts('js-semver', '    ok 1 - a\nok 1 - file.js'), [2, 1]);
+});
+
+test('no speed from a failed, partial or duplicated comparison', () => {
+  const failed = samples.map((run, i) => i === 1 ? { ...run, status: 2 } : run);
+  assert.match(evaluate(failed).reason, /native exited 2/);
+  assert.match(evaluate(samples.slice(1)).reason, /incomplete/);
+  assert.match(evaluate([...samples, samples[0]]).reason, /duplicate/);
+  assert.match(evaluate([...samples, { ...samples[0], variant: 'before' }]).reason, /incomplete/);
+  assert.equal(evaluate(samples, () => '').countsChecked, false);
+});
+
+test('geometric mean of ratios, one median per runner, no rounding before the target check', () => {
+  const a = evaluate(samples);
+  assert.equal(a.warm.plain, 2);
+  const b = { ...a, project: 'swift-other', warm: { plain: 100, supercov: 110.26, native: 110 } };
+  const output = report([a, b, evaluate(samples.slice(1))]);
+  assert.match(output, /Swift \| 2 \| 1.000× \| >1.050× \| 1.000× \| No \| 0\/2 \| 2\/2/);
+  assert.match(output, /incomplete cold/);
+  assert.match(output, /5260.0 ms/);
+});
