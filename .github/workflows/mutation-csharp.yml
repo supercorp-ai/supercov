@@ -1,68 +1,14 @@
-name: C# mutation validation
-
-# Stryker.NET 5.2.0 against `supercov mutants` on the public projects in
-# benchmarks/mutation-csharp/projects.json, one after the other on one runner,
-# then every mutant's verdicts joined, each disagreement written into the
-# source and the project's own tests run on it. See
-# docs/design/csharp-mutation.md.
-
+name: Replay the Serilog batching comparison
 on:
-  push:
-    branches: [bench/mutation-csharp]
-    paths:
-      - .github/workflows/mutation-csharp.yml
-      - benchmarks/mutation-csharp/**
   workflow_dispatch:
-    inputs:
-      suite:
-        type: choice
-        description: Projects to compare
-        default: all
-        options: [all, web, filtered, recheck]
-
 permissions:
   contents: read
-
-concurrency:
-  group: mutation-csharp-${{ github.ref }}
-  cancel-in-progress: true
-
-# A cache whose download stalls is given up after three minutes a segment, and
-# the job goes on without it: a cache only saves time.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
 jobs:
-  build:
+  replay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-bin
-          path: target/release/supercov
-
-  compare:
-    needs: build
-    name: ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        project: >-
-          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
-              inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
-              inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
-              '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
-    steps:
-      - uses: actions/checkout@v6
-      # Some of the projects' global.json names an SDK, or their tests a
-      # framework, older than the newest.
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: |
@@ -70,17 +16,38 @@ jobs:
             9.0.x
             10.0.x
             11.0.x
-      - uses: actions/download-artifact@v4
-        with:
-          name: supercov-bin
-          path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
+      - name: Run the suite with and without the single source change
+        run: |
+          set -euo pipefail
+          cfg=benchmarks/mutation-csharp/projects.json
+          test_project=$(jq -r .serilog.test "$cfg")
+          selection=$(jq -r .serilog.filter "$cfg")
+          ref=$(jq -r .serilog.sha "$cfg")
+          git clone -q "$(jq -r .serilog.repo "$cfg")" "$RUNNER_TEMP/serilog"
+          cd "$RUNNER_TEMP/serilog"
+          git checkout -q "$ref"
+          for variant in original changed; do
+            if [[ "$variant" = changed ]]; then
+              source=src/Serilog/Core/Sinks/Batching/BatchingSink.cs
+              grep -q 'if (completed == timeout)' "$source"
+              sed -i '287s/completed == timeout/completed != timeout/' "$source"
+              git diff --exit-code && exit 1
+            fi
+            dotnet build "$test_project" -c Debug -f net10.0
+            for turn in {1..8}; do
+              log="$RUNNER_TEMP/$variant-$turn.log"
+              result=0
+              timeout 90 dotnet test "$test_project" --no-build -c Debug -f net10.0 --filter "$selection" > "$log" 2>&1 || result=$?
+              echo "$variant $turn exit $result"
+              grep -E 'Failed |Passed!|Failed!|Total tests' "$log" | head -8 || true
+              if [[ "$variant" = original ]]; then test "$result" = 0; fi
+              test "$result" -le 1
+            done
+          done
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: always()
         with:
-          name: ${{ matrix.project }}
+          name: replay
           path: |
-            ${{ runner.temp }}/out/summary.json
-            ${{ runner.temp }}/out/supercov*.jsonl
-            ${{ runner.temp }}/out/times.jsonl
-            ${{ runner.temp }}/out/stryker/**/mutation-report.json
+            ${{ runner.temp }}/original-*.log
+            ${{ runner.temp }}/changed-*.log
