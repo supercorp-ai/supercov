@@ -993,6 +993,15 @@ if (diagnose) {
   }
 }
 
+
+// Collect CPU call counts outside the benchmark.
+const where = dirs.supercov;
+const py = `.venv/bin/python`;
+const packageDir = shell(where, `${py} -c 'import site; print(site.getsitepackages()[0])'`, 'library').text.trim();
+writeFileSync(join(packageDir, 'profile-tests.pth'), 'import os, cProfile, atexit, sys; p = cProfile.Profile(); sys.getprofile() or (atexit.register(p.dump_stats, os.environ["TEST_PROFILE"]), p.enable())\n');
+const profile = join(output, 'profile.stats');
+shell(where, `TEST_PROFILE=${profile} SUPERCOV_PYTHON_TIMING=1 ${binaries.at(-1).path} -- ${project.test}`, 'profile-tests', true);
+shell(where, `python3 -c 'import pstats; p=pstats.Stats("${profile}"); p.strip_dirs().sort_stats("time").print_stats("supercov", 65); p.sort_stats("time").print_stats(40)'`, 'profile-print', true);
 // Summary: median warm seconds per variant, ratio against plain, and the
 // median of each Supercov phase.
 const all = readFileSync(samples, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((sample) => sample.project === name);
