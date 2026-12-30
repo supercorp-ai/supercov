@@ -98,3 +98,21 @@ test('checking individual Go results separately does not imply totals in timed l
   assert.match(output, /go-a \(7\)/);
   assert.match(output, /Provisional times/);
 });
+
+test('a failed native command leaves only complete checked plain pairs outside the ranking', () => {
+  const runs = samples.map((run) => run.variant === 'native' ? { ...run, status: 1 } : run);
+  const row = evaluate(runs);
+  assert.match(row.reason, /native exited 1/);
+  assert.equal(row.warm, undefined);
+  assert.deepEqual(row.plainPair.warm, { plain: 2, supercov: 2 });
+  const result = report([row]);
+  assert.match(result, /Plain tests and Supercov only/);
+  assert.match(result, /swift-log \| 2.000 s \| 2.000 s \| 1.000×/);
+  assert.doesNotMatch(result, /\| Swift \|/);
+  assert.equal(evaluate(runs, () => '').plainPair, undefined);
+  assert.equal(evaluate(runs, (id) => swift(id === 'cold-1-plain' ? 8 : 7)).plainPair, undefined);
+  assert.equal(evaluate(runs.slice(1)).plainPair, undefined);
+  assert.equal(evaluate([...runs, runs[0]]).plainPair, undefined);
+  assert.equal(evaluate(runs.map((r) => r.variant === 'supercov' ? { ...r, status: 1 } : r)).plainPair, undefined);
+  assert.equal(evaluate([...runs, { ...runs[0], variant: 'before' }]).plainPair, undefined);
+});

@@ -119,12 +119,25 @@ export const median = (values) => {
 // Use unrounded seconds from a complete job. Never pool timings across
 // machines or let one missing sample change the mix of rounds for a tool.
 export function score(project, edit, samples, readLog, expected = {}) {
+  const variants = ['plain', 'native', 'supercov'];
+  if (samples.some(({ variant }) => variant === 'before')) variants.push('before');
+  const compare = (tools) => scoreVariants(project, edit, samples, readLog, expected, tools);
+  const row = compare(variants);
+  // A native coverage failure still fails the job and excludes this case
+  // from every ranking. A complete, independently checked pair can answer
+  // how far Supercov is from plain tests on that project.
+  if (row.reason && samples.some(({ variant, status }) => variant === 'native' && status !== 0)) {
+    const pair = compare(variants.filter((variant) => variant !== 'native'));
+    if (!pair.reason && pair.countsChecked) row.plainPair = pair;
+  }
+  return row;
+}
+
+function scoreVariants(project, edit, samples, readLog, expected, variants) {
   const language = languageOf(project, edit);
   const row = { project, language, countsChecked: true };
   const omit = (reason) => ({ project, language, reason });
   if (!language) return omit('unrecognized language');
-  const variants = ['plain', 'native', 'supercov'];
-  if (samples.some(({ variant }) => variant === 'before')) variants.push('before');
   const failed = samples.find((run) => variants.includes(run.variant) && run.status !== 0);
   if (failed) return omit(`${failed.kind} ${failed.round} ${failed.variant} exited ${failed.status}`);
   // The warm-up for the repeat median still has to run the same tests.
