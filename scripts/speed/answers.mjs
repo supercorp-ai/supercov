@@ -12,6 +12,8 @@
 // are replaced by stable names, and lists are sorted after that. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
+import { writeFile } from 'node:fs/promises';
+import { answerChunks } from './write-answers.mjs';
 import { allMutants } from './mutant-pages.mjs';
 import { logRecords } from './log-records.mjs';
 import { readArchive } from './archive.mjs';
@@ -393,5 +395,5 @@ for (const entries of Object.values(answers.evidence)) {
     }
   }
 }
-writeFileSync(out, `${JSON.stringify(scrub(answers), null, 1)}\n`);
+await writeFile(out, answerChunks(scrub(answers)));
 console.log(`${out}: ${files.length} files, ${Object.keys(answers.line).length} lines, ${Object.keys(answers.decision).length} decisions, ${tests.size} tests, ${entries.length} evidence entries`);
