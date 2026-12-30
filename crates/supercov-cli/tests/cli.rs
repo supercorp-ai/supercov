@@ -43233,6 +43233,19 @@ func TestSkip(t *testing.T) { if Big(10) { t.SkipNow() }; t.Fatal("changed") }
     };
     assert_eq!(changed("left")["strong"]["status"], "survived");
     assert_eq!(changed("right")["strong"]["killedBy"], "right::TestSkip");
+
+    // The top-level tests alone cannot reconstruct different subtest filters.
+    project.write(
+        "subtests.sh",
+        &format!("set -e\nPATH=\"$PATH:{directory}\"\ngo test -run '^TestKeep$/part' ./left\ngo test -skip '^TestExcluded$' ./right\n"),
+    );
+    let mixed = project.supercov(&["mutants", "--", "sh", "subtests.sh"]);
+    mixed.exits(1);
+    assert!(
+        mixed.stderr().contains("subtest paths"),
+        "{}",
+        mixed.stderr()
+    );
 }
 
 /// A Go test the measured run skipped still runs in the strong pass, as

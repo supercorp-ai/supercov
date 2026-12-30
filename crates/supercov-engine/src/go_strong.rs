@@ -1953,6 +1953,9 @@ mod tests {
             ]
             .map(String::from),
         );
+        let packages = go_flags(&["go", "test", "run", "skip", "other"].map(String::from));
+        assert!(packages.run.is_empty());
+        assert!(packages.skip.is_empty());
         let bad = ["TestB".to_owned()];
         assert_eq!(
             selection(&flags, None, &[]),
@@ -1979,6 +1982,7 @@ mod tests {
         let tests = ["left::TestA", "left::TestA/child", "right::TestC"].map(|name| PlanTest {
             id: name.to_owned(),
         });
+        assert!(package_runs(&mixed, &[]).unwrap().is_empty());
         let runs = package_runs(&mixed, &tests).unwrap();
         assert_eq!(
             selection(&mixed, runs.get("left"), &[]),
