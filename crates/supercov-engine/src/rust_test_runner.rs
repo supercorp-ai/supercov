@@ -410,6 +410,9 @@ struct CargoArtifactProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 struct TestArtifact {
+    /// Cargo runs a target with harness=false as a single program. It
+    /// need not understand libtest's --list or --exact.
+    custom: bool,
     executable: PathBuf,
     name: String,
     kind: String,
@@ -995,9 +998,7 @@ fn cargo_option_takes_value(argument: &str) -> Option<bool> {
     }
 }
 
-pub(crate) fn rust_libtest_selection(
-    invocation: &CargoTestInvocation,
-) -> Result<RustLibtestSelection, RustTestRunnerError> {
+fn test_filter(invocation: &CargoTestInvocation) -> Option<String> {
     // `rust_cargo_execution_selection` has already refused an option Cargo's
     // contract does not know and an option missing its value.
     let mut cargo_filter = None;
@@ -1015,7 +1016,22 @@ pub(crate) fn rust_libtest_selection(
         index += 1;
     }
 
-    let mut list_arguments = cargo_filter.into_iter().collect::<Vec<_>>();
+    cargo_filter
+}
+
+/// A custom test program gets the positional test name, then the words
+/// after Cargo's separator, including options that are its own.
+pub(crate) fn custom_arguments(invocation: &CargoTestInvocation) -> Vec<String> {
+    test_filter(invocation)
+        .into_iter()
+        .chain(invocation.runner_arguments.iter().cloned())
+        .collect()
+}
+
+pub(crate) fn rust_libtest_selection(
+    invocation: &CargoTestInvocation,
+) -> Result<RustLibtestSelection, RustTestRunnerError> {
+    let mut list_arguments = test_filter(invocation).into_iter().collect::<Vec<_>>();
     let mut test_threads = None;
     let mut index = 0;
     while index < invocation.runner_arguments.len() {
@@ -1277,6 +1293,35 @@ fn build_owned_arguments(arguments: Vec<String>) -> Result<Vec<String>, RustTest
     Ok(kept)
 }
 
+fn target_manifest(path: &Path) -> Result<toml::Table, RustTestRunnerError> {
+    // fault-site: rust-test-runner.harness-manifest
+    let text = fs::read_to_string(path).map_err(io_error)?;
+    text.parse()
+        .map_err(|error| RustTestRunnerError::CargoJson(format!("{}: {error}", path.display())))
+}
+
+/// Cargo's compiler-artifact message gives us the manifest and target,
+/// but leaves out the harness setting. An implicit target uses libtest.
+fn custom_harness(manifest: &toml::Table, kind: &str, name: &str) -> bool {
+    let section = match kind {
+        "test" | "bench" | "bin" | "example" => kind,
+        _ => "lib",
+    };
+    let target = manifest.get(section).and_then(|entry| {
+        if section == "lib" {
+            return Some(entry);
+        }
+        entry
+            .as_array()?
+            .iter()
+            .find(|table| table.get("name").and_then(toml::Value::as_str) == Some(name))
+    });
+    target
+        .and_then(|table| table.get("harness"))
+        .and_then(toml::Value::as_bool)
+        == Some(false)
+}
+
 fn build_test_artifacts(
     project: &PreparedRustProject,
     lint_invocation: &CargoTestInvocation,
@@ -1321,6 +1366,7 @@ fn build_test_artifacts(
     let canonical_target = fs::canonicalize(&project.target_directory)
         .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
     let mut artifacts = Vec::new();
+    let mut manifests = BTreeMap::new();
     let mut fresh = true;
     // Cargo ends its messages with `build-finished`, so there is a line.
     output
@@ -1350,13 +1396,26 @@ fn build_test_artifacts(
             }
             let source = fs::canonicalize(target.src_path)
                 .map_err(|error| RustTestRunnerError::Io(error.to_string()))?;
+            let source = relative_source(&project.workspace_root, &source)?;
             let package_directory = message
                 .manifest_path
                 .as_deref()
                 .and_then(Path::parent)
                 .unwrap_or(&project.workspace_root)
                 .to_path_buf();
+            let manifest = match manifests.entry(package_directory.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(target_manifest(&package_directory.join("Cargo.toml"))?)
+                }
+            };
+            let custom = custom_harness(
+                manifest,
+                target.kind.first().map_or("", String::as_str),
+                &target.name,
+            );
             artifacts.push(TestArtifact {
+                custom,
                 executable,
                 package_directory,
                 name: target.name,
@@ -1365,7 +1424,7 @@ fn build_test_artifacts(
                 } else {
                     "unit".into()
                 },
-                source: relative_source(&project.workspace_root, &source)?,
+                source,
             });
             Ok(())
         })?;
@@ -3235,7 +3294,16 @@ pub(crate) fn run_project_tests(
     // Supercov ran tests plain Cargo had been told to skip. It is read here,
     // after the nextest branch: a nextest command carries no libtest
     // selection to reconstruct, and nextest applies the user's filters itself.
-    let libtest_selection = rust_libtest_selection(&invocation)?;
+    let custom_args = custom_arguments(&invocation);
+    let libtest_selection =
+        if !tests.artifacts.is_empty() && tests.artifacts.iter().all(|target| target.custom) {
+            RustLibtestSelection {
+                list_arguments: Vec::new(),
+                test_threads: None,
+            }
+        } else {
+            rust_libtest_selection(&invocation)?
+        };
     // An ignored test the user asked for with `--ignored` is listed, and must
     // then run: `--exact name` alone would report it ignored again.
     let coloured_results = libtest_colours(&invocation);
@@ -3272,6 +3340,9 @@ pub(crate) fn run_project_tests(
             artifacts,
             libtest_parallelism(requested),
             |artifact| {
+                if artifact.custom {
+                    return Ok((vec![artifact.name.clone()], None));
+                }
                 let list = |arguments: &[String]| {
                     list_tests(
                         &launcher,
@@ -3367,12 +3438,21 @@ pub(crate) fn run_project_tests(
                         let _scratch = (workers > 1 && launcher.runner.is_none() && !worker_suite)
                             .then(|| test_scratch_directory(command))
                             .transpose()?;
-                        if uncaptured {
-                            command.arg("--nocapture");
+                        if task.artifact.custom {
+                            command.args(&custom_args);
+                        } else {
+                            command
+                                .args(["--exact", &task.test])
+                                .args(&thread_argument)
+                                .args(&ignored_mode)
+                                .args(coloured_results.then_some("--color=always"));
+                            if uncaptured {
+                                command.arg("--nocapture");
+                            }
                         }
                         crate::child_signal_guard::test_output(
                             command,
-                            uncaptured.then_some(shown_without_capture),
+                            (uncaptured && !task.artifact.custom).then_some(shown_without_capture),
                             options.timeout,
                         )
                     };
@@ -3388,10 +3468,6 @@ pub(crate) fn run_project_tests(
                         // advance_bytes_mut_remaining_capacity prints per
                         // iteration, and --nocapture alone cost 6.9s of its
                         // 14.4s (baseline 8.0s streamed vs 1.0s captured).
-                        .args(["--exact", &task.test])
-                        .args(&thread_argument)
-                        .args(&ignored_mode)
-                        .args(coloured_results.then_some("--color=always"))
                         .current_dir(&task.artifact.package_directory)
                         .envs(instrumented_stack_environment())
                         .env(crate::rust_runtime::RUN_ID_ENV, run_id)
@@ -3503,6 +3579,17 @@ pub(crate) fn run_project_tests(
     for binary in
         outcomes.chunk_by(|left, right| left.task.artifact_index == right.task.artifact_index)
     {
+        let artifact = &binary[0].task.artifact;
+        if artifact.custom {
+            let output = &binary[0].output;
+            let report = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            reports.push(announced(artifact, report));
+            continue;
+        }
         let texts = binary
             .iter()
             .map(|outcome| {
@@ -3524,7 +3611,6 @@ pub(crate) fn run_project_tests(
                 },
             )
             .collect::<Vec<_>>();
-        let artifact = &binary[0].task.artifact;
         reports.push(announced(
             artifact,
             crate::rust_libtest_report::libtest_report(&cases, terse),
@@ -3573,7 +3659,7 @@ pub(crate) fn run_project_tests(
         let duration_ms = outcome.duration_ms;
         let exit = outcome.exit;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let skipped = libtest_skipped(exit, &stdout);
+        let skipped = !artifact.custom && libtest_skipped(exit, &stdout);
         if exit != 0 {
             overall_exit = exit;
         }
@@ -3608,7 +3694,12 @@ pub(crate) fn run_project_tests(
             expected_status: Some("passed".into()),
             flaky: false,
             provenance: TestProvenance {
-                runner: "rust-libtest".into(),
+                runner: if artifact.custom {
+                    "rust-custom"
+                } else {
+                    "rust-libtest"
+                }
+                .into(),
                 kind: artifact.kind,
                 project: Some(artifact.name),
                 source: "supercov-owned-process-per-test".into(),
@@ -3650,7 +3741,12 @@ pub(crate) fn run_project_tests(
     // the libtest declaration, as it always has.
     let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
     let measured = &project.manifest;
-    let ran_libtests = !results.is_empty();
+    let ran_custom = results
+        .iter()
+        .any(|test| test.provenance.runner == "rust-custom");
+    let ran_libtests = results
+        .iter()
+        .any(|test| test.provenance.runner == "rust-libtest");
     let ran_doctests = !doctest_results.is_empty();
     for (raw, references) in doctest_results {
         events.keep(&raw, references);
@@ -3658,7 +3754,10 @@ pub(crate) fn run_project_tests(
     }
     drop_settled_alternatives(&mut results, events, measured, &manifest);
     let mut runners = Vec::new();
-    if ran_libtests || !ran_doctests {
+    if ran_custom {
+        runners.push(rust_runner_declaration("rust-custom"));
+    }
+    if ran_libtests || !(ran_custom || ran_doctests) {
         runners.push(rust_runner_declaration("rust-libtest"));
     }
     if ran_doctests {
@@ -3748,6 +3847,56 @@ pub(crate) fn cargo_option_value(argument: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_target_that_opts_out_uses_its_own_harness() {
+        use super::*;
+        let manifest = r#"
+[lib]
+harness = false
+[[test]]
+name = "web"
+harness = false
+[[test]]
+name = "unit"
+harness = true
+[[example]]
+name = "example"
+harness = false
+[[bench]]
+name = "bench"
+harness = false
+[[bin]]
+name = "bin"
+harness = false
+"#
+        .parse()
+        .unwrap();
+        for (kind, name) in [
+            ("test", "web"),
+            ("example", "example"),
+            ("bench", "bench"),
+            ("bin", "bin"),
+            ("rlib", "web"),
+        ] {
+            assert!(custom_harness(&manifest, kind, name));
+        }
+        assert!(!custom_harness(&manifest, "test", "unit"));
+        assert!(!custom_harness(&manifest, "test", "absent"));
+        // A single table is not a list of test targets.
+        let malformed = "[test]\nname = 'web'\nharness = false".parse().unwrap();
+        assert!(!custom_harness(&malformed, "test", "web"));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Cargo.toml");
+        assert!(target_manifest(&path).is_err());
+        std::fs::write(&path, "[invalid").unwrap();
+        assert!(
+            target_manifest(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("Cargo.toml")
+        );
+    }
 
     #[test]
     fn native_event_runs_unpack_to_the_same_record_across_threads() {
@@ -4933,6 +5082,7 @@ mod tests {
                 "/work/copy/.supercov/cache/rust-target/debug/deps/shop-0123456789abcdef",
             ),
             name: "shop".into(),
+            custom: false,
             kind: kind.into(),
             source: source.into(),
             package_directory: PathBuf::from(package),
