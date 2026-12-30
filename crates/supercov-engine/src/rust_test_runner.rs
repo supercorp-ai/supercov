@@ -2641,23 +2641,17 @@ fn decline_uncompiled_sources(
 /// build compiled could never have run, as the code of a file no build read
 /// (`decline_uncompiled_sources`). A gate no process of its crate answered
 /// for stays counted, and is said to.
-fn settle_cfg_gates(
+fn read_cfg_gates(
     project: &PreparedRustProject,
     evidence_root: &Path,
-    diagnostics: &mut dyn Write,
-) -> Result<CoverageManifest, RustTestRunnerError> {
+) -> Result<Vec<u8>, RustTestRunnerError> {
     let probes = &project.probes;
-    if probes.cfgs.is_empty() {
-        return Ok(project.manifest.clone());
-    }
-    let settled =
-        crate::rust_runtime::read_rust_cfg_settlement(evidence_root, &probes.token, probes)
-            .map_err(|error| RustTestRunnerError::Probe(error.to_string()))?;
-    settle_cfg_gates_with(&project.manifest, probes, &settled, diagnostics)
+    crate::rust_runtime::read_rust_cfg_settlement(evidence_root, &probes.token, probes)
+        .map_err(|error| RustTestRunnerError::Probe(error.to_string()))
 }
 
-/// `settle_cfg_gates` with what the builds said already gathered: a byte per
-/// gate, bit 0 left out somewhere, bit 1 built somewhere.
+/// Apply the recorded configurations after excluding files no build used:
+/// one byte per gate, bit 0 left out somewhere, bit 1 built somewhere.
 pub(crate) fn settle_cfg_gates_with(
     manifest: &CoverageManifest,
     probes: &crate::rust_instrumenter::RustProbeLayout,
@@ -3198,7 +3192,9 @@ pub(crate) fn run_project_tests(
         let project = &project;
         let artifact_count = outcome.artifact_files.len();
         let project = without_uncompiled_sources(project, diagnostics)?;
-        let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
+        let gates = read_cfg_gates(&project, &evidence_root)?;
+        let manifest =
+            settle_cfg_gates_with(&project.manifest, &project.probes, &gates, diagnostics)?;
         let measured = &project.manifest;
         let mut outcome = outcome;
         drop_settled_alternatives(&mut outcome.results, events, measured, &manifest);
@@ -3551,12 +3547,23 @@ pub(crate) fn run_project_tests(
     // consuming the results (including errors) in libtest order. Assign
     // attempt ids from the original tasks, even for an interrupted run.
     let snapshot = snapshot_reader(project);
-    let observations = crate::threads::parallel_map(&outcomes, |outcome| {
-        let task = &outcome.task;
-        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
-        let evidence = snapshot(&task.directory, &attempt_id);
-        (attempt_id, evidence)
-    });
+    let observe = || {
+        crate::threads::parallel_map(&outcomes, |outcome| {
+            let task = &outcome.task;
+            let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+            let evidence = snapshot(&task.directory, &attempt_id);
+            (attempt_id, evidence)
+        })
+    };
+    // The test processes have finished. Read the configurations across
+    // all directories while the individual cases are being decoded. Keep
+    // both error reporting and application of the gates in the same order.
+    let gates = || read_cfg_gates(project, &evidence_root);
+    let (gates, observations) = if project.probes.cfgs.is_empty() {
+        (gates(), observe())
+    } else {
+        crate::threads::both(gates, observe)
+    };
     for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(observations) {
         let ProcessTask {
             artifact_index,
@@ -3648,7 +3655,7 @@ pub(crate) fn run_project_tests(
     let project = without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.
-    let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
+    let manifest = settle_cfg_gates_with(&project.manifest, &project.probes, &gates?, diagnostics)?;
     let measured = &project.manifest;
     let ran_libtests = !results.is_empty();
     let ran_doctests = !doctest_results.is_empty();
