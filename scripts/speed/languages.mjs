@@ -9,6 +9,7 @@
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
 import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
+import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -1090,6 +1091,13 @@ if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
   if (goTestCount) row.goTestCount = goTestCount;
+  if (!row.reason && labels.includes('before')) {
+    const single = rounds === 1 || process.env.SPEED_FULL_ANSWERS === '1';
+    const comparison = compareSamples(join(output, 'answers'), single);
+    row.answers = comparison;
+    if (comparison === 'different') row.reason = 'coverage answers differ between builds in both samples';
+    if (comparison === 'single difference') row.reason = 'coverage answers differ in the only sample';
+  }
   writeFileSync(process.env.SPEED_SCORE, JSON.stringify(row));
   assert.ok(!row.reason, row.reason);
 }
