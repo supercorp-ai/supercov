@@ -968,11 +968,18 @@ for target in package.targets where {tests}.contains(target.name) {{
 package.targets += [
   .target(name: "SupercovRuntime", path: "{OURS}/Runtime", publicHeadersPath: "include", cSettings: [.unsafeFlags(["-O2"])]),
   .target(name: "SupercovProbes", dependencies: ["SupercovRuntime"], path: "{OURS}/Probes", swiftSettings: [.unsafeFlags(["-enable-experimental-feature", "BuiltinModule"])]),
-  .target(name: "SupercovTests", dependencies: ["SupercovRuntime"], path: "{OURS}/Tests"),
+  .target(name: "SupercovTests", dependencies: ["SupercovRuntime"{probes}], path: "{OURS}/Tests"),
 ]
 "#,
             all = names(|target| target.is_measured() || target.is_tests()),
             tests = names(Target::is_tests),
+            // Let the first Linux build prepare both Swift modules while
+            // the rewriter compiles. Other hosts build them in parallel.
+            probes = if cfg!(target_os = "linux") {
+                r#", "SupercovProbes""#
+            } else {
+                ""
+            },
         );
         for manifest in self.manifests() {
             let bytes = self.bytes(&manifest)?;
@@ -1144,9 +1151,10 @@ package.targets += [
     }
 
     /// On Linux the test observer imports XCTest. Let SwiftPM compile it
-    /// while swiftc builds the rewriter. No project target needs to build
-    /// yet. The ordinary build below gets the final slot count and rebuilds
-    /// the runtime if its headers changed. It also reports any build error.
+    /// and the probes while swiftc builds the rewriter. No project target
+    /// needs to build yet. The ordinary build gets the final slot count
+    /// and rebuilds the runtime if its headers changed. It also reports
+    /// any build error.
     fn start_tests(&mut self) -> Result<(), String> {
         self.furnish()?;
         let mut words = vec!["build", "--target", "SupercovTests"];
@@ -2208,6 +2216,15 @@ mod tests {
             "build --target SupercovTests --configuration release\n"
         );
         let before = fs::read(&manifest).unwrap();
+        let observer = std::str::from_utf8(&before)
+            .unwrap()
+            .lines()
+            .find(|line| line.contains(r#".target(name: "SupercovTests""#))
+            .unwrap();
+        assert_eq!(
+            observer.contains("SupercovProbes"),
+            cfg!(target_os = "linux")
+        );
         let header = build.directory.join(OURS).join("Runtime/sc_config.h");
         let initial = fs::read(&header).unwrap();
         build.package.next = 5000;
