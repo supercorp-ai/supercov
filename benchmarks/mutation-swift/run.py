@@ -363,14 +363,16 @@ try:
         os.environ["SUPERCOV_STRONG_WORKERS"] = str(workers)
         rows = supercov(f"{at}-{workers}")
         outcomes = {r["id"]: (r.get("strong") or {}).get("status") for r in rows}
-        assert len(rows) == len(outcomes) and outcomes and "error" not in outcomes.values()
+        assert len(rows) == len(outcomes) and outcomes and None not in outcomes.values()
+        errors = [r for r in rows if r["strong"]["status"] == "error"]
+        assert all(r["strong"]["reason"] == "the compiler takes no choice between two versions of this code" for r in errors)
         if not reference:
             reference = outcomes
         assert outcomes.keys() == reference.keys()
         totals.append((ROWS[-1].get("xctest"), ROWS[-1].get("testing")))
         assert totals[0] == totals[-1]
         different = {key: [reference[key], value] for key, value in outcomes.items() if reference[key] != value}
-        SUMMARY[at] = {"workers": workers, "counts": totals[-1], "different": different}
+        SUMMARY[at] = {"workers": workers, "counts": totals[-1], "compiler errors": len(errors), "different": different}
         print(SUMMARY[at], flush=True)
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
