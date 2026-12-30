@@ -18,7 +18,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -368,7 +368,7 @@ fn run(
             results.record(id, &verdict("error", Some(why.into())));
         });
     let environment = environment_of_tests(&built.toolchain);
-    let (workers, usual) = workers();
+    let (workers, usual, limit) = workers();
     let trial = Trial {
         bundles: bundles_of(&built),
         directory: built.from.join(&built.launch.package),
@@ -380,7 +380,7 @@ fn run(
         whole,
         sound: ended.success(),
         memory: memory_of_one(usual),
-        shared: memory_of_one(workers),
+        shared: memory_of_one(limit),
         room: RwLock::new(()),
         proved: Mutex::default(),
         noise: Mutex::default(),
@@ -393,12 +393,13 @@ fn run(
         built: &built,
     };
     let judging = Instant::now();
-    let doubts = trial.judge_all(&judged, workers);
+    let doubts = trial.judge_all(&judged, workers, limit);
     results.line(&json!({
         "summary": true,
         "driver": "swift",
         "mutants": judged.len(),
         "workers": workers,
+        "workerLimit": limit,
         "baselineMs": whole.as_millis() as u64,
         "mutantsMs": judging.elapsed().as_millis() as u64,
         "processes": trial.starts.load(Ordering::Relaxed),
@@ -468,18 +469,78 @@ fn default_workers(processors: usize, linux: bool) -> (usize, usize) {
     }
 }
 
-/// How many mutants run at once and how many ordinarily share the memory.
-/// An explicit setting always wins.
-fn workers() -> (usize, usize) {
+/// The normal concurrency, the divisor for an isolated retry's memory
+/// budget, and the maximum including slow tests. Keep explicit limits and
+/// small machines on the original schedule.
+fn schedule(
+    processors: usize,
+    linux: bool,
+    asked: Option<usize>,
+    room: bool,
+) -> (usize, usize, usize) {
+    if let Some(count) = asked {
+        let count = count.min(processors);
+        return (count, count, count);
+    }
+    let (workers, usual) = default_workers(processors, linux);
+    let limit = if linux && (4..8).contains(&processors) && room {
+        8
+    } else {
+        workers
+    };
+    (workers, usual, limit)
+}
+
+fn workers() -> (usize, usize, usize) {
     let asked = std::env::var("SUPERCOV_STRONG_WORKERS").ok();
-    let asked = asked.and_then(|asked| asked.parse::<usize>().ok());
-    asked
-        .filter(|workers| *workers > 0)
-        .map(|n| (n, n))
-        .unwrap_or_else(|| {
-            let processors = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
-            default_workers(processors, cfg!(target_os = "linux"))
-        })
+    let asked = asked
+        .and_then(|asked| asked.parse::<usize>().ok())
+        .filter(|n| *n > 0);
+    let processors = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    schedule(
+        processors,
+        cfg!(target_os = "linux"),
+        asked,
+        memory_of_one(8) > 1 << 30,
+    )
+}
+
+/// On a four-core runner a few hung tests can occupy all the workers for
+/// two complete timeouts. Allow one more mutant per slow one, up to the
+/// thread limit. A test keeps its original deadline and confirmation runs.
+#[derive(Default)]
+struct Starts {
+    recent: Mutex<Vec<(u32, Instant)>>,
+    finished: Condvar,
+}
+
+struct Running<'a>(&'a Starts, u32);
+
+impl Starts {
+    fn start(&self, number: u32, workers: usize, slow: Duration) -> Running<'_> {
+        let mut recent = self.recent.lock().expect("no thread panics");
+        while recent.len() >= workers {
+            let Some(left) = slow.checked_sub(recent[0].1.elapsed()) else {
+                recent.remove(0);
+                continue;
+            };
+            recent = self
+                .finished
+                .wait_timeout(recent, left)
+                .expect("no thread panics")
+                .0;
+        }
+        recent.push((number, Instant::now()));
+        Running(self, number)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut recent = self.0.recent.lock().expect("no thread panics");
+        recent.retain(|(n, _)| *n != self.1);
+        self.0.finished.notify_one();
+    }
 }
 
 /// How much memory one test process may take before it is taken for one that
@@ -630,7 +691,7 @@ pub(crate) fn limit(factor: f64, took: Duration) -> Duration {
 
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
-    fn judge_all(&self, judged: &[Judged], workers: usize) -> usize {
+    fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize) -> usize {
         #[cfg(target_os = "macos")]
         let judged = self.many_at_once(judged, workers);
         #[cfg(target_os = "macos")]
@@ -639,7 +700,9 @@ impl Trial<'_> {
         // the machine was, are looked at with nothing else running.
         let alone = Mutex::new(Vec::new());
         let killed = Mutex::new(Vec::new());
-        crate::threads::parallel_map_up_to(judged, workers, |mutant| {
+        let starts = Starts::default();
+        crate::threads::parallel_map_with(judged, limit, |mutant| {
+            let _running = starts.start(mutant.number, workers, Duration::from_secs(2));
             if self.results.stopped() {
                 return;
             }
@@ -1356,6 +1419,32 @@ mod tests {
             assert_eq!(default_workers(cpus, true), (linux, other));
             assert_eq!(default_workers(cpus, false), (other, other));
         }
+    }
+
+    #[test]
+    fn only_a_small_linux_runner_with_room_can_start_extra_tests() {
+        assert_eq!(schedule(4, true, None, true), (4, 2, 8));
+        assert_eq!(schedule(6, true, None, true), (4, 3, 8));
+        assert_eq!(schedule(4, true, None, false), (4, 2, 4));
+        assert_eq!(schedule(4, false, None, true), (2, 2, 2));
+        assert_eq!(schedule(2, true, None, true), (1, 1, 1));
+        assert_eq!(schedule(8, true, None, true), (4, 4, 4));
+        assert_eq!(schedule(4, true, Some(2), true), (2, 2, 2));
+        assert_eq!(schedule(4, true, Some(usize::MAX), true), (4, 4, 4));
+    }
+
+    #[test]
+    fn only_slow_tests_can_share_their_turn() {
+        let starts = Starts::default();
+        let slow = Duration::from_millis(5);
+        let first = starts.start(1, 1, slow);
+        let began = starts.recent.lock().unwrap()[0].1;
+        let second = starts.start(2, 1, slow);
+        assert!(began.elapsed() >= slow);
+        drop(first);
+        assert_eq!(starts.recent.lock().unwrap()[0].0, 2);
+        drop(second);
+        assert!(starts.recent.lock().unwrap().is_empty());
     }
 
     #[test]
