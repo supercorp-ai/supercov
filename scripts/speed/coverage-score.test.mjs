@@ -227,6 +227,33 @@ test('one variable test cannot hide a repeatable change to another', (t) => {
   assert.equal(compareSamples(dir, false), 'different');
 });
 
+test('a changing JavaScript worker cannot hide a stable change in a test or its journal', (t) => {
+  const dir = samplesDirectory(t);
+  const scope = { testId: 'tap:stable', retry: 0 };
+  const write = (change) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const test = { ...scope, status: change === 'status' && after ? 'failed' : 'passed' };
+      const journal = [
+        { type: 'values', scope },
+        { type: 'hit', id: 'one' },
+        { type: 'hit', id: 'two' },
+      ];
+      if (change === 'order' && after) journal.push(journal.splice(1, 1)[0]);
+      const evidence = {
+        [`tap-${name}.mcdc.jsonl`]: [test, { testId: 'tap:variable', hits: [name] }],
+        'server/attempts/stable.jsonl': change === 'large'
+          ? [{ header: { scope }, hash: after ? 'b' : 'a' }]
+          : journal,
+      };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(write('none'), 'variable');
+  for (const change of ['status', 'order', 'large']) assert.equal(write(change), 'different', change);
+});
+
 test('rust-url includes each web-platform test and result outside the libtest totals', () => {
   const ordinary = 'test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n';
   const lines = ['<a> ... ✅', '<b> ... ✅ (expected fail)'];

@@ -77,6 +77,14 @@ for (let digit = 0; digit < 64; digit += 1)
     DIGITS[BASE64.charCodeAt(digit)] = digit;
 const COMMA = 44;
 const SEMICOLON = 59;
+// Some Node versions treat a final one-field segment as if three zero
+// deltas followed it. Ask only when we encounter one, once per process.
+let mapsLastColumn;
+function mapsTail() {
+    return mapsLastColumn ??= new Module.SourceMap({
+        version: 3, sources: ["a.js"], names: [], mappings: "AAAA,C",
+    }).findEntry(0, 1).originalSource !== undefined;
+}
 /**
  * A source map that is read as far as the lines it is asked for. Node's
  * `SourceMap` answers the same, but first makes an object of each place in
@@ -141,9 +149,7 @@ class LineMap {
                 line += moved[2];
                 column += moved[3];
             }
-            // With a column of its own alone it is code no author wrote. Node
-            // reads the last one of a map as if zeros followed.
-            isMapped = fields > 1 || at === length;
+            isMapped = fields > 1 || (at === length && mapsTail());
         }
         return { at, source, line, column, isMapped };
     }
