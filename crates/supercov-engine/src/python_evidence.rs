@@ -901,6 +901,7 @@ fn align_transport(value: usize) -> Option<usize> {
 /// A transport's records, in order, with its slots' leftovers after them:
 /// what reading one process's evidence needs nothing else of the run for,
 /// so many are parsed at once.
+#[derive(Default)]
 struct ParsedTransport {
     pid: u64,
     records: Vec<(usize, Record)>,
@@ -976,6 +977,11 @@ fn parse_transport(
         file: name.into(),
         reason: reason.into(),
     };
+    // Its process was killed between creating it and writing the header:
+    // nothing was recorded. Any other file's first byte is not zero.
+    if contents.iter().all(|byte| *byte == 0) {
+        return Ok(ParsedTransport::default());
+    }
     let version = transport_u32(contents, 8);
     if contents.len() < TRANSPORT_HEADER_SIZE
         || contents.get(..8) != Some(TRANSPORT_MAGIC.as_slice())
@@ -2988,6 +2994,10 @@ pub(crate) mod tests {
         assert_eq!(read(&valid), "accepted");
         // A transport its process never wrote to holds its header alone.
         assert_eq!(read(&transport_bytes(&[])), "accepted");
+        // One its process was killed before writing the header of holds
+        // zeros, or no bytes at all.
+        assert_eq!(read(&[]), "accepted");
+        assert_eq!(read(&vec![0; valid.len()]), "accepted");
         // The first frame's header starts at 64, its payload at 80 and ends at
         // 99, and its padding runs to 104.
         let set = |at: usize, value: &[u8]| {
@@ -2999,6 +3009,7 @@ pub(crate) mod tests {
         truncated[16..24].copy_from_slice(&99_u64.to_le_bytes());
         for (bytes, reason) in [
             (set(0, b"X"), "header or version does not match"),
+            (set(0, &[0; 64]), "header or version does not match"),
             (
                 set(8, &99_u32.to_le_bytes()),
                 "header or version does not match",

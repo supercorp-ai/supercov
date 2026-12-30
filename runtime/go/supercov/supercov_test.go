@@ -1,6 +1,12 @@
 package supercov
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
 
 func vectorsPerTest(t *testing.T) map[string]int {
 	t.Helper()
@@ -107,5 +113,33 @@ func TestAConditionStoresTheEndItIs(t *testing.T) {
 		if len(probes) != want || (want == 1 && probes[at.end] != 2) {
 			t.Errorf("%s recorded %v, want end %d", at.name, probes, at.end)
 		}
+	}
+}
+
+// A test binary killed while it writes leaves what it wrote before.
+func TestWritingThatStopsLeavesTheEvidenceThereWas(t *testing.T) {
+	Arm(1, nil)
+	path := filepath.Join(t.TempDir(), "package")
+	if err := Write(path); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(path)
+	if err != nil || len(written) == 0 {
+		t.Fatalf("wrote %d bytes: %v", len(written), err)
+	}
+	// Nothing else is left beside it.
+	if beside, _ := os.ReadDir(filepath.Dir(path)); len(beside) != 1 {
+		t.Fatalf("left %v", beside)
+	}
+	// What is written goes elsewhere first: here it cannot be.
+	partial := path + "." + strconv.Itoa(os.Getpid()) + ".partial"
+	if err := os.Mkdir(partial, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(path); err == nil {
+		t.Fatal("wrote over a directory")
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(after, written) {
+		t.Fatalf("%d bytes became %d", len(written), len(after))
 	}
 }
