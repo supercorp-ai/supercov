@@ -72,7 +72,7 @@ jobs:
     needs: run
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -85,17 +85,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/results
+      - run: node --test benchmarks/mutation-go/rounds.test.mjs
       - name: Join
+        shell: bash
         run: |
+          set -euo pipefail
           for project in go-humanize btree golang-lru uuid cast; do
             bash benchmarks/mutation-go/corpus.sh clone $project "$RUNNER_TEMP/m/$project"
-            mkdir -p "$RUNNER_TEMP/m/$project/.supercov"
-            cp -R "$RUNNER_TEMP/results/$project-both/supercov/runs" "$RUNNER_TEMP/m/$project/.supercov/" || true
             echo "== $project"
-            cat "$RUNNER_TEMP/results/$project-both"/*/times.txt || true
-            node benchmarks/mutation-go/gremlins-compare.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/results/$project-both/gremlins/report.json" | tee "$RUNNER_TEMP/compare-$project.txt" || true
-            node benchmarks/mutation-go/gremlins-compare.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/results/$project-both/gremlins/report.json" --json > "$RUNNER_TEMP/compare-$project.json" || true
-            node benchmarks/mutation-go/by-hand.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/compare-$project.json" 10 | tee "$RUNNER_TEMP/compare-$project-by-hand.jsonl" || true
+            pair="$RUNNER_TEMP/results/$project-both"
+            cat "$pair"/*/times.txt
+            node benchmarks/mutation-go/rounds.mjs "$RUNNER_TEMP/m/$project" "$pair/rounds" 3 > "$RUNNER_TEMP/compare-$project.json"
+            jq '{rounds: [.rounds[] | {round, matched, counts, disagreements}], changed}' "$RUNNER_TEMP/compare-$project.json" | tee "$RUNNER_TEMP/compare-$project.txt"
+            node benchmarks/mutation-go/by-hand.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/compare-$project.json" 10 | tee "$RUNNER_TEMP/compare-$project-by-hand.jsonl"
           done
       - name: Flakes of the suites as written, four at a time
         run: |
@@ -109,6 +111,7 @@ jobs:
             echo "$project: $(sort "$RUNNER_TEMP/compare-$project-flakes.txt" | uniq -c | sed 's/ (.*//' | tr '\n' ';') of 32 runs"
           done
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: comparison
           path: ${{ runner.temp }}/compare-*

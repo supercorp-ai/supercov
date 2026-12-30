@@ -638,7 +638,6 @@ fn project(tests: &Tests, mutants: usize, choice: Choice) -> Project<'_> {
         groups: Vec::new(),
         choices: vec![choice; mutants + 1],
         known: Vec::new(),
-        broken: Mutex::default(),
         alone: AtomicBool::new(false),
         killers: Mutex::default(),
     }
@@ -650,10 +649,8 @@ struct Tried {
     found: Option<(Found, u64)>,
     /// Its process is there for the next one.
     is_kept: bool,
-    /// The tests turned out to be set up once in a process, and those that
-    /// fail without the mutant.
+    /// The tests turned out to be set up once in a process.
     alone: bool,
-    broken: Vec<String>,
 }
 
 /// Tries a mutant with a process that answers as `arms` say. `all` where it
@@ -671,12 +668,10 @@ fn tried(arms: &str, all: bool, alone: bool, stopped: bool) -> Tried {
     }
     let mut place = None;
     let found = project.try_one(&pass, 1, &mut place, &Load::default());
-    let broken = held(&project.broken).iter().cloned().collect();
     Tried {
         found,
         is_kept: place.is_some(),
         alone: project.alone.load(Ordering::Relaxed),
-        broken,
     }
 }
 
@@ -732,6 +727,28 @@ fn a_process_is_kept_for_the_next_mutant_where_it_can_be() {
 }
 
 #[test]
+fn a_service_resolution_failure_is_confirmed_without_other_copies_loaded() {
+    let failure = r#"echo '{"ran":1,"killer":"T.0","why":"at Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance"}'"#;
+    let only_shared = format!(
+        r#"*'"do":"ready"'*'"single":true'*) private=yes; echo '{{"twice":true}}' ;;
+*'"do":"run"'*)
+    if [ "$private" = yes ]; then echo '{{"ran":1}}'; else {failure}; fi ;;"#
+    );
+    for all in [true, false] {
+        let answer = tried(&only_shared, all, false, false);
+        assert_eq!(answer.found, SURVIVED);
+        assert!(!answer.is_kept);
+        assert!(!answer.alone);
+    }
+    // A real failure still counts, including for a suite with a single setup.
+    let always = format!(r#"*'"do":"run"'*) {failure} ;;"#);
+    for alone in [false, true] {
+        let answer = tried(&always, true, alone, false);
+        assert!(matches!(answer.found, Some((Found::Killed(..), 1))));
+    }
+}
+
+#[test]
 fn a_mutant_is_tried_again_where_a_try_says_nothing() {
     let run = |does: &str| format!("*'\"do\":\"run\"'*) {does} ;;");
     let undecided = run(&format!("{ONCE}echo '{{\"undecided\":true}}'; fi"));
@@ -741,11 +758,43 @@ fn a_mutant_is_tried_again_where_a_try_says_nothing() {
     // Its tests fail without it too, each time it is tried.
     let unsure = run(r#"echo '{"sure":"no","killer":"T.1","failing":["T.0"]}'"#);
     let why = "its tests fail with it and without it, T.1 the last of them";
-    for (all, broken) in [(true, "T.0"), (false, "")] {
-        let tried = tried(&unsure, all, false, false);
-        let expected = (error(why), broken.to_owned());
-        assert_eq!((tried.found, tried.broken.concat()), expected);
+    for all in [true, false] {
+        assert_eq!(tried(&unsure, all, false, false).found, error(why));
     }
+}
+
+/// A test that failed in one order can be the only one to catch a different
+/// edit. An earlier mutant can also leave the process unable to run it.
+#[test]
+fn a_control_failure_is_checked_in_a_new_process_and_stays_with_its_mutant() {
+    let both = json!([mutant(1, &[0]), mutant(2, &[1])]);
+    let stage = stage(&["false"], &json!([]), &both);
+    stage.process(
+        r#"*'"known":["T.1"]'*) echo '{"ran":1}' ;;
+*'"mutant":1,'*) used=yes; echo '{"sure":"no","killer":"T.1","failing":["T.1"]}' ;;
+*'"mutant":2,'*)
+    if [ "$used" = yes ]; then
+        echo '{"sure":"no","killer":"T.1","failing":["T.1"]}'
+    else
+        echo '{"sure":"yes","killer":"T.1","ran":1}'
+    fi ;;"#,
+    );
+    let pass = stage.pass();
+    let tests = stage.tests();
+    let load = Load::default();
+    let project = project(
+        &tests,
+        2,
+        Choice {
+            all: true,
+            likely: vec![0],
+        },
+    );
+    let mut place = None;
+    assert_eq!(project.try_one(&pass, 1, &mut place, &load), SURVIVED);
+    assert!(place.is_some());
+    let killed = Some((Found::Killed(Some("T.1".into()), None), 1));
+    assert_eq!(project.try_one(&pass, 2, &mut place, &load), killed);
 }
 
 /// A test that runs out of time may do so without the mutant too, on a
