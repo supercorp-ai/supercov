@@ -116,6 +116,18 @@ export const median = (values) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 
+// Keep the first failure of each command. A competing tool can fail
+// throughout a run in which a later Supercov or plain test also fails.
+export function failedCommands(project, edit, samples) {
+  const failures = new Map();
+  for (const { variant, status, kind, round } of samples) {
+    if (status === 0 || failures.has(variant)) continue;
+    const failure = status == null ? 'did not exit normally' : `exited ${status}`;
+    failures.set(variant, `${kind} ${round} ${variant} ${failure}`);
+  }
+  if (failures.size) return { project, language: languageOf(project, edit), reason: [...failures.values()].join(', ') };
+}
+
 // Use unrounded seconds from a complete job. Never pool timings across
 // machines or let one missing sample change the mix of rounds for a tool.
 export function score(project, edit, samples, readLog, expected = {}) {
@@ -138,8 +150,8 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
   const row = { project, language, countsChecked: true };
   const omit = (reason) => ({ project, language, reason });
   if (!language) return omit('unrecognized language');
-  const failed = samples.find((run) => variants.includes(run.variant) && run.status !== 0);
-  if (failed) return omit(`${failed.kind} ${failed.round} ${failed.variant} exited ${failed.status}`);
+  const failed = failedCommands(project, edit, samples.filter((run) => variants.includes(run.variant)));
+  if (failed) return failed;
   // The warm-up for the repeat median still has to run the same tests.
   for (const kind of [...kinds, 'second']) {
     const runs = samples.filter((run) => run.kind === kind);
