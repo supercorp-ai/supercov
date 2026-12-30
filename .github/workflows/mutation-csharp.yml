@@ -13,6 +13,12 @@ on:
       - .github/workflows/mutation-csharp.yml
       - benchmarks/mutation-csharp/**
   workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        description: Projects to compare
+        default: all
+        options: [all, web, filtered, recheck]
 
 permissions:
   contents: read
@@ -44,11 +50,16 @@ jobs:
     needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # Leave ten minutes for the logs even when the comparison times out.
+    timeout-minutes: ${{ matrix.project == 'eshop' && 190 || 130 }}
     strategy:
       fail-fast: false
       matrix:
-        project: [guardclauses, morelinq, fluentvalidation, polly, serilog]
+        project: >-
+          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
+              inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
+              inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
+              '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
     steps:
       - uses: actions/checkout@v6
       # Some of the projects' global.json names an SDK, or their tests a
@@ -64,12 +75,15 @@ jobs:
         with:
           name: supercov-bin
           path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
+      - run: python3 -m unittest discover -s benchmarks/mutation-csharp
+      - timeout-minutes: ${{ matrix.project == 'eshop' && 180 || 120 }}
+        run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: ${{ matrix.project }}
           path: |
             ${{ runner.temp }}/out/summary.json
-            ${{ runner.temp }}/out/supercov.jsonl
+            ${{ runner.temp }}/out/supercov*.jsonl
+            ${{ runner.temp }}/out/times.jsonl
             ${{ runner.temp }}/out/stryker/**/mutation-report.json

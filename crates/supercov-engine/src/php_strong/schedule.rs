@@ -414,7 +414,7 @@ impl Round {
                 continue;
             }
             tests.sort_by_key(|test| (wanted.others.contains(test), self.step(*test), *test));
-            let all = self.lists.of(self.together(tests.clone()));
+            let all = self.lists.of(self.together(tests.clone(), wanted));
             let mut then = Vec::new();
             if wanted.before_tests && wanted.own_file {
                 // A suite that has its file is made with it at once.
@@ -429,7 +429,7 @@ impl Round {
                     if cold {
                         then.push((all, true));
                     } else if !tests.is_empty() {
-                        then.push((self.lists.of(self.together(tests)), false));
+                        then.push((self.lists.of(self.together(tests, wanted)), false));
                     }
                 }
             } else {
@@ -459,9 +459,11 @@ impl Round {
         nothing
     }
 
-    /// Tests of a class next to each other, where the first of them is: the
-    /// suite runs a class whole.
-    fn together(&self, tests: Vec<usize>) -> Vec<usize> {
+    /// PHPUnit runs a class whole. One quick test can bring thousands of
+    /// slow ones with it. Among classes with the same priority, put those
+    /// costing seconds after the short ones. Keep the order of the first
+    /// test for ties, including all classes taking less than a second.
+    fn together(&self, tests: Vec<usize>, wanted: &Wanted) -> Vec<usize> {
         let mut classes = Vec::<(u32, Vec<usize>)>::new();
         let mut places = HashMap::new();
         tests.into_iter().for_each(|test| {
@@ -471,6 +473,12 @@ impl Round {
                 classes.push((class, Vec::new()));
             }
             classes[place].1.push(test);
+        });
+        classes.sort_by_cached_key(|(_, tests)| {
+            (
+                wanted.others.contains(&tests[0]),
+                self.time(tests) / 1_000_000,
+            )
         });
         classes.into_iter().flat_map(|(_, tests)| tests).collect()
     }

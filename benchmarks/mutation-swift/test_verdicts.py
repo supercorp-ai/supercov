@@ -1,0 +1,94 @@
+import unittest
+
+from verdicts import Source, compare_round, verify_tests
+
+
+class SwiftVerdicts(unittest.TestCase):
+    def setUp(self):
+        self.muter = {
+            "location": {"start": {"line": 6, "column": 7}, "end": {"line": 6, "column": 11}},
+            "replacement": "false",
+            "mutatorName": "SwapBooleanLiteral",
+            "status": "Survived",
+        }
+        source = "\n\n// muter:disable next-line Comment\n\n\nlet a=true"
+        self.report = {"files": {"a.swift": {"source": source, "mutants": [self.muter]}}}
+        self.row = {
+            "id": "a.swift:5:7-5:11:SwapBooleanLiteral:false",
+            "file": "a.swift", "mutator": "SwapBooleanLiteral",
+            "span": {"start": [5, 7], "end": [5, 11]}, "original": "true", "replacement": "false",
+            "strong": {"status": "survived"},
+        }
+        self.disputes = {}
+
+    def record(self, at, *rows):
+        # There is one extra comment above the mutation in Muter's copy.
+        return compare_round(at, self.report, rows, {"a.swift": [3]}, self.disputes)["joined"]
+
+    def test_disagree_after_agreeing_then_reverse(self):
+        self.assertEqual(self.record(0, self.row)["same"], 1)
+        self.muter["status"] = "Killed"
+        self.assertEqual(self.record(1, self.row)["same"], 0)
+        self.muter["status"] = "Survived"
+        self.assertEqual(self.record(2, dict(self.row, strong={"status": "killed"}))["same"], 0)
+        dispute, = self.disputes.values()
+        self.assertEqual(dispute["rounds"], [
+            {"round": 1, "muter": "Killed", "supercov": "survived"},
+            {"round": 2, "muter": "Survived", "supercov": "killed"},
+        ])
+
+    def test_unmatched_and_unjudged_are_not_agreement(self):
+        with self.assertRaisesRegex(ValueError, "no shared verdicts"):
+            self.record(0)
+        with self.assertRaisesRegex(ValueError, "no shared verdicts"):
+            self.record(0, dict(self.row, strong={"status": "unviable"}))
+
+    def test_ambiguous_pairs_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "duplicate Supercov"):
+            self.record(0, self.row, self.row)
+        self.report["files"]["a.swift"]["mutants"].append(self.muter)
+        with self.assertRaisesRegex(ValueError, "duplicate Muter"):
+            self.record(0, self.row)
+
+    def test_equal_status_for_different_code_is_not_an_agreement(self):
+        self.muter["replacement"] = "true"
+        with self.assertRaisesRegex(ValueError, "different edits"):
+            self.record(0, self.row)
+        with self.assertRaisesRegex(ValueError, "mutation ID"):
+            self.record(0, dict(self.row, id="unknown"))
+
+    def test_ternary_compares_the_result_and_keeps_literal_spaces(self):
+        line = 'a ? "x" : "y  z"'
+        other = 'a ? "y  z" : "x"'
+        self.report["files"]["a.swift"]["source"] = "\n\n// muter:disable next-line X\n\n\n" + line
+        self.muter.update(mutatorName="SwapTernary", replacement=other, status="Killed",
+                          location={"start": {"line": 6, "column": 1}, "end": {"line": 6, "column": len(line) + 1}})
+        row = dict(self.row, mutator="SwapTernary", replacement='"y z" : "x"',
+                   id=f'a.swift:5:5-5:{len(line)+1}:SwapTernary:{other[4:]}',
+                   span={"start": [5, 5], "end": [5, len(line)+1]})
+        self.assertEqual(self.record(0, row)["same"], 0)
+        dispute, = self.disputes.values()
+        self.assertEqual(dispute["row"]["replacement"], other[4:])
+        self.assertEqual(dispute["row"]["original"], line[4:])
+
+    def test_unicode_columns_count_code_units(self):
+        text = '"🌱" == a'
+        source = Source(text.encode())
+        start, end = source.span({"start": [1, 6], "end": [1, 8]})
+        self.assertEqual(source.data[start:end], b"==")
+        self.assertEqual(source.column(1, 6), 8)
+        with self.assertRaises(ValueError):
+            source.column(1, 90)
+
+    def test_compare_plain_xctest_and_swift_testing_totals_separately(self):
+        plain = dict(label="hand-plain", code=0, xctest=2, testing=3)
+        timed = dict(plain, label="supercov-mutants-1")
+        verify_tests([dict(timed, code=1, testing=1), timed, plain])
+        with self.assertRaisesRegex(ValueError, "expected"):
+            verify_tests([dict(timed, testing=2, xctest=3), plain])
+        with self.assertRaisesRegex(ValueError, "no test totals"):
+            verify_tests([timed, dict(label="hand-plain", code=0)])
+
+        with self.assertRaisesRegex(ValueError, "hand-1-test-0"):
+            verify_tests([timed, plain, dict(plain, label="hand-1-test-0", xctest=1)])
+        verify_tests([timed, plain, dict(plain, label="hand-1-test-0", xctest=1, code=1)])

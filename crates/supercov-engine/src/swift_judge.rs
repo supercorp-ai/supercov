@@ -18,7 +18,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -246,6 +246,8 @@ pub(crate) struct Trial<'a> {
     whole: Duration,
     sound: bool,
     pub(crate) memory: u64,
+    shared: u64,
+    room: RwLock<()>,
     /// Whether each set of tests passes by itself.
     proved: Mutex<HashMap<Start, Arc<OnceLock<bool>>>>,
     /// What fails now and then with no mutant on, by the line that says so.
@@ -366,7 +368,7 @@ fn run(
             results.record(id, &verdict("error", Some(why.into())));
         });
     let environment = environment_of_tests(&built.toolchain);
-    let workers = workers();
+    let (workers, usual) = workers();
     let trial = Trial {
         bundles: bundles_of(&built),
         directory: built.from.join(&built.launch.package),
@@ -377,7 +379,9 @@ fn run(
         factor: plan.timeout_factor,
         whole,
         sound: ended.success(),
-        memory: memory_of_one(workers),
+        memory: memory_of_one(usual),
+        shared: memory_of_one(workers),
+        room: RwLock::new(()),
         proved: Mutex::default(),
         noise: Mutex::default(),
         turn: Mutex::default(),
@@ -452,15 +456,30 @@ fn tests_of(recorded: &Recorded, plan: &Plan) -> (Vec<Test>, HashMap<usize, usiz
     (tests, places)
 }
 
-/// How many mutants are run at once: `SUPERCOV_STRONG_WORKERS`, or half the
-/// machine's processors, for most test processes keep more than one busy.
-fn workers() -> usize {
+/// Small Linux runners often have two test processes waiting for their
+/// timeouts at once. Give the other mutants a turn on the remaining cores.
+/// On larger machines a test process can keep several processors busy.
+fn default_workers(processors: usize, linux: bool) -> (usize, usize) {
+    let half = (processors / 2).max(1);
+    if linux && processors >= 4 {
+        (half.max(4), half)
+    } else {
+        (half, half)
+    }
+}
+
+/// How many mutants run at once and how many ordinarily share the memory.
+/// An explicit setting always wins.
+fn workers() -> (usize, usize) {
     let asked = std::env::var("SUPERCOV_STRONG_WORKERS").ok();
     let asked = asked.and_then(|asked| asked.parse::<usize>().ok());
-    asked.filter(|workers| *workers > 0).unwrap_or_else(|| {
-        let processors = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
-        (processors / 2).max(1)
-    })
+    asked
+        .filter(|workers| *workers > 0)
+        .map(|n| (n, n))
+        .unwrap_or_else(|| {
+            let processors = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+            default_workers(processors, cfg!(target_os = "linux"))
+        })
 }
 
 /// How much memory one test process may take before it is taken for one that
@@ -981,16 +1000,18 @@ impl Trial<'_> {
         if self.built.launch.project.is_some() {
             return self.one_hosted(start, mutant);
         }
-        let mut command = Command::new(&start.program);
-        command
-            .args(&start.arguments)
-            .current_dir(&self.directory)
-            .env_clear()
-            .envs(self.environment.iter().map(|(name, value)| (name, value)))
-            .env(MUTANT_VARIABLE, mutant.to_string());
-        self.starts.fetch_add(1, Ordering::Relaxed);
         let limit = limit(self.factor, self.took(&start.tests));
-        let (ended, ran) = watched(&mut command, limit, self.memory, true);
+        let (ended, ran) = with_room(&self.room, self.shared, self.memory, |memory| {
+            let mut command = Command::new(&start.program);
+            command
+                .args(&start.arguments)
+                .current_dir(&self.directory)
+                .env_clear()
+                .envs(self.environment.iter().map(|(name, value)| (name, value)))
+                .env(MUTANT_VARIABLE, mutant.to_string());
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            observed(&mut command, limit, memory, true)
+        });
         match ended {
             Ended::Passed if ran < start.tests.len() => Ended::Short,
             ended => ended,
@@ -1167,7 +1188,46 @@ pub(crate) fn watched(
     memory: u64,
     stops: bool,
 ) -> (Ended, usize) {
-    let failed = |line: String| (Ended::Failed(line, None), 0);
+    observed(command, limit, memory, stops).unwrap_or_else(|| out_of_memory(memory))
+}
+
+fn out_of_memory(memory: u64) -> (Ended, usize) {
+    (
+        Ended::Late(format!("no end at {} MB of memory", memory >> 20)),
+        0,
+    )
+}
+
+/// Extra workers share the same total memory. A test that reaches the smaller
+/// share gets another start, alone and with the ordinary allowance, before
+/// its answer counts. Time spent waiting here is outside the test's clock.
+fn with_room(
+    room: &RwLock<()>,
+    shared: u64,
+    ordinary: u64,
+    mut run: impl FnMut(u64) -> Option<(Ended, usize)>,
+) -> (Ended, usize) {
+    if shared < ordinary {
+        {
+            let _together = room.read().expect("no thread panics");
+            if let Some(answer) = run(shared) {
+                return answer;
+            }
+        }
+        let _alone = room.write().expect("no thread panics");
+        return run(ordinary).unwrap_or_else(|| out_of_memory(ordinary));
+    }
+    run(ordinary).unwrap_or_else(|| out_of_memory(ordinary))
+}
+
+/// None means the process exceeded its share of memory.
+fn observed(
+    command: &mut Command,
+    limit: Duration,
+    memory: u64,
+    stops: bool,
+) -> Option<(Ended, usize)> {
+    let failed = |line: String| Some((Ended::Failed(line, None), 0));
     let pipe = std::io::pipe();
     let pipe = pipe.and_then(|(read, write)| write.try_clone().map(|other| (read, write, other)));
     process_group(command);
@@ -1226,6 +1286,7 @@ pub(crate) fn watched(
         }
     });
     let mut late = None;
+    let mut exceeded = false;
     let status = loop {
         match told.recv_timeout(LOOK) {
             Ok(()) => break None,
@@ -1239,7 +1300,8 @@ pub(crate) fn watched(
         if started.elapsed() > limit {
             late = Some(format!("no end after {:.0} s", limit.as_secs_f64()));
         } else if memory_of(child.id()).is_some_and(|has| has > memory) {
-            late = Some(format!("no end at {} MB of memory", memory >> 20));
+            exceeded = true;
+            break None;
         }
         if late.is_some() {
             break None;
@@ -1264,6 +1326,7 @@ pub(crate) fn watched(
     let heard = std::mem::take(&mut *heard.lock().expect("no thread panics"));
     let ended = match (heard.failure, late, status) {
         (Some((line, running)), ..) => Ended::Failed(line, running),
+        (None, _, _) if exceeded => return None,
         (None, Some(why), _) => Ended::Late(why),
         (None, None, Some(status)) if status.success() => Ended::Passed,
         (None, None, status) => {
@@ -1272,12 +1335,54 @@ pub(crate) fn watched(
             Ended::Failed(how.join(": "), heard.running)
         }
     };
-    (ended, heard.ran)
+    Some((ended, heard.ran))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_linux_workers_leave_room_for_other_mutants_during_timeouts() {
+        for (cpus, linux, other) in [
+            (1, 1, 1),
+            (2, 1, 1),
+            (3, 1, 1),
+            (4, 4, 2),
+            (6, 4, 3),
+            (8, 4, 4),
+            (16, 8, 8),
+        ] {
+            assert_eq!(default_workers(cpus, true), (linux, other));
+            assert_eq!(default_workers(cpus, false), (other, other));
+        }
+    }
+
+    #[test]
+    fn extra_workers_do_not_lower_the_limit_for_a_verdict() {
+        let room = RwLock::new(());
+        let passed = (Ended::Passed, 1);
+        let mut tried = Vec::new();
+        let answer = with_room(&room, 3, 5, |limit| {
+            tried.push(limit);
+            assert!(room.try_write().is_err());
+            if limit == 3 {
+                None
+            } else {
+                assert!(room.try_read().is_err());
+                Some(passed.clone())
+            }
+        });
+        assert_eq!(tried, [3, 5]);
+        assert_eq!(answer, passed);
+        let once = with_room(&room, 3, 5, |limit| {
+            assert_eq!(limit, 3);
+            Some(passed.clone())
+        });
+        assert_eq!(once, passed);
+        assert_eq!(with_room(&room, 3, 5, |_| None), out_of_memory(5));
+        assert_eq!(with_room(&room, 3, 3, |_| None), out_of_memory(3));
+    }
 
     #[test]
     fn a_program_of_tests_is_known_by_its_name() {
