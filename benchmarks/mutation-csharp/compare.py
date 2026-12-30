@@ -11,37 +11,12 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 
-STRYKER = "5.2.0"
-FOUND = {"killed", "timeout", "Killed", "Timeout"}
-NOT_FOUND = {"survived", "no-coverage", "not-reached", "not-infected", "Survived", "NoCoverage"}
-# Stryker.NET's names, by how they begin, as Supercov has them.
-OPERATORS = [
-    ("Arithmetic", "ArithmeticOperator"),
-    ("Array init", "ArrayDeclaration"),
-    ("Collection init", "ArrayDeclaration"),
-    ("BitwiseNot", "UnaryOperator"),
-    ("Bitwise", "BitwiseOperator"),
-    ("Block", "BlockStatement"),
-    ("Boolean", "BooleanLiteral"),
-    ("LogicalNot", "BooleanLiteral"),
-    ("Conditional", "ConditionalExpression"),
-    ("Negate", "ConditionalExpression"),
-    ("Equality", "EqualityOperator"),
-    ("Linq", "MethodExpression"),
-    ("Logical", "LogicalOperator"),
-    ("Null coal", "CoalesceOperator"),
-    ("Object init", "ObjectLiteral"),
-    ("Remove checked", "CheckedExpression"),
-    ("Statement", "Statement"),
-    ("String", "StringLiteral"),
-    ("Unary", "UnaryOperator"),
-    ("Post", "UpdateOperator"),
-    ("Pre", "UpdateOperator"),
-]
+from verdicts import FOUND, compare, verdicts
 
+STRYKER = "5.2.0"
 supercov, name, out = str(Path(sys.argv[1]).resolve()), sys.argv[2], Path(sys.argv[3]).resolve()
 project = json.loads((Path(__file__).parent / "projects.json").read_text())[name]
 work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "mutation-csharp" / name
@@ -69,28 +44,37 @@ def timed(label, command, at, **env):
     code = subprocess.run(command, cwd=at, env={**os.environ, **env}).returncode
     seconds = round(time.monotonic() - begun, 1)
     print(f"{name}: {label}: {seconds} s, exit {code}", flush=True)
+    with (out / "times.jsonl").open("a") as log:
+        print(json.dumps({"command": label, "seconds": seconds, "exit": code}), file=log)
+    if code:
+        sys.exit(f"{name}: {label} failed, no speed comparison")
     return seconds
 
 
 target = ["--project", project["test"]] if project["platform"] == "mtp" else [project["test"]]
 test = ["dotnet", "test", *target, "-f", project["framework"]]
+# Pass the same selection to Supercov, Stryker and the independent replay.
+selection = project.get("filter")
+if selection:
+    test.extend(["--filter", selection])
 
 
 def with_supercov():
     at = clone("supercov")
     leave_out(at)
     seconds = []
-    for _ in ("first", "again"):
+    rounds = []
+    for suffix in ("-first", ""):
         measured = timed("Supercov measures", [supercov, "--", *test], at, SUPERCOV_MUTANTS="1")
         tried = timed("Supercov tries its mutants", [supercov, "runs", "latest", "mutants", "test"], at)
         seconds.append(round(measured + tried, 1))
-    listed = subprocess.run(
-        [supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at, stdout=subprocess.PIPE, check=True
-    ).stdout
-    (out / "supercov.jsonl").write_bytes(listed)
-    # The pass's verdict, or what the run's coverage decided before it.
-    mutants = map(json.loads, listed.splitlines())
-    return seconds, [(mutant["id"], (mutant.get("strong") or mutant)["status"]) for mutant in mutants]
+        listed = subprocess.run(
+            [supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at, stdout=subprocess.PIPE, check=True
+        ).stdout
+        (out / f"supercov{suffix}.jsonl").write_bytes(listed)
+        rounds.append(verdicts(listed))
+    first, again = rounds
+    return seconds, first, again
 
 
 def annotate(at):
@@ -114,7 +98,9 @@ def with_stryker():
         str(tools / "dotnet-stryker"),
         *("--project", Path(project["source"]).name, "--target-framework", project["framework"]),
         *("-r", "json", "--output", str(out / "stryker"), "--test-runner", settings["runner"]),
-        *("--concurrency", str(settings["concurrency"]), *settings["options"]),
+        *(["--concurrency", str(settings["concurrency"])] if "concurrency" in settings else []),
+        *(["--test-case-filter", selection] if selection else []),
+        *settings["options"],
     ]
     seconds = timed("Stryker.NET", command, (at / project["test"]).parent, **settings["environment"])
     report = json.loads(next((out / "stryker").rglob("mutation-report.json")).read_text())
@@ -129,49 +115,13 @@ def with_stryker():
     return seconds, rows
 
 
-def operator(theirs):
-    if "AssignmentExpression to" in theirs:
-        return "AssignmentOperator"
-    return next((ours for begins, ours in OPERATORS if theirs.startswith(begins)), theirs)
-
-
-def is_same(ours, theirs):
-    """Whether two mutants of one place and operator are one: `ours` is a
-    replacement's short name, `theirs` a mutator and the code it puts there."""
-    mutator, code = theirs
-    if mutator.startswith("Conditional ("):
-        return f"({ours})" in mutator
-    if mutator.startswith("Negate"):
-        return ours == "negated"
-    return f" {ours} " in code
-
-
-def joined(ours, theirs):
-    there = defaultdict(list)
-    for place, mutator, code, status in theirs:
-        if status != "Ignored":
-            there[(place, operator(mutator))].append((mutator, code, status))
-    here = defaultdict(list)
-    for id, status in ours:
-        found = re.fullmatch(r"(.*?):(\d+):(\d+)-(\d+):(\d+):([^:]*):(.*)", id, re.S)
-        file, *place, kind, new = found.groups()
-        kind = "Statement" if kind in ("CallExpression", "JumpStatement") else kind
-        here[((file, *map(int, place)), kind)].append((new, status))
-    for key, mutants in here.items():
-        others = there.get(key, [])
-        for new, status in mutants:
-            is_alone = len(mutants) == len(others) == 1
-            pairs = others if is_alone else [other for other in others if is_same(new, other[:2])]
-            if len(pairs) == 1:
-                yield key, new, status, pairs[0]
-
-
 def by_hand(disagreements):
     at = clone("by-hand")
     leave_out(at)
     if subprocess.run(test, cwd=at, stdout=subprocess.DEVNULL).returncode:
         sys.exit(f"{name}: its tests fail as they are")
-    for (place, kind), _, ours, (_, code, theirs) in disagreements:
+    for ((place, kind), _, (_, code, theirs)), rounds in disagreements.items():
+        ours = next(iter(rounds.values()))
         file, line, column, end_line, end_column = place
         path = at / file
         own = path.read_bytes()
@@ -185,22 +135,26 @@ def by_hand(disagreements):
         truth = "does not compile" if broken else "killed" if ran.returncode else "survived"
         print(f"{name}: by hand {truth}, Supercov {ours}, Stryker.NET {theirs}: {file}:{line}:{column} {kind}", flush=True)
         is_ours = truth == ("killed" if ours in FOUND else "survived")
-        yield {"place": place, "operator": kind, "byHand": truth, "isSupercovs": is_ours, "supercov": ours, "stryker": theirs}
+        yield {"place": place, "operator": kind, "byHand": truth, "isSupercovs": is_ours, "supercov": ours, "stryker": theirs,
+               "disagreedIn": rounds}
 
 
-times, ours = with_supercov()
+times, ours, again = with_supercov()
 stryker_time, theirs = with_stryker()
 # Room for the last clone, on a runner's small disk.
 shutil.rmtree(work / "stryker")
-pairs = [pair for pair in joined(ours, theirs) if {pair[2], pair[3][2]} <= FOUND | NOT_FOUND]
-differ = [pair for pair in pairs if (pair[2] in FOUND) != (pair[3][2] in FOUND)]
+(first, repeated), differ = compare(ours, again, theirs)
 summary = {
     "project": name,
+    "filter": selection,
+    "changedOnRepeat": [
+        {"id": key, "first": status, "again": again[key]} for key, status in ours.items() if status != again[key]
+    ],
     "seconds": {"supercov": times, "stryker": stryker_time},
-    "supercov": Counter(status for _, status in ours),
+    "supercov": Counter(ours.values()),
     "stryker": Counter(row[3] for row in theirs),
-    "judgedByBoth": len(pairs),
-    "same": len(pairs) - len(differ),
+    **first,
+    "repeat": repeated,
     "byHand": list(by_hand(differ)) if differ else [],
 }
 (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

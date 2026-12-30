@@ -1491,34 +1491,46 @@ that survives there runs them all.
 
 ### C#, against Stryker.NET 5.2.0
 
-On GitHub's `ubuntu-24.04` runners (4 CPUs, .NET 10), 2026-12-27, both tools
-one after the other on one machine, Stryker.NET with as many tests at once as
-it was fastest with. Supercov's time is its measured run and the pass, builds
-included, the first time and then again
-(`.github/workflows/mutation-csharp.yml`):
+Each project ran on one GitHub `ubuntu-24.04` runner with four CPUs. We used
+.NET 10 on 27 and 30 December 2026. Supercov's times include the measured
+test run, builds and mutation testing. The last column divides Stryker.NET's
+time by Supercov's first time.
 
 | Project | Mutants | Joined | The same | Stryker.NET | Supercov, first / again | |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GuardClauses (xUnit) | 284 | 271 | 271 | 63.9 s | 16.5 / 9.1 s | 3.9x |
+| GuardClauses (xUnit) | 284 | 271 | 271 | 62.5 s | 17.1 / 8.9 s | 3.7x |
 | MoreLINQ (NUnit) | 2,424 | 2,171 | 2,155 | 238.8 s | 88.4 / 69.5 s | 2.7x |
 | FluentValidation (xUnit) | 4,871 | 4,605 | 4,598 | 2,468.6 s | 141.8 / 132.5 s | 17.4x |
 | Polly.Core (xUnit) | 1,051 | 937 | 937 | 851.4 s | 178.4 / 180.3 s | 4.8x |
-| Serilog (xUnit) | 2,358 | 2,175 | 2,057 | 620.4 s | 269.3 / 275.2 s | 2.3x |
+| Serilog (xUnit) | 2,358 | 2,175 | 2,169 | 820.8 s | 343.5 / 271.0 s | 2.4x |
 
-The last column is how many times as long Stryker.NET took as Supercov did the
-first time. Joined are the mutants that both tools gave a verdict on, so none
-that one of them could not compile.
+Joined counts changes with a verdict from both tools. In the
+[27 December run](https://github.com/supercorp-ai/supercov/actions/runs/52058635130),
+MoreLINQ and FluentValidation account for 23 disagreements. Applying each
+change to the source and running the tests gave Supercov's result in 20
+cases. Three changes failed to compile. The earlier workflow saved only
+Supercov's second set of verdicts.
 
-Each of the 141 that differ was written into the source, and the project's own
-tests run on it: 137 times they gave Supercov's verdict, and four do not
-compile when written out. Serilog's are killed for Stryker.NET by a test that
-compares compiled code, which any mutant's switch changes. MoreLINQ's are
-seven that Stryker.NET gave up waiting for and the tests pass with, and nine in
-a file that the test project compiles into itself, as five of
-FluentValidation's are.
+We dropped two results from that run. On Serilog two tests failed before
+Supercov tried any changes. On GuardClauses only Stryker.NET skipped
+`ReturnsExpectedValueWhenGivenValidSqlDateTime`. The
+[rerun](https://github.com/supercorp-ai/supercov/actions/runs/52771919314)
+used the same filter for both tools. All 271 shared verdicts matched on
+both runs of Supercov.
 
-Where the tests of a web application cannot be set up twice in one process,
-Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
+For Serilog both tools now skip `ILoggerDefaultMethodsShouldBeInSyncWithLogger`,
+which compares compiled code that instrumentation changes. Both rounds
+disagreed on the same six changes. Replaying them individually with plain
+tests gave five survivors, as Supercov reported. At `BatchingSink.cs` line
+287 Stryker.NET caught the change from `completed == timeout` to
+`completed != timeout`. Supercov reported it survived both times. On a
+[separate replay](https://github.com/supercorp-ai/supercov/actions/runs/52779784505)
+all eight unmodified runs passed 780 tests. With the change, the same
+batching test failed six times and passed twice. We count this as a
+disagreement. Four other results switched between a timeout and a test
+failure. Both count as detected.
+
+The workflow now saves both reports and rejects failed commands.
 
 ### C and C++, against Mull 0.40.0
 
@@ -1581,46 +1593,48 @@ passes over some that the tests reach.
 
 ### Swift, against Muter 17
 
-On GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift 6.4.4, 2026-12-27, the
-tools taking turns on one machine for each package. A time is the median of
-three from a checkout to the last verdict, builds included
-(`.github/workflows/mutation-swift.yml`). Muter is its main branch at
-`c2125526`, because release 17 does not build on Linux:
+On GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift 6.4.4, the tools
+took turns on one machine per package. Times are medians of three timed
+runs from checkout to last verdict, including builds. We used Muter at
+`c2125526` because release 17 does not build on Linux.
 
-| Package | Mutants: Muter / Supercov | Joined | The same | Muter | Supercov |
+| Package | Mutants, Muter / Supercov | Joined | Same verdict in rounds 1 / 2 / 3 | Muter | Supercov |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| swift-log | 58 / 215 | 56 | 56 | 89.2 s | 93.6 s |
-| swift-argument-parser | 221 / 384 | 219 | 219 | 1,049.0 s | 233.3 s |
-| Vapor's utilities | 98 / 265 | 97 | 92 | 1,173.9 s | 901.9 s |
-| swift-algorithms | 16 / 922 | 12 | 12 | 74.3 s | 307.8 s |
-| swift-collections' deques | 95 / 1,237 | 18 | 18 | 657.2 s | 1,149.6 s |
+| swift-log | 58 / 215 | 56 | 56 / 56 / 56 | 76.8 s | 81.3 s |
+| swift-argument-parser | 221 / 384 | 219 | 218 / 219 / 218 | 1,049.0 s | 233.3 s |
+| Vapor's utilities | 98 / 265 | 97 | 92 / 92 / 89 | 1,173.9 s | 901.9 s |
+| swift-algorithms | 16 / 922 | 12 | 12 / 12 / 12 | 74.3 s | 307.8 s |
+| swift-collections' deques | 95 / 1,237 | 18 | 18 / 18 / 18 | 657.2 s | 1,149.6 s |
 
-Read the times beside the number of mutants. Muter writes all of its mutants
-into the source, and what the compiler refuses stops its build. So that it
-could run at all, those were turned off for it first, and no time counts that:
-77 in Vapor, 817 in swift-algorithms and 979 in swift-collections. Supercov
-leaves out only what is refused, by itself. Supercov takes 4.5x less on
-swift-argument-parser and 1.3x less on Vapor, about as long on swift-log, and
-longer in all on the two where Muter runs few. For each mutant it takes less on
-all five.
+Muter compiles all its changes together. To get a build we first disabled
+77 changes in Vapor, 817 in swift-algorithms and 979 in swift-collections.
+Muter's time excludes this preparation. Supercov handles compiler refusals
+itself. In swift-collections an `#if` excludes 77 of Muter's 95 changes from
+the build. Muter counted them as survivors. Supercov left them out.
 
-Joined are the mutants that both gave a verdict on, a time limit counted as
-killed. Of Muter's 95 in swift-collections, 77 are in code that an `#if` keeps
-out of the build. Muter says that they survived; Supercov does not list them.
+The [package runs](https://github.com/supercorp-ai/supercov/actions/runs/52136183779)
+and [Vapor runs](https://github.com/supercorp-ai/supercov/actions/runs/52140802212)
+on 27 December originally compared Muter's first run with Supercov's warm-up.
+The table now compares the timed runs in pairs and uses the
+[30 December rerun of swift-log](https://github.com/supercorp-ai/supercov/actions/runs/52774865412).
+A timeout counts as killed.
+For each shared change we checked that the two edits produced identical
+source, including spaces in strings and line breaks. A run that crashed
+before producing verdicts was repeated and excluded from the times.
 
-They differ on five, all in Vapor: killed for Muter, survived for Supercov.
-With only that change in the source, `swift test` passed three times of three
-for each of them. Vapor's tests crash now and then with no mutant at all, in
-three of nine plain runs. Supercov runs a test that failed again, and without
-the mutant, before it says killed. Of Muter's 98 verdicts there, 10 were not
-the same in its three runs; of Supercov's 265, 3 were not the same in four. A
-run that such a crash left with nothing to judge by was made again, for either
-tool, and is not in the times.
+In swift-argument-parser the tools disagreed twice on the same change,
+reversing their verdicts in the third round. Replacing `<` with `<=` at
+`SplitArguments.swift` line 547 and running
+[`swift test` three times](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
+gave one index error and two passes. The unmodified suite passed.
 
-A verdict can also differ from run to run where a test hangs on the order of a `Set`
-or a `Dictionary`, which Swift makes anew for each process. It did for one
-mutant in swift-log and one in swift-argument-parser: each was killed in three
-of Supercov's four runs.
+On Vapor the tools disagreed on 13 distinct changes. We
+[applied each one separately](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
+and ran all 584 tests three times. Twelve changes passed every time, as
+Supercov reported. Replacing `..<` with `...` on line 186 of `FileIO.swift`
+made the byte-range test fail in all three runs. Muter caught this change
+in all three rounds. Supercov caught it twice and **missed it in round
+three**. Supercov recorded 29 selected tests in each round.
 
 ## Cost, and turning it off
 
