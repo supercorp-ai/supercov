@@ -584,11 +584,13 @@ const projects = {
   },
   'ruby-i18n': {
     edit: 'lib/i18n/utils.rb',
-    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
+    // Seed 50 runs the custom interpolation test first. It mutates the
+    // patterns array, which an earlier test can leave in use as a hash key.
+    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=50',
     nativeSetup: simplecov,
     repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.15.2',
     setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
-    test: 'bundle exec rake test TESTOPTS=--seed=1',
+    test: 'bundle exec rake test TESTOPTS=--seed=50',
   },
   'ruby-money': {
     edit: 'lib/money/currency/loader.rb',
