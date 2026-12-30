@@ -118,19 +118,24 @@ case $command in
           [ "$round" = 1 ] && [ "$mode" = probes-edited ] && continue
           find "$dir/.supercov" -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} + 2>/dev/null || true
           [ "$mode" = probes-edited ] && printf '\n// edited %s\n' "$round" >> "$dir/$edited"
+          log="$out/$round-$mode.log"
           start=$(clock)
           if [ "$mode" != plain ]; then
-            (cd "$dir" && SUPERCOV_MUTANTS=1 "$binary" -- go test ./... > /dev/null 2>&1)
+            (cd "$dir" && SUPERCOV_MUTANTS=1 "$binary" -- go test ./... > "$log" 2>&1)
           else
-            (cd "$dir" && "$binary" -- go test ./... > /dev/null 2>&1)
+            (cd "$dir" && "$binary" -- go test ./... > "$log" 2>&1)
           fi
           end=$(clock)
-          plan=$(cd "$dir" && "$binary" runs latest mutants test --plan --json 2>/dev/null || echo '{}')
-          weak=$(cd "$dir" && "$binary" runs latest mutants --json --limit 0 2>/dev/null || echo '{}')
-          echo "{\"round\": $round, \"mode\": \"$mode\", \"seconds\": $(python3 -c "print($end - $start)"), \"plan\": $(echo "$plan" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("summary", d.get("data", {}).get("summary"))))'), \"weak\": $(echo "$weak" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps((d.get("data") or {}).get("summary")))')}"
+          plan=$(cd "$dir" && "$binary" runs latest mutants test --plan --json 2>> "$log" | jq -ec '.summary // .data.summary')
+          weak=$(cd "$dir" && "$binary" runs latest mutants --json --limit 1 2>> "$log" | jq -ec '.data.summary')
+          # A failed query must not disappear inside a successful echo.
+          jq -enc --arg mode "$mode" --argjson round "$round" --argjson seconds "$(python3 -c "print($end - $start)")" \
+            --argjson plan "$plan" --argjson weak "$weak" '
+              {round: $round, mode: $mode, seconds: $seconds, plan: $plan, weak: $weak}
+              | if .plan.mutants > 0 and .plan.mutants == .weak.mutants and .plan.tests > 0 then . else error("missing or inconsistent mutation results") end'
         done
         start=$(clock)
-        (cd "$dir" && go test -count=1 ./... > /dev/null 2>&1)
+        (cd "$dir" && go test -count=1 ./... > "$out/$round-go-test.log" 2>&1)
         echo "{\"round\": $round, \"mode\": \"go test\", \"seconds\": $(python3 -c "print($(clock) - $start)")}"
       done
     } > "$out/probes.jsonl"
