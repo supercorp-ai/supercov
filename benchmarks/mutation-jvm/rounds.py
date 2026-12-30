@@ -1,12 +1,42 @@
 """Validate the evidence of each timed JVM round before accepting its times."""
 import json
 import sys
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
 
+def pit_verdicts(path):
+    # A bytecode offset is local to a method and its overload. Different
+    # mutators can change the same instruction. Ignore XML report order.
+    verdicts = {}
+    for item in ET.parse(path).getroot().findall("mutation"):
+        method = [item.findtext(key) for key in
+                  ("mutatedClass", "mutatedMethod", "methodDescription", "mutator")]
+        indexes = sorted(int(node.text) for node in item.findall("indexes/index"))
+        status = item.get("status")
+        if not (all(method) and indexes and status):
+            raise ValueError(f"{path}: missing PIT identity or status")
+        key = " ".join(method + [",".join(map(str, indexes))])
+        if key in verdicts:
+            raise ValueError(f"{path}: duplicate PIT mutant {key}")
+        verdicts[key] = status
+    return verdicts
+
+
+def changes(answers):
+    changed = {}
+    if answers:
+        for key in answers[0]:
+            statuses = [answer[key] for answer in answers]
+            if len(set(statuses)) > 1:
+                changed[key] = statuses
+    return changed
+
+
 def check(directory, project, count, pit):
     times, rounds, answers = [], [], []
+    pit_answers = []
     seen = set()
     for number in range(1, count + 1):
         pair = directory / "rounds" / str(number)
@@ -51,7 +81,13 @@ def check(directory, project, count, pit):
                     and matched + joined["onlySupercov"]["total"] == len(statuses)
                     and joined["agree"] + disputes["total"] + sum(joined["notCompared"].values()) == matched,
                     "inconsistent PIT comparison")
-            row.update(matched=matched, agree=joined["agree"], violations=disputes["total"])
+            # The full report includes synthetic code that may have no
+            # source location to compare. Count its verdicts as well.
+            verdicts = pit_verdicts(pair / "pit.xml")
+            require(len(verdicts) >= joined["pit"], "incomplete PIT report")
+            require(not pit_answers or verdicts.keys() == pit_answers[0].keys(), "PIT mutation set changed")
+            pit_answers.append(verdicts)
+            row.update(pitReported=len(verdicts), matched=matched, agree=joined["agree"], violations=disputes["total"])
             theirs = read("pit")
             require(theirs["ms"] > 0 and theirs["threads"] == ours["threads"], "invalid PIT time or parallelism")
         for tool in (["pit", "supercov"] if pit else ["supercov"]):
@@ -61,12 +97,7 @@ def check(directory, project, count, pit):
         rounds.append(row)
     if not answers:
         raise ValueError("no rounds")
-    changed = {}
-    for key in answers[0]:
-        statuses = [answer[key] for answer in answers]
-        if len(set(statuses)) > 1:
-            changed[key] = statuses
-    return {"rounds": rounds, "changed": changed}, times
+    return {"rounds": rounds, "changed": changes(answers), "pitChanged": changes(pit_answers)}, times
 
 
 if __name__ == "__main__":

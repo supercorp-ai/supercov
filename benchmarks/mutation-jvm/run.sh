@@ -295,7 +295,9 @@ texts = [p.read_text() for p in reports]
 if texts:
     head = re.match(r".*?<mutations[^>]*>", texts[0], re.S).group(0)
     inner = [re.search(r"<mutations[^>]*>(.*)</mutations>", t, re.S) for t in texts]
-    pathlib.Path("pit-all.xml").write_text(head + "".join(m.group(1) for m in inner if m) + "</mutations>\n")
+    if not all(inner):
+        raise SystemExit("incomplete PIT report for a Maven module")
+    pathlib.Path("pit-all.xml").write_text(head + "".join(m.group(1) for m in inner) + "</mutations>\n")
     print("pit-all.xml")
 PY
   else

@@ -33,8 +33,32 @@ class Rounds(unittest.TestCase):
                 "supercov-strong": dict(run=run, summary=summary),
                 "strong-mutation": dict(run=run, mutants={"edit": {"status": status}}),
             }
+            (pair / "pit.xml").write_text(
+                '<mutations><mutation status="KILLED"><mutatedClass>A</mutatedClass>'
+                '<mutatedMethod>f</mutatedMethod><methodDescription>()V</methodDescription>'
+                '<mutator>B</mutator><indexes><index>1</index></indexes></mutation></mutations>')
             for name, value in records.items():
                 (pair / (name + ".json")).write_text(json.dumps(value))
+
+    def test_reports_pit_changes_separately(self):
+        path = self.root / "rounds/1/pit.xml"
+        path.write_text(path.read_text().replace("KILLED", "TIMED_OUT"))
+        report, _ = check(self.root, "sample", 2, True)
+        self.assertEqual(report["pitChanged"], {"A f ()V B 1": ["TIMED_OUT", "KILLED"]})
+        self.assertEqual(report["changed"], {"edit": ["survived", "killed"]})
+
+    def test_checks_pit_identity_across_rounds(self):
+        path = self.root / "rounds/2/pit.xml"
+        path.write_text(path.read_text().replace("()V", "(I)V"))
+        with self.assertRaisesRegex(ValueError, "PIT mutation set changed"):
+            check(self.root, "sample", 2, True)
+
+    def test_rejects_duplicate_pit_entry(self):
+        path = self.root / "rounds/1/pit.xml"
+        body = path.read_text()[len("<mutations>"):-len("</mutations>")]
+        path.write_text("<mutations>" + body * 2 + "</mutations>")
+        with self.assertRaisesRegex(ValueError, "duplicate PIT mutant"):
+            check(self.root, "sample", 2, True)
 
     def test_keeps_early_disputes_and_both_verdicts(self):
         report, times = check(self.root, "sample", 2, True)

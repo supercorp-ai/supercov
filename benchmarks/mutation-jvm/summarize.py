@@ -40,8 +40,13 @@ for path in sorted(root.glob("*/*/rounds.json")):
             joined = json.loads((pair / "supercov-pit.json").read_text())
             violations.extend((label, v) for v in joined["soundnessViolations"]["mutants"])
     reports.extend(pair.glob("supercov-*.json"))
-    for edit, statuses in result["changed"].items():
-        details.append((str(path.parent.relative_to(root)), [edit, statuses]))
+    for tool, field in [("Supercov", "changed"), ("PIT", "pitChanged")]:
+        if field in result and (tool != "PIT" or "matched" in result["rounds"][0]):
+            changed = result[field]
+            label = str(path.parent.relative_to(root))
+            details.append((label, {"tool": tool, "changed": len(changed)}))
+            for edit, statuses in changed.items():
+                details.append((label, [tool, edit, statuses]))
 
 for path in reports:
     name = path.name
