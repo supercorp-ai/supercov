@@ -1,0 +1,1 @@
+- Supercov reads the PHP coverage record while copying back files the test command wrote.

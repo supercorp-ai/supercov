@@ -257,29 +257,37 @@ pub fn run_direct_php(
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(()))
             .map_err(|error| error.to_string())?;
         let test_command_ms = elapsed_ms(test_started);
-        let rewritten = project.instrumented.iter().map(|(file, _)| file.into());
-        let outputs = sync_outputs_of(
-            CommandOutputs::Php,
-            &root,
-            &workspace,
-            &before,
-            &rewritten.collect(),
-        )
-        .map_err(|error| error.to_string())?;
+        let exit_code = execution.exit_code;
+        let publication_started = Instant::now();
+        let directory = workspace.join(RUNTIME).join("evidence");
+        // The output walk leaves .supercov alone. Read the PHP record there
+        // while copying what the command wrote back to the project.
+        let (outputs, recorded) = crate::threads::both(
+            || {
+                let rewritten = project.instrumented.iter().map(|(file, _)| file.into());
+                sync_outputs_of(
+                    CommandOutputs::Php,
+                    &root,
+                    &workspace,
+                    &before,
+                    &rewritten.collect(),
+                )
+            },
+            || {
+                if let Some(signal) = execution.interrupted_signal {
+                    return Err(format!(
+                        "the test command was interrupted by {}; no run was published",
+                        signal.name()
+                    ));
+                }
+                read_php_evidence(&directory, &project, &places, exit_code)
+            },
+        );
+        let outputs = outputs.map_err(|error| error.to_string())?;
         for line in describe_command_outputs(&outputs) {
             let _ = writeln!(diagnostics, "{line}");
         }
-        if let Some(signal) = execution.interrupted_signal {
-            return Err(format!(
-                "the test command was interrupted by {}; no run was published",
-                signal.name()
-            ));
-        }
-        let exit_code = execution.exit_code;
-
-        let publication_started = Instant::now();
-        let directory = workspace.join(RUNTIME).join("evidence");
-        let recorded = read_php_evidence(&directory, &project, &places, exit_code)?;
+        let recorded = recorded?;
         if recorded.evidence.tests.is_empty() {
             let command = expanded_command(&root, &request.command);
             return Err(nothing_recorded(&command, exit_code));
