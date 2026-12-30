@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: mutation-php-${{ github.ref }}
@@ -29,36 +30,10 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      projects: ${{ steps.projects.outputs.projects }}
-    steps:
-      - uses: actions/checkout@v6
-      - id: projects
-        run: |
-          echo "projects=$(jq -c .projects benchmarks/mutation-php/jobs.json)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: mutation-php
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov
-          path: target/release/supercov
-          retention-days: 3
-
   project:
-    needs: build
-    name: ${{ matrix.project }}
+    name: Compare both schedules on BigNumber
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.build.outputs.projects) }}
+    timeout-minutes: 195
     steps:
       - uses: actions/checkout@v6
       - uses: shivammathur/setup-php@v2
@@ -73,31 +48,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       # On the runner already, and enabled only where a tool's coverage needs it.
       - run: test -f "$(php -r 'echo ini_get("extension_dir");')/pcov.so"
+      # The release builds of the two revisions in the six-project comparison.
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
+          run-id: 52755466036
           name: supercov
           path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
-      - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" benchmarks/mutation-php/run-job.sh ${{ matrix.project }} out ${{ matrix.rounds }}
+      - run: chmod +x "$RUNNER_TEMP"/bin/{before,supercov}
+      - run: benchmarks/mutation-php/run-job.sh brick-math out
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: always()
         with:
-          name: ${{ matrix.project }}
+          name: brick-math
           path: out
-
-  summary:
-    needs: project
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: results
-      - run: |
-          for summary in results/*/summary.json; do
-            echo "### $(jq -r .project "$summary")"
-            echo '```json'
-            cat "$summary"
-            echo '```'
-          done | tee -a "$GITHUB_STEP_SUMMARY"

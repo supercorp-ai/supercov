@@ -32,6 +32,7 @@ case "$project" in
   diff) repo=sebastianbergmann/diff ref=14223ec as=dev-main ;;
   termwind) repo=nunomaduro/termwind ref=9b85ae4 as=2.x-dev tool=pest ;;
   period) repo=spatie/period ref=395ae5c as=dev-main tool=pest ;;
+  brick-math) repo=brick/math ref=07741d2dadda938a69fb89f21fd8dc187178bb4b as=1.x-dev ;;
   *) echo "unknown project $project" >&2; exit 2 ;;
 esac
 
@@ -49,6 +50,7 @@ case "$project" in
   # Its settings are in an old form that names its sources as a filter.
   termwind) perl -0pi -e 's{<filter>.*</filter>}{<source><include><directory suffix=".php">./src</directory></include></source>}s' phpunit.xml ;;
 esac
+[ "$project" != brick-math ] || export CALCULATOR=Native
 if [ "$tool" = pest ]; then command=(vendor/bin/pest); else command=(vendor/bin/phpunit); fi
 if [ "$project" = php-parser ]; then
   while read -r file; do filter+=(--file "$file"); done < <(find lib -name '*.php' ! -name Php7.php ! -name Php8.php)
@@ -65,6 +67,7 @@ fi
 mkdir "$work/pcov"
 printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$PWD/$source" > "$work/pcov/90.ini"
 with_pcov() { PHP_INI_SCAN_DIR=":$work/pcov" "$@"; }
+export -f with_pcov; export work
 
 git add -A
 git -c user.name=benchmark -c user.email=benchmark@localhost commit -q --allow-empty -m benchmark
@@ -73,7 +76,7 @@ git -c user.name=benchmark -c user.email=benchmark@localhost commit -q --allow-e
 seconds() {
   local tool="$1" round="$2" step="$3" log="$4" from to status=0
   from=$(date +%s.%N)
-  "${@:5}" > "$log" 2>&1 || status=$?
+  timeout 6300 bash -c '"$@"' _ "${@:5}" > "$log" 2>&1 || status=$?
   to=$(date +%s.%N)
   jq -nc --arg tool "$tool" --argjson round "$round" --arg step "$step" --argjson exit "$status" \
     --argjson seconds "$(echo "$to - $from" | bc)" '$ARGS.named' | tee -a "$out/times.jsonl"
@@ -90,7 +93,7 @@ infection() {
     --configuration=infection.json --threads="$jobs" --skip-initial-tests --coverage="$fresh/coverage" \
     --no-progress --no-interaction --logger-github=false --logger-json="$out/infection-$1.json"
   # It ends with 0 or, below a score, with 1: what it writes says that it ran.
-  [ -s "$out/infection-$1.json" ] || { tail -40 "$out/infection-$1.log" >&2; exit 1; }
+  [ -s "$out/infection-$1.json" ] || tail -40 "$out/infection-$1.log" >&2
 }
 
 pest() {
@@ -103,17 +106,22 @@ supercov() {
   [ ! -d .supercov ] || mv .supercov "$work/supercov-before-$1"
   # Its time to measure and its time for the mutants.
   seconds supercov "$1" coverage "$out/supercov-coverage-$1.log" env SUPERCOV_MUTANTS=1 "$SUPERCOV_BIN" -- "${command[@]}" --fail-on-risky --fail-on-warning
-  seconds supercov "$1" mutants "$out/supercov-$1.log" env SUPERCOV_STRONG_JOBS="$jobs" "$SUPERCOV_BIN" runs latest mutants test --json "${filter[@]}"
+  seconds supercov "$1" mutants "$out/supercov-$1.log" env SUPERCOV_STRONG_JOBS="$jobs" "$SUPERCOV_BIN" runs latest mutants test --budget 6000 --json --file src/BigNumber.php
   "$SUPERCOV_BIN" runs latest mutants --format jsonl --output "$work/all-$1.jsonl" > /dev/null
   jq -c --argjson excludes "$excludes" '.file as $file | select(any($excludes[]; . as $each | $file | endswith($each)) | not)' "$work/all-$1.jsonl" > "$out/supercov-$1.jsonl"
 }
 
 : > "$out/times.jsonl"
 { nproc; lscpu | grep 'Model name'; php -v; composer show 2>/dev/null | grep -E '^(phpunit/phpunit|pestphp/pest) '; } > "$out/machine.txt"
-# Once untimed: what an earlier run leaves in caches is there for both.
-with_pcov php "${command[@]}" > "$out/plain.log" 2>&1 || true
-for ((round = 0; round < rounds; round++)); do
-  if ((round % 2)); then supercov "$round"; "$tool" "$round"; else "$tool" "$round"; supercov "$round"; fi
+# One warm-up. Attribute the cost to individual tests and classes.
+php "${command[@]}" --log-junit="$out/junit.xml" > "$out/plain.log" 2>&1
+for version in supercov before; do
+  SUPERCOV_BIN="$RUNNER_TEMP/bin/$version"
+  supercov "$version"
 done
-php "$here/compare.php" "$project" "$tool" "$out" > "$out/summary.json"
-cat "$out/summary.json"
+jq -se 'length == 4 and all(.exit == 0)' "$out/times.jsonl"
+for version in supercov before; do
+  jq -sc 'map(select(.file == "src/BigNumber.php") | [.id, .span, .original, .replacement, .weak, .strong.status]) | sort' "$out/supercov-$version.jsonl" > "$out/$version.json"
+  jq -e 'length == 233 and all(.[5] == "killed" or .[5] == "survived")' "$out/$version.json"
+done
+cmp "$out/before.json" "$out/supercov.json"
