@@ -75,10 +75,15 @@ const editedText = (language, file, text, round) => {
 // SimpleCov around a whole command, with branches.
 const simplecov = '(grep -q simplecov Gemfile || echo \'gem "simplecov", "1.4.0"\' >> Gemfile) && bundle install --quiet && printf \'require "bundler/setup"\\nrequire "simplecov"\\nSimpleCov.start { enable_coverage :branch }\\n\' > .simplecov-start.rb';
 
-// PHPUnit with a coverage extension that is installed and not enabled, so the
-// plain run has none.
-const pcov = (source) => `php -d extension=pcov.so -d pcov.enabled=1 -d pcov.directory=${source} vendor/bin/phpunit --colors=never --coverage-text`;
-const xdebug = 'XDEBUG_MODE=coverage php -d zend_extension=xdebug.so vendor/bin/phpunit --colors=never --coverage-text';
+// PHPUnit starts another PHP for isolated tests. It inherits the scan
+// directory, but not the parent interpreter's -d options. Only the native
+// command and its children should load the coverage extension.
+const phpunit = (settings) => ({
+  nativeSetup: `mkdir -p .coverage-driver && printf '%s\\n' ${settings.join(' ')} > .coverage-driver/coverage.ini`,
+  native: 'PHP_INI_SCAN_DIR="${PHP_INI_SCAN_DIR-}:$PWD/.coverage-driver" php vendor/bin/phpunit --colors=never --coverage-text',
+});
+const pcov = (source) => phpunit(['extension=pcov.so', 'pcov.enabled=1', `pcov.directory=${source}`]);
+const xdebug = phpunit(['zend_extension=xdebug.so', 'xdebug.mode=coverage']);
 
 // A project of CMake, built again and tested by one command, as whoever
 // edits it does. Its own tool is a build with the compiler's coverage on, in
@@ -165,7 +170,7 @@ const swift = (rest) => ({
 
 const psr7 = {
   edit: 'src/Rfc7230.php',
-  native: pcov('src'),
+  ...pcov('src'),
   repo: 'https://github.com/guzzle/psr7', ref: '2.13.9',
   setup: 'COMPOSER_ROOT_VERSION=2.x-dev composer update --no-interaction --no-progress --quiet',
   test: 'vendor/bin/phpunit',
@@ -256,10 +261,10 @@ const projects = {
   },
   // PCOV, and Xdebug on the same project.
   'php-psr7': psr7,
-  'php-psr7-xdebug': { ...psr7, native: xdebug },
+  'php-psr7-xdebug': { ...psr7, ...xdebug },
   'php-parser': {
     edit: 'lib/PhpParser/Internal/TokenPolyfill.php',
-    native: pcov('lib'),
+    ...pcov('lib'),
     repo: 'https://github.com/nikic/PHP-Parser', ref: 'v5.10.0',
     setup: 'COMPOSER_ROOT_VERSION=5.x-dev composer update --no-interaction --no-progress --quiet',
     test: 'vendor/bin/phpunit',
@@ -268,7 +273,7 @@ const projects = {
   // version, which a shallow clone does not say and other packages ask for.
   'php-pennant': {
     edit: 'src/Feature.php',
-    native: pcov('src'),
+    ...pcov('src'),
     repo: 'https://github.com/laravel/pennant', ref: 'v1.28.0',
     setup: 'COMPOSER_ROOT_VERSION=1.x-dev composer update --no-interaction --no-progress --quiet',
     test: 'vendor/bin/phpunit',
@@ -460,7 +465,9 @@ const projects = {
   },
   'js-semver': {
     edit: 'internal/parse-options.js',
-    native: 'npx tap',
+    // The edit adds an uncalled function. Keep tap's coverage report,
+    // without requiring that this new function ran.
+    native: 'npx tap --no-check-coverage',
     repo: 'https://github.com/npm/node-semver', ref: 'v7.6.3',
     setup: 'npm install --no-audit --no-fund',
     // tap measures every run unless it is told not to.
