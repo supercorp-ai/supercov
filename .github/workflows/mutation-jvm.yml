@@ -51,6 +51,7 @@ jobs:
       handchecks: ${{ steps.plan.outputs.handchecks }}
     steps:
       - uses: actions/checkout@v6
+      - run: python3 benchmarks/mutation-jvm/test_rounds.py
       - id: plan
         env:
           PROJECTS: ${{ inputs.projects }}
@@ -147,24 +148,23 @@ jobs:
           # The suite once without Supercov first, for what measuring adds.
           PLAIN: ${{ inputs.plain && '1' || '' }}
         run: |
-          out="out/${{ matrix.project }}/${{ matrix.shard }}"
+          set -euo pipefail
+          project="${{ matrix.project }}"
+          out="out/$project/${{ matrix.shard }}"
           for round in $(seq ${{ matrix.rounds }}); do
+            pair="$out/rounds/$round"
             tools="supercov"
             if [ "${{ matrix.pit }}" = true ]; then
               tools="pit supercov"
-              [ $((round % 2)) = 0 ] && tools="supercov pit"
+              [ $((round % 2)) = 0 ] && tools="supercov pit join"
             fi
             for tool in $tools; do
-              rm -f "$out/$tool.json"
-              timeout 1680 benchmarks/mutation-jvm/run.sh "${{ matrix.project }}" "$tool" "$out" || echo "exit $?"
-              # The time of a run that ended: one that did not wrote none.
-              cat "$out/$tool.json" >> "$out/times.jsonl" || echo "$tool has no time in round $round"
+              timeout 1680 benchmarks/mutation-jvm/run.sh "$project" "$tool" "$pair"
             done
             export WARMED=1
           done
+          python3 benchmarks/mutation-jvm/rounds.py "$out" "$project" "${{ matrix.rounds }}" "${{ matrix.pit }}"
           cat "$out/times.jsonl"
-          tail -15 "$out/supercov-strong.log" || true
-          head -40 "$out/supercov-pit.txt" || true
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -219,7 +219,11 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Join and summarize
-        run: python3 benchmarks/mutation-jvm/summarize.py artifacts | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          JOBS: ${{ needs.plan.outputs.jobs }}
+        run: |
+          set -eo pipefail
+          python3 benchmarks/mutation-jvm/summarize.py artifacts | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
