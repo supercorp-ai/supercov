@@ -721,6 +721,15 @@ public class Driver {
             Supercov.bd(1, 2, 0, Supercov.c(0, 0, true) && Supercov.c(0, 1, true));
             Supercov.exitTest();
         }
+        // One test, two evaluations of the same expression. Finish the
+        // short-circuit in between the operands of the other evaluation.
+        Supercov.enterTest("workers");
+        boolean first = Supercov.c(0, 0, true);
+        Thread other = new Thread(() -> Supercov.bd(1, 2, 0, Supercov.c(0, 0, false)));
+        other.start();
+        other.join();
+        Supercov.bd(1, 2, 0, first && Supercov.c(0, 1, true));
+        Supercov.exitTest();
         Supercov.write(args[0]);
     }
 }
@@ -763,9 +772,12 @@ public class Driver {
         .collect();
     assert_eq!(
         recorded,
-        vec![("first", 1), ("second", 1), ("third", 1)],
+        vec![("first", 1), ("second", 1), ("third", 1), ("workers", 2)],
         "every test that produced the vector should carry it"
     );
+    let workers = &evidence.tests[3].vectors;
+    assert_eq!(workers[0].key, 1, "false && _");
+    assert_eq!(workers[1], evidence.tests[0].vectors[0], "true && true");
     std::fs::remove_dir_all(root).ok();
 }
 
