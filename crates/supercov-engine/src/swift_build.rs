@@ -1136,6 +1136,13 @@ package.targets += [
         let _ = write(&self.place.join(UNDONE), &undone);
     }
 
+    fn can_start_tests(&self, os: &str) -> bool {
+        os == "linux"
+            && self.launch.tests
+            && self.package.built.is_empty()
+            && !self.toolchain.rewriter_directory(self.home).is_dir()
+    }
+
     /// On Linux the test observer imports XCTest. Let SwiftPM compile it
     /// while swiftc builds the rewriter. No project target needs to build
     /// yet. The ordinary build below gets the final slot count and rebuilds
@@ -1156,10 +1163,7 @@ package.targets += [
         // The first run with a Swift has the rewriter to build, which takes
         // longer than all that is asked of the package before it is needed.
         let (toolchain, home) = (self.toolchain, self.home);
-        let start = cfg!(target_os = "linux")
-            && self.launch.tests
-            && self.package.built.is_empty()
-            && !toolchain.rewriter_directory(home).is_dir();
+        let start = self.can_start_tests(std::env::consts::OS);
         let (rewriter, asked) = crate::threads::both(
             || toolchain.rewriter(home),
             || -> Result<(), String> {
@@ -2171,6 +2175,22 @@ mod tests {
             declares: false,
             of: String::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_first_linux_test_build_can_start_the_observer_early() {
+        let mut work = Work::new("observer", "echo '{}'", "");
+        assert!(!work.build(Package::default()).can_start_tests("linux"));
+        work.launch.tests = true;
+        let mut build = work.build(Package::default());
+        assert!(!build.can_start_tests("macos"));
+        assert!(build.can_start_tests("linux"));
+        // A file where the observer would go must stop the build
+        // even on this first run.
+        write(&build.directory.join(OURS), b"occupied").unwrap();
+        assert!(build.all().unwrap_err().contains(OURS));
+        assert_eq!(fs::read(build.directory.join(OURS)).unwrap(), b"occupied");
     }
 
     #[cfg(unix)]
