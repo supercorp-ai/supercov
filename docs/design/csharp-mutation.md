@@ -114,7 +114,7 @@ loads EF Core too. This keeps both the named databases and the cache of
 service providers with the copy. Two contexts in one test can open the same
 database. The next copy starts without rows of the previous copy's types.
 
-A mutant is tried twice at most:
+Within a process a mutant can run in two kinds of copy.
 
 1. In a copy that other mutants were tried in, whose code is compiled
    already. Only a kill counts here, and only a certain one: the test fails by
@@ -122,8 +122,16 @@ A mutant is tried twice at most:
 2. In a copy of its own, where it survives or not. A kill is made certain the
    same way, or by running the same tests in the same order without it.
 
-A test that fails without the mutant too finds nothing, and the mutant is
-tried again without that test.
+If a test also fails without the mutant in a process used for earlier
+mutants, a new process checks it again. A test that still fails without
+the mutant is set aside for that mutant only. The next one may run the
+tests in a different order.
+
+Service discovery can find every assembly in the process. A service
+registered for a type in one copy cannot satisfy a request for the same
+type in another. If the reported failure names
+`Microsoft.Extensions.DependencyInjection`, the worker tries the edit in
+a process of its own before counting a kill. A failure there still counts.
 
 **Code that runs once.** A value kept in a static field is made by whichever
 test comes first, and any other may depend on it. So the tests are run twice
