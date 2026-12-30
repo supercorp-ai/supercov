@@ -57,7 +57,6 @@ module Supercov
   TRANSPORT_INITIAL_CAPACITY = 1024 * 1024
   TRANSPORT_MAX_CAPACITY = 512 * 1024 * 1024
   TRANSPORT_MAX_RECORD_SIZE = 4 * 1024 * 1024
-  MAX_OPEN_EVALUATIONS = 64
 
   # What the probes of a phase stored. A probe that says "this happened" is
   # `(::Supercov::P<block>[<slot>] || (::Supercov::P<block>[<slot>] =
@@ -420,7 +419,6 @@ module Supercov
       @sheets = {}
       @apart = Apart.new(self)
       @loops_by_thread = ByThread.new(self, 1)
-      @open_by_thread = ByThread.new(self, 3)
       # Per context, each value record's outcomes seen, as bits.
       @value_bits = {}
       # Per context, the value probes whose every kind has differed there.
@@ -797,7 +795,6 @@ module Supercov
 
       sheet = @sheets.delete(ending)
       if sheet && following
-        sheet[3].clear
         @sheets[following] = sheet
       end
       @identities.delete(ending)
@@ -841,9 +838,9 @@ module Supercov
 
     # What a context's probes stored since its last boundary, its loops and
     # skippable right sides under way, the evaluations it saw condition by
-    # condition, and those still open.
+    # condition.
     def sheet(context)
-      @sheets[context] || @seen_lock.synchronize { @sheets[context] ||= [{}, {}, {}, {}] }
+      @sheets[context] || @seen_lock.synchronize { @sheets[context] ||= [{}, {}, {}] }
     end
 
     # Point the probes' tables at the sheet of the one context every thread
@@ -863,11 +860,9 @@ module Supercov
         sheet = sheet(@context)
         $__supercov_hits = HITS
         $__supercov_loop = sheet[1]
-        $__supercov_open = sheet[3]
       else
         $__supercov_hits = @apart
         $__supercov_loop = @loops_by_thread
-        $__supercov_open = @open_by_thread
       end
       @together = together
     end
@@ -1261,43 +1256,9 @@ module Supercov
 
     # -- probe callbacks (the receiver bound to $__supercov) ----------------
 
-    # Condition leaf: records the operand's truthiness and passes it through.
-    #
-    # An open evaluation is one integer at its decision's key: one more than
-    # the last condition index it observed, and above that two bits per
-    # condition (0 not evaluated, 1 false, 2 true). An integer, so observing a
-    # condition allocates nothing. A condition that comes again before its
-    # decision has an outcome starts an evaluation inside the open one (or one
-    # an exception ended), which waits in the list at `~key`.
-    def probe_condition(key, index, value)
-      open = $__supercov_open
-      state = open[key]
-      if state.nil?
-        state = 0
-      elsif index < state & LAST_INDEX
-        waiting = (open[~key] ||= [])
-        waiting.shift if waiting.size >= MAX_OPEN_EVALUATIONS
-        waiting << state
-        state = 0
-      end
-      open[key] = (state & ~LAST_INDEX) | (index + 1) | ((value ? 2 : 1) << (2 * index + 16))
-      value
-    end
-
-    LAST_INDEX = 0xffff
-
-    # Decision outcome: closes the innermost open evaluation, whose number is
-    # its key, then the outcome, then each condition's two bits.
+    # The outcome follows the last operand in this fiber.
     def probe_decision(key, value)
-      open = $__supercov_open
-      state = open[key]
-      if state
-        bits = state >> 16
-        waiting = open[~key]
-        open[key] = waiting && waiting.pop
-      else
-        bits = 0
-      end
+      bits = Thread.current[:__supercov_conditions][key]
       sheet(current_context)[2][(bits << 33) | (value ? 1 << 32 : 0) | key] = true
       value
     end
@@ -1760,7 +1721,18 @@ module Supercov
       @skip = runtime.value_skip
     end
 
-    def c(key, index, value) = @runtime.probe_condition(key, index, value)
+    # Ruby evaluates arguments left to right. Save the conditions seen so
+    # far before the next operand runs: a recursive call in that operand
+    # can reach the same probes. The first operand always starts at zero.
+    # Each fiber keeps only the last value per decision, with two bits for
+    # each condition (0 skipped, 1 false, 2 true).
+    def b(key) = Thread.current[:__supercov_conditions][key]
+
+    def c(key, index, before, value)
+      conditions = Thread.current[:__supercov_conditions] ||= {}
+      conditions[key] = before | ((value ? 2 : 1) << (2 * index))
+      value
+    end
     def d(key, value) = @runtime.probe_decision(key, value)
     def w(key, value) = @runtime.probe_while(key, value, true)
     def u(key, value) = @runtime.probe_while(key, value, false)
@@ -1884,7 +1856,8 @@ module Supercov
   module RactorSafe
     MAIN = Ractor.current
 
-    def self.c(key, index, value) = MAIN.equal?(Ractor.current) ? $__supercov.c(key, index, value) : value
+    def self.b(key) = MAIN.equal?(Ractor.current) ? $__supercov.b(key) : 0
+    def self.c(key, index, before, value) = MAIN.equal?(Ractor.current) ? $__supercov.c(key, index, before, value) : value
     def self.d(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.d(key, value) : value
     def self.w(key, value) = MAIN.equal?(Ractor.current) ? $__supercov.w(key, value) : value
     def self.f(key, collection) = MAIN.equal?(Ractor.current) ? $__supercov.f(key, collection) : collection
