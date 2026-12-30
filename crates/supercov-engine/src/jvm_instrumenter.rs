@@ -425,16 +425,17 @@ impl Collector<'_> {
                 let call = self.recorder("c", kotlin_conditions::CONDITION);
                 // Keep the earlier operands on the caller's stack. The
                 // operand itself can enter this same decision recursively.
-                let prefix = if position == 0 {
-                    "0L".into()
+                let call = format!("{call}({index}, {position}, ");
+                if position == 0 {
+                    self.wrap(*leaf, 20, &format!("{call}0L, "));
                 } else {
-                    format!("{RUNTIME_CLASS}.prefix({index})")
-                };
-                self.wrap(
-                    *leaf,
-                    20,
-                    &format!("{call}({index}, {position}, {prefix}, "),
-                );
+                    let prefix = format!("{RUNTIME_CLASS}.prefix({index})");
+                    if self.language == JvmLanguage::Java && may_assign(*leaf, self.source) {
+                        self.wrap_assigning_operand(*leaf, &call, &prefix);
+                    } else {
+                        self.wrap(*leaf, 20, &format!("{call}{prefix}, "));
+                    }
+                }
             });
         self.decisions.push(DecisionMeta {
             id,
@@ -467,8 +468,8 @@ impl Collector<'_> {
     fn wrap(&mut self, node: Node, rank: i32, call: &str) {
         let (open, close) = match self.language {
             JvmLanguage::Java if may_assign(node, self.source) => (
-                "(".to_owned(),
-                format!(" ? {call}true) || true : {call}false) && false)"),
+                "((".to_owned(),
+                format!(") ? {call}true) || true : {call}false) && false)"),
             ),
             JvmLanguage::Java => (call.to_owned(), ")".to_owned()),
             JvmLanguage::Kotlin => {
@@ -480,6 +481,44 @@ impl Collector<'_> {
         self.edit(node.start_byte(), rank, open);
         // The inner the lower: a decision's end is its last condition's.
         self.edit(node.end_byte(), 40 - rank, close);
+    }
+
+    /// In Java an operand can assign a local only on the path to one
+    /// result. The recorder then goes in the two arms *after* the operand
+    /// (see `wrap`), but its prefix must still be saved *before* it runs.
+    /// The assignment followed by `|| true` always continues into the
+    /// operand, including for Java's definite assignment analysis.
+    fn wrap_assigning_operand(&mut self, node: Node, call: &str, prefix: &str) {
+        let statement = std::iter::successors(node.parent(), Node::parent)
+            .take_while(|n| {
+                !matches!(
+                    n.kind(),
+                    "lambda_expression" | "field_declaration" | "explicit_constructor_invocation"
+                )
+            })
+            .find(|n| in_statement_position(*n, self.source, self.language));
+        let Some(statement) = statement else {
+            // No enclosing statement in this scope: there is no unassigned
+            // local whose value can depend on this operand's result.
+            self.edit(node.start_byte(), 20, format!("{call}{prefix}, "));
+            self.edit(node.end_byte(), 20, ")".into());
+            return;
+        };
+        let mut saved = format!("$supercov${}", node.start_byte());
+        while self.source.contains(&saved) {
+            saved.push('$');
+        }
+        self.edit(statement.start_byte(), 0, format!("long {saved}; "));
+        self.edit(
+            node.start_byte(),
+            20,
+            format!("(((({saved} = {prefix}) == 0L || true) && ("),
+        );
+        self.edit(
+            node.end_byte(),
+            20,
+            format!(")) ? {call}{saved}, true) || true : {call}{saved}, false) && false)"),
+        );
     }
 
     /// What records a condition: the runtime's method, or Kotlin's helper.
@@ -2754,6 +2793,29 @@ class Outer {
             assert!(obligations.manifest.decisions.is_empty());
             assert!(obligations.manifest.limitations.is_empty());
         }
+    }
+
+    #[test]
+    fn conditional_assignments_keep_their_scope_and_their_result() {
+        let field = "static int n; static boolean flag = n == 0 && (n == 0 ? (n = 2) > 0 : false);";
+        let method = "static int f(boolean a, boolean b) { int x; if (a && (b ? (x=2)>1 : false)) return x; return 0; }";
+        let source = format!(
+            r#"class X {{
+    {field}
+    {method}
+    public static void main(String[] args) {{
+        java.util.function.BooleanSupplier check = () -> flag && (n == 2 ? (n = 3) > 0 : false);
+        System.out.println(check.getAsBoolean() + ":" + f(true, true) + ":" + f(false, true) + ":" + f(true, false));
+    }}
+}}"#
+        );
+        let at = source.find("b ? (x=2)").unwrap();
+        let source = format!("{source} // $supercov${at}");
+        let (_, probed) = java_runs_alike(&source);
+        assert!(
+            probed.contains(&format!("long $supercov${at}$;")),
+            "{probed}"
+        );
     }
 
     /// A Java condition that assigns only where an operator lets it is

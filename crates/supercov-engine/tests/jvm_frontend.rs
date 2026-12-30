@@ -51,6 +51,12 @@ const SOURCE: &str = r#"public class Classify {
         if ((n > 0 && recursive(n - 1)) || n == 0) return true;
         return false;
     }
+
+    public static boolean assigning(int n) {
+        int x;
+        if (n > 0 && (n == 1 ? (x = assigning(n - 1) ? 1 : 0) > 0 : false)) return x == 1;
+        return n == 0;
+    }
 }
 "#;
 
@@ -127,6 +133,7 @@ public class Harness {{
         Supercov.enterTest("testBig");
         Classify.classify(20, true);
         if (!Classify.recursive(1)) throw new AssertionError();
+        if (!Classify.assigning(1) || Classify.assigning(2)) throw new AssertionError();
         Supercov.exitTest();
         Supercov.write("evidence.bin");
     }}
@@ -173,7 +180,7 @@ public class Harness {{
         .expect("decode");
     read_ends(&mut evidence, &obligations.probes);
     assert_eq!(evidence.tests.len(), 2);
-    assert_eq!(evidence.widths, [2, 3]);
+    assert_eq!(evidence.widths, [2, 3, 2]);
     let big = evidence.tests.iter().find(|t| t.name == "testBig").unwrap();
     check_recursive(&big.vectors);
 
@@ -194,6 +201,14 @@ public class Harness {{
             (key >> 48) & 1 == 1,
         )
     };
+    let mut assigning = big
+        .vectors
+        .iter()
+        .filter(|v| v.decision == 2)
+        .map(|v| unpack(v.key))
+        .collect::<Vec<_>>();
+    assigning.sort();
+    assert_eq!(assigning, [(1, 0, false), (3, 1, false), (3, 3, true)]);
     let seen = vectors.iter().map(|key| unpack(*key)).collect::<Vec<_>>();
     // testZero: `a > 10` false, so `b` was never evaluated. If wrapping had
     // broken short-circuiting, bit 1 would be set and the instrumented program
