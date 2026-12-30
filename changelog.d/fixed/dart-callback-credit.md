@@ -1,0 +1,1 @@
+- Dart and Flutter now credit a finished test for lines its callback reaches even when the running test has already reached them.

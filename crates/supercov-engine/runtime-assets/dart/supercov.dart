@@ -16,13 +16,23 @@ import 'settings.dart';
 /// A project may have a name like it in scope where a probe stands.
 export 'dart:core' show identical;
 
-/// The name of what runs now: a test, or what is between two. A probe whose
-/// variable holds it was here already.
-///
-/// A text, as those are the same object or are not, which is one comparison.
-/// Two numbers can be the same and yet two objects, so a program asks a helper.
-/// And it starts as a literal, which is read without asking whether it is set.
-String e = '1';
+/// A probe skips the write when it already holds the name of the current
+/// test. A callback can enter a finished test's zone while another test runs.
+/// Check the zone before skipping, even if the running test reached this line.
+String _epoch = '1';
+String _key = '1';
+
+@pragma('vm:prefer-inline')
+String get e => identical(Zone.current, _zone) ? _key : _entered();
+
+/// Resolve the owner once per zone change. A late callback's writes go
+/// through the finished test's own set. No probe ever stores '!'.
+String _entered() {
+  final zone = Zone.current;
+  _zoneOver = _attached.isEmpty ? null : _overIn(zone);
+  _zone = zone;
+  return _key = _zoneOver == null ? _epoch : '!';
+}
 
 /// The other side of `P?(a):n`, where P is true.
 Never get n => throw StateError('supercov: nothing gets here');
@@ -122,14 +132,14 @@ T q<T>(T a, int none, int some, K skipped) {
   return o(a, none, some);
 }
 
-/// Notes a number for what runs now, and returns what its variable is to hold:
+/// After [e] resolves the zone, note a number and return what its variable holds:
 /// what runs now, or nothing where the code is that of a test already over.
 String h(int number) {
   if (_attached.isEmpty) {
     if (!harness) put(_frame('A', [..._now(), number]));
-    return e;
+    return _epoch;
   }
-  final over = _overHere();
+  final over = _zoneOver;
   if (over != null) {
     if (over._afterwards.add(number)) over.numbers.add(number);
     _writeSoon(over);
@@ -137,7 +147,7 @@ String h(int number) {
   }
   _unit.numbers.add(number);
   if (_invoker == null) _writeSoon(_unit);
-  return e;
+  return _epoch;
 }
 
 // ---------------------------------------------------------------- the tests
@@ -180,16 +190,6 @@ final Expando<_Unit> _over = Expando<_Unit>();
 Zone? _zone;
 _Unit? _zoneOver;
 
-/// The test the code that runs belongs to, if that one is over.
-_Unit? _overHere() {
-  final zone = Zone.current;
-  if (!identical(zone, _zone)) {
-    _zoneOver = _overIn(zone);
-    _zone = zone;
-  }
-  return _zoneOver;
-}
-
 _Unit? _overIn(Zone zone) {
   final Object? invoker = zone[#test.invoker];
   if (invoker == null || identical(invoker, _invoker)) return null;
@@ -217,11 +217,12 @@ void _next(_Unit unit) {
   _unit = unit;
   _early = null;
   _zone = null;
-  e = '${++_names}';
+  _epoch = '${++_names}';
 }
 
 /// Notes that a test file's `main` runs, and returns its place.
 int attached(String file) {
+  _zone = null;
   _attached.add(file);
   put(_frame('F', _now(), file));
   return _attached.length - 1;
