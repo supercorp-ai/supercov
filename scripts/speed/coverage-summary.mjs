@@ -41,6 +41,17 @@ export function report(rows) {
   if (missing.length) {
     lines.push('', '### Excluded cases', '', ...missing.map(({ project, reason }) => `- ${project} — ${reason}`));
   }
+  const pairs = missing.filter((row) => row.plainPair);
+  if (pairs.length) {
+    lines.push('', '### Plain tests and Supercov only', '',
+      'The other tool failed. These cases matched test totals in every plain and Supercov run. They stay out of the averages and rankings.', '',
+      '| Case | Plain repeat | Supercov repeat | First | Repeat | After an edit |',
+      '| --- | ---: | ---: | ---: | ---: | ---: |');
+    for (const { project, plainPair: pair } of pairs) {
+      const ratios = kinds.map((kind) => ratio(pair[kind].supercov / pair[kind].plain));
+      lines.push(`| ${project} | ${pair.warm.plain.toFixed(3)} s | ${pair.warm.supercov.toFixed(3)} s | ${ratios.join(' | ')} |`);
+    }
+  }
   lines.push('', '### Time above the repeat target', '',
     'The last column shows how much time Supercov needs to save on each repeat to reach 1.05×. The project artifacts contain all rounds and the coverage answers.', '',
     '| Case | Plain | Other tool | Supercov | Repeat | To save |',
