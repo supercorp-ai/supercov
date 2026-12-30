@@ -512,6 +512,9 @@ impl InCopy<'_> {
         // What is in the copy now is Supercov's; what the command adds to
         // it or changes is the command's, and belongs in the project.
         let before = workspace_output_baseline(&workspace).map_err(said)?;
+        // The old workspace has now moved to the trash. Empty it during
+        // the build and tests, including when a mutation run builds a copy.
+        crate::lifecycle::sweep_replaced_beside_tests(root);
         let started = SystemTime::now();
         let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
         let phases = execution.phases.iter();
@@ -686,7 +689,6 @@ pub fn run_direct_cpp(
             keeps_outputs: true,
         };
         let source_inputs = source_inputs.manifest_beside_tests(&root);
-        crate::lifecycle::sweep_replaced_beside_tests(&root);
         let adapter_ms = elapsed_ms(adapter_started);
         let ran = copy.run(files, diagnostics, &recorded_in)?;
         let publication_started = ran.ended;
