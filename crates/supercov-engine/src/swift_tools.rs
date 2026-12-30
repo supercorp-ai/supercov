@@ -352,9 +352,19 @@ impl Toolchain {
                 let refused = output.as_ref().is_ok_and(|output| !output.status.success());
                 (refused, ended("swiftc", &arguments, output).map(drop))
             };
-            let lighter = self.interfaces();
+            let lighter = {
+                let lap_at = std::time::Instant::now();
+                let lap_value = { self.interfaces() };
+                eprintln!("LAP2 r1-interfaces {:?}", lap_at.elapsed());
+                lap_value
+            };
             let lighter = lighter.map(|place| place.display().to_string());
-            let (refused, built) = build(lighter.as_deref());
+            let (refused, built) = {
+                let lap_at = std::time::Instant::now();
+                let lap_value = { build(lighter.as_deref()) };
+                eprintln!("LAP2 r2-swiftc {:?}", lap_at.elapsed());
+                lap_value
+            };
             // A Swift that refuses them gets its own.
             if refused && lighter.is_some() {
                 return build(None).1;

@@ -1020,10 +1020,22 @@ package.targets += [
                 .envs(environment.map(|(name, value)| (name, value)))
                 .current_dir(self.from)
                 .stdin(Stdio::null());
+            let lap_at = std::time::Instant::now();
             let output = command
                 // fault-site: swift-build.build
                 .launch_output()
                 .map_err(|error| format!("{program} build: {error}"))?;
+            eprintln!("LAP2 b{attempts}-attempt {:?}", lap_at.elapsed());
+            if !output.status.success() {
+                let said = [output.stdout.clone(), output.stderr.clone()].concat();
+                for line in without_colours(&said)
+                    .lines()
+                    .filter(|line| line.contains("error:"))
+                    .take(12)
+                {
+                    eprintln!("LAPERR {line}");
+                }
+            }
             let said = [output.stdout, output.stderr].concat();
             if output.status.success() {
                 return Ok(Ok(said));
@@ -1034,7 +1046,12 @@ package.targets += [
                 self.package.refused = before;
                 return Ok(Err(said));
             }
-            self.rewrite(rewriter)?;
+            {
+                let lap_at = std::time::Instant::now();
+                let lap_value = { self.rewrite(rewriter)? };
+                eprintln!("LAP2 b9-rewrite-again {:?}", lap_at.elapsed());
+                lap_value
+            };
             attempts += 1;
         }
     }
@@ -1140,18 +1157,51 @@ package.targets += [
     /// what the build said. What the package is made of is known before it is
     /// built, and so are the edits the compiler refuses.
     fn all(&mut self) -> Result<(bool, Said), String> {
-        self.claim()?;
+        {
+            let lap_at = std::time::Instant::now();
+            let lap_value = { self.claim()? };
+            eprintln!("LAP2 s1-claim {:?}", lap_at.elapsed());
+            lap_value
+        };
         // The first run with a Swift has the rewriter to build, which takes
         // longer than all that is asked of the package before it is needed.
         let (toolchain, home) = (self.toolchain, self.home);
         let (rewriter, asked) = crate::threads::both(
-            || toolchain.rewriter(home),
-            || self.describe().and_then(|()| self.ask()),
+            || {
+                let lap_at = std::time::Instant::now();
+                let lap_value = { toolchain.rewriter(home) };
+                eprintln!("LAP2 s2-rewriter {:?}", lap_at.elapsed());
+                lap_value
+            },
+            || {
+                {
+                    let lap_at = std::time::Instant::now();
+                    let lap_value = { self.describe() };
+                    eprintln!("LAP2 s3-describe {:?}", lap_at.elapsed());
+                    lap_value
+                }
+                .and_then(|()| {
+                    let lap_at = std::time::Instant::now();
+                    let lap_value = { self.ask() };
+                    eprintln!("LAP2 s4-ask {:?}", lap_at.elapsed());
+                    lap_value
+                })
+            },
         );
         asked?;
         let rewriter = rewriter?;
-        self.rewrite(&rewriter)?;
-        self.furnish()?;
+        {
+            let lap_at = std::time::Instant::now();
+            let lap_value = { self.rewrite(&rewriter)? };
+            eprintln!("LAP2 s5-rewrite {:?}", lap_at.elapsed());
+            lap_value
+        };
+        {
+            let lap_at = std::time::Instant::now();
+            let lap_value = { self.furnish()? };
+            eprintln!("LAP2 s6-furnish {:?}", lap_at.elapsed());
+            lap_value
+        };
         // Where nothing is new, the command's own build has nothing to refuse.
         let is_built = self.package.state() == self.package.built;
         // Little of an edit is ever refused, and the command builds what it
@@ -1166,7 +1216,12 @@ package.targets += [
                 "probes"
             };
             eprintln!("[supercov] building the copy with {what}");
-            self.build(&rewriter)?
+            {
+                let lap_at = std::time::Instant::now();
+                let lap_value = { self.build(&rewriter)? };
+                eprintln!("LAP2 s7-build {:?}", lap_at.elapsed());
+                lap_value
+            }
         };
         self.package.built = match built {
             Ok(_) if !left => self.package.state(),
@@ -1690,7 +1745,12 @@ impl Run<'_> {
         output: PathBuf,
     ) -> Result<Result<(bool, Built), Vec<u8>>, String> {
         let started = Instant::now();
-        let toolchain = Toolchain::of(self.environment.to_vec(), self.home)?;
+        let toolchain = {
+            let lap_at = std::time::Instant::now();
+            let lap_value = { Toolchain::of(self.environment.to_vec(), self.home)? };
+            eprintln!("LAP2 s0-toolchain {:?}", lap_at.elapsed());
+            lap_value
+        };
         let known = fs::read(place.join("state.json")).ok();
         let known = known.and_then(|state| serde_json::from_slice::<Package>(&state).ok());
         let mut build = Build {
