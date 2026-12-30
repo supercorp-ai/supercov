@@ -3117,6 +3117,12 @@ pub(crate) fn run_project_tests(
     let invocation = cargo_invocation(&project.workspace_root, command)?;
     let selection = rust_cargo_execution_selection(&invocation)?;
     let build_started = Instant::now();
+    let elapsed = |label: &str| {
+        eprintln!(
+            "[split] {label} {:.2}",
+            build_started.elapsed().as_secs_f64() * 1000.0
+        );
+    };
     // `cargo test --doc` alone builds nothing here: Cargo refuses `--no-run`
     // with `--doc`, and the doctest phase below builds what it runs.
     // nextest builds for itself; Cargo builds the libtest artifacts here.
@@ -3129,10 +3135,12 @@ pub(crate) fn run_project_tests(
         .any(|argument| matches!(argument.as_str(), "--nocapture" | "--no-capture"));
     let builds = selection.run_libtests && invocation.kind == RustCargoCommandKind::CargoTest;
     let build = || -> Result<(RememberedTests, bool), RustTestRunnerError> {
+        elapsed("cargo-start");
         let (libdir, built) = crate::threads::both(
             || rustc_target_libdir(project, &invocation),
             || build_test_artifacts(project, &invocation),
         );
+        elapsed("cargo-end");
         let built = built?;
         let tests = RememberedTests {
             target_libdir: libdir?,
@@ -3161,6 +3169,7 @@ pub(crate) fn run_project_tests(
             artifacts: Vec::new(),
         },
     };
+    elapsed("build");
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     // A signal that reaches the runner alone must not leave the test
     // processes running: on 2026-09-07 an orphaned tokio test spun on two
@@ -3260,6 +3269,7 @@ pub(crate) fn run_project_tests(
             "[supercov] wasm tests run in {browser} are not measured: Supercov reads a browser's wasm through Chrome only (`wasm-pack test --chrome`)"
         );
     }
+    elapsed("runner");
     let requested = libtest_selection.test_threads;
     let run_cases = |tests: &RememberedTests, diagnostics: &mut dyn Write| {
         let RememberedTests {
@@ -3289,6 +3299,7 @@ pub(crate) fn run_project_tests(
                 Ok::<_, RustTestRunnerError>((tests, all))
             },
         );
+        elapsed("listed");
         let mut unasked = Vec::new();
         for ((artifact_index, artifact), listed) in artifacts.iter().enumerate().zip(listed) {
             let (tests, all) = listed?;
@@ -3314,8 +3325,10 @@ pub(crate) fn run_project_tests(
         }
         // Each child runs just one test. Apply libtest's concurrency setting
         // here, where the independent test processes are actually scheduled.
+        elapsed("prepared");
         let workers = libtest_parallelism(requested).min(tasks.len());
         schedule(&mut tasks, workers, &request.root);
+        elapsed("scheduled");
         let thread_argument = requested.map(|threads| format!("--test-threads={threads}"));
         let next = AtomicUsize::new(0);
         if options.publish_on_cancel {
@@ -3425,6 +3438,7 @@ pub(crate) fn run_project_tests(
             let doctests = doctests.map(|phase| phase.join().expect("the doctest phase panicked"));
             (outcomes, doctests)
         });
+        elapsed("cases");
         crate::child_signal_guard::finish_cases();
         Ok::<_, RustTestRunnerError>((outcomes?, doctests, unasked))
     };
@@ -3445,6 +3459,7 @@ pub(crate) fn run_project_tests(
     } else {
         run_cases(&tests, diagnostics)
     };
+    elapsed("all");
     let (mut outcomes, doctests, unasked) = cases?;
     let artifacts = &tests.artifacts;
     outcomes.sort_by_key(|outcome| outcome.task.ordinal);
@@ -3550,6 +3565,7 @@ pub(crate) fn run_project_tests(
     // Each completed process has its own directory. Read them together,
     // consuming the results (including errors) in libtest order. Assign
     // attempt ids from the original tasks, even for an interrupted run.
+    elapsed("reports");
     let snapshot = snapshot_reader(project);
     let observations = crate::threads::parallel_map(&outcomes, |outcome| {
         let task = &outcome.task;
@@ -3624,6 +3640,7 @@ pub(crate) fn run_project_tests(
         events.keep(&raw, references);
         results.push(raw);
     }
+    elapsed("recorded");
     let doctest_results = match doctests {
         Some((results, written, exit)) => {
             diagnostics
@@ -3645,11 +3662,13 @@ pub(crate) fn run_project_tests(
         }
         None => Vec::new(),
     };
+    elapsed("sources");
     let project = without_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.
     let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
     let measured = &project.manifest;
+    elapsed("cfg");
     let ran_libtests = !results.is_empty();
     let ran_doctests = !doctest_results.is_empty();
     for (raw, references) in doctest_results {
@@ -3666,6 +3685,7 @@ pub(crate) fn run_project_tests(
     }
     let structural_limitations = structural_limitations(&manifest);
     report_unmeasured_workers(&unmeasured_workers, diagnostics);
+    elapsed("final");
     let run = RustFrontendRun {
         declaration: FrontendRunDeclaration {
             protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
