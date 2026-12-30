@@ -506,17 +506,21 @@ class _Inserter(ast.NodeTransformer):
 
     visit_AsyncFor = _loop
 
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
+        # Only the outermost iterator is obtained when creating the generator.
+        node.generators[0]._scv_deferred = True  # type: ignore[attr-defined]
+        return self.generic_visit(node)
+
     def visit_comprehension(self, node: ast.comprehension) -> ast.AST:
         span = self._span(node.iter)
         node = self.generic_visit(node)  # type: ignore[assignment]
         plan = self.probes.loops.get(span)
         if plan is not None:
             entered, zero = plan
-            node.iter = self._call(
-                "aiter_probe" if node.is_async else "iter_probe",
-                [ast.Constant(value=entered), ast.Constant(value=zero), node.iter],
-                node.iter,
-            )
+            args = [ast.Constant(value=entered), ast.Constant(value=zero), node.iter]
+            if not node.is_async and getattr(node, "_scv_deferred", False):
+                args.append(ast.Constant(value=True))
+            node.iter = self._call("aiter_probe" if node.is_async else "iter_probe", args, node.iter)
         return node
 
     # -- try -----------------------------------------------------------------
@@ -1054,6 +1058,7 @@ def _bindings(names: dict[str, str]) -> str:
         "condition_value_probe": "lambda d, i, value, inverted: value",
         "decision_value_probe": "lambda d, value, short=None, slots=None: value",
         "single_probe": "lambda k, value: not not value",
+        "iter_probe": "lambda entered, zero, iterable, deferred=False: iterable",
         "site_probe": "lambda file, line: None",
         "mutant_compare": "lambda site, op, a, b: getattr(__import__('operator'), op)(a, b)",
         "mutant_arith": "lambda site, op, mutated, a, b, guards=None, index=0: getattr(__import__('operator'), op)(a, b)",
