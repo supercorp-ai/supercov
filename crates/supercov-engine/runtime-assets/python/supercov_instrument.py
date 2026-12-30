@@ -23,6 +23,9 @@ MOST_BLOCKS = 16
 # How many hits a function has in its loops for which taking its slot once
 # costs less than fetching it for each.
 FEWEST_REPEATED = 2
+# Outside loops each statement runs at most once per call. Several
+# probes can share one lookup, including on calls from another loop.
+FEWEST_ONCE = 4
 # `match` is newer than the oldest interpreter.
 _CASE = getattr(ast, "match_case", ast.ExceptHandler)
 
@@ -667,7 +670,7 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def _hold(self, body: list, position: int) -> None:
-        """Have a function with a loop take its slot once, `last, mark, own =
+        """Have a function take its slot once, `last, mark, own =
         hits().seen`, for its hits to store into: fetching it, a call, is most
         of what a store costs. Each probe first asks whether its byte was
         last stored for this very slot, `if last[k] is not mark: own[k] = 1;
@@ -685,7 +688,7 @@ class _Inserter(ast.NodeTransformer):
         repeated: list = []
         suspends: list = []
         self._hits_of(body, once, repeated, suspends)
-        if len(repeated) < FEWEST_REPEATED:
+        if len(repeated) < FEWEST_REPEATED and (len(once) < FEWEST_ONCE or suspends):
             return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
         line, column = body[position].lineno, body[position].col_offset

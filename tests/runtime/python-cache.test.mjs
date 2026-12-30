@@ -465,7 +465,11 @@ index = probes.index_plan({'root': '.', 'files': {'m.py': {'matches': [{
 file = index.files['m.py']
 tree = probes.instrument(ast.parse(source), file)
 namespace = {}
-hits = bytearray(index.slot_bytes)
+class Slot(bytearray):
+    @property
+    def seen(self):
+        return [None] * len(self), object(), self
+hits = Slot(index.slot_bytes)
 probes.hits_get = lambda: hits
 # What the runtime does as it installs: probed code reads its probes there.
 import builtins
@@ -663,6 +667,22 @@ for _ in range(2):
     slot.mark = object()
     assert called() == called() == 5
     assert set(slot) == {2, 3, 4, 5, 6}
+
+# The caller can repeat a function with no loop of its own. Each
+# context records just the path it took, including its last return.
+tree = instrument("""def use(a):
+    x = a
+    if x:
+        return x
+    return 0
+""")
+assert 'hits().seen' in ast.unparse(tree)
+exec(compile(tree, 'file.py', 'exec'))
+for n, path in [(1, {2, 3, 4}), (0, {2, 3, 5}), (1, {2, 3, 4})]:
+    slot = Counting()
+    slot.mark = object()
+    assert use(n) == use(n) == n
+    assert set(slot) == path
 
 # A yield inside a larger expression cannot be wrapped on its own.
 for expression in ['result = yield y', 'yield (yield y)']:
