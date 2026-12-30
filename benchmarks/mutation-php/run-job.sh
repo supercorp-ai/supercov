@@ -115,12 +115,12 @@ supercov() {
 { nproc; lscpu | grep 'Model name'; php -v; composer show 2>/dev/null | grep -E '^(phpunit/phpunit|pestphp/pest) '; } > "$out/machine.txt"
 # One warm-up. Attribute the cost to individual tests and classes.
 php "${command[@]}" --log-junit="$out/junit.xml" > "$out/plain.log" 2>&1
-for version in supercov before; do
+for version in before supercov; do
   SUPERCOV_BIN="$RUNNER_TEMP/bin/$version"
   supercov "$version"
 done
 jq -se 'length == 4 and all(.exit == 0)' "$out/times.jsonl"
-for version in supercov before; do
+for version in before supercov; do
   jq -sc 'map(select(.file == "src/BigNumber.php") | [.id, .span, .original, .replacement, .weak, .strong.status]) | sort' "$out/supercov-$version.jsonl" > "$out/$version.json"
   jq -e 'length == 233 and all(.[5] == "killed" or .[5] == "survived")' "$out/$version.json"
 done
