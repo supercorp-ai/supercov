@@ -1,14 +1,16 @@
 // How much longer a public project's tests take under Supercov than without
 // it, for one project (SPEED_PROJECT names one of `projects`).
 // Plain and each binary of SUPERCOV_BINARIES (`name=path,...`) take turns,
-// in an order that turns each round (ABBA), after one cold run of each that
-// fills the caches. The project's `.supercov` is kept between runs, as an
+// in an order that turns each round (ABBA). First runs come first, each from
+// the project as its setup left it (`asSetUp`); then the same command again
+// and again. The project's `.supercov` is kept between those, as an
 // agent's loop keeps it, so a compiled language reuses its instrumented build
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 
 // What shows that a native tool measured the run: covered code, in a report
@@ -133,6 +135,7 @@ const coverlet = ({ framework, tests, ...rest }) => {
     native: `rm -rf coverlet-results && ${test} --collect "XPlat Code Coverage" --results-directory coverlet-results && grep -h "<coverage " coverlet-results/*/coverage.cobertura.xml`,
     nativeSetup: `dotnet add ${tests} package coverlet.collector --version 10.1.1`,
     setup: `dotnet restore ${tests}`,
+    stop: 'dotnet build-server shutdown',
   };
 };
 
@@ -611,6 +614,7 @@ const projects = {
     nativeReport: 'kotlinpoet/build/reports/jacoco/test/jacocoTestReport.csv',
     repo: 'https://github.com/square/kotlinpoet', ref: '1.14.2',
     setup: './gradlew -q :kotlinpoet:test && ./gradlew -q clean',
+    stop: './gradlew -q --stop',
     test: './gradlew -q :kotlinpoet:cleanTest :kotlinpoet:test',
   },
 };
@@ -710,6 +714,8 @@ const project = projects[name];
 // `cargo llvm-cov` leaves doctests out, which `cargo test` runs: beside it,
 // plain and Supercov run the tests it does (`compared`).
 if (process.env.SPEED_NATIVE === '1' && project?.compared) project.test = project.compared;
+// Cargo downloads what a first build needs; that is no part of its time.
+if (name?.startsWith('rust-')) project.setup = 'cargo fetch';
 assert.ok(project, `SPEED_PROJECT names no project: ${name}`);
 // SPEED_ARGS gives a variant flags of its own, by label (`{"lines":
 // "--metric lines"}`): one binary measured two ways is two variants.
@@ -725,6 +731,11 @@ mkdirSync(join(output, 'answers'), { recursive: true });
 const answers = resolve(import.meta.dirname, 'answers.mjs');
 
 function shell(cwd, command, label, mayFail = false) {
+  // What an earlier command wrote reaches the disk before this one's time
+  // begins. Supercov waits for the disk as it saves a run, and in every other
+  // round it came right after the other tool: with that one's build still
+  // being written, serde_json took 0.25 to 0.54 s, and 0.16 in the others.
+  spawnSync('sync');
   const started = process.hrtime.bigint();
   const result = spawnSync('bash', ['-c', command], {
     cwd, encoding: 'utf8', timeout: 3_600_000, maxBuffer: 1 << 30,
@@ -752,8 +763,9 @@ function downloading(cwd, command, label) {
 }
 
 // Each binary measures its own clone, so one's cache never serves another.
+const rootOf = (label) => resolve(output, '..', `project-${label}`);
 function clone(label) {
-  const root = resolve(output, '..', `project-${label}`);
+  const root = rootOf(label);
   const dir = join(root, project.directory ?? '');
   if (!existsSync(dir)) {
     shell(resolve(output, '..'), `git clone -q --depth 1 --branch ${project.ref} ${project.repo} ${root}`, `clone-${label}`);
@@ -804,6 +816,42 @@ const native = process.env.SPEED_NATIVE === '1' && project.native ? clone('nativ
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
+// What a command leaves outside the clone: the caches that Go, Clang, SwiftPM
+// and Supercov keep for the user, what Gradle made of its build scripts, and
+// what Jest keeps in the temporary directory. Only on a machine that is the
+// job's own: on another they are other programs' too.
+const isOwn = process.env.GITHUB_ACTIONS === 'true';
+const userCaches = isOwn ? ['.cache', '.gradle', '.kotlin'].map((directory) => join(homedir(), directory)) : [];
+const temporary = isOwn ? tmpdir() : undefined;
+const kept = resolve(output, '..', 'as-set-up');
+const same = (from, to) => {
+  for (const directory of [from, to]) mkdirSync(directory, { recursive: true });
+  // What Gradle downloaded stays: downloading is nobody's work here.
+  const { status, stderr } = spawnSync('rsync', ['-a', '--delete', '--exclude=/caches/modules-2', `${from}/`, `${to}/`], { encoding: 'utf8' });
+  assert.equal(status, 0, `rsync ${from} ${to}: ${stderr}`);
+};
+const labels = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ label }) => label)];
+for (const place of [...labels.map(rootOf), ...userCaches]) same(place, join(kept, basename(place)));
+const before = new Set(temporary && readdirSync(temporary));
+
+// The project as its setup left it, for a first run: nothing that an earlier
+// run built, cached or left running, whichever tool's it was. The commands
+// went one after another before, once each, and all but the first found the
+// user's caches filled: with Go's standard library compiled already, Testify
+// took 10 s under Supercov, where the plain run before it took 34.
+function asSetUp(variant) {
+  if (project.stop) shell(plainDir, project.stop, `stop-before-${variant}`, true);
+  for (const place of [rootOf(variant), ...userCaches]) same(join(kept, basename(place)), place);
+  for (const entry of temporary ? readdirSync(temporary) : []) {
+    if (before.has(entry)) continue;
+    try {
+      rmSync(join(temporary, entry), { recursive: true, force: true });
+    } catch {
+      // Another user's, as the system's services have.
+    }
+  }
+}
+
 // A first run configures the build where one has to be configured: Supercov
 // does it for its own copy, inside its run, so the others' is timed too.
 const configured = (kind, dir, command) =>
@@ -852,16 +900,20 @@ function measure(variant, round, kind) {
   }
 }
 
-const variants = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ label }) => label)];
-// The cold runs fill each clone's caches (Cargo's target, Go's build cache,
-// Supercov's instrumented build) and are reported apart.
-for (const variant of variants) measure(variant, 0, 'cold');
-// The second run in a checkout is the first to keep what a later one reuses
-// (Go's linked binaries, Ruby's compiled files), so it is reported apart too.
-for (const variant of variants) measure(variant, 0, 'second');
+const inTurn = (round) => (round % 2 === 0 ? labels : [...labels].reverse());
+// First runs, reported apart: each has everything to build, as in CI.
+for (let round = 0; round < Number(process.env.SPEED_FIRST_ROUNDS ?? 3); round += 1) {
+  for (const variant of inTurn(round)) {
+    asSetUp(variant);
+    measure(variant, round, 'cold');
+  }
+}
+// They leave the user's caches as the last of them did: a run of each fills
+// those again. It is the second run in its checkout, the first to keep what a
+// later one reuses (Go's linked binaries, Ruby's compiled files).
+for (const variant of labels) measure(variant, 0, 'second');
 for (let round = 0; round < rounds; round += 1) {
-  const order = round % 2 === 0 ? variants : [...variants].reverse();
-  for (const variant of order) measure(variant, round, 'warm');
+  for (const variant of inTurn(round)) measure(variant, round, 'warm');
 }
 
 // Right after an edit of one source file, where the project names one: each
@@ -875,7 +927,7 @@ if (project.edit) {
     // second out for builds that compare times by whole seconds.
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
     for (const [dir, text] of originals) writeFileSync(join(dir, file), editedText(language, file, text, round));
-    for (const variant of round % 2 === 0 ? variants : [...variants].reverse()) measure(variant, round, 'edited');
+    for (const variant of inTurn(round)) measure(variant, round, 'edited');
   }
   for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
 }
@@ -950,9 +1002,8 @@ const median = (values) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 const warm = (variant) => all.filter((sample) => sample.kind === 'warm' && sample.variant === variant);
-const once = (variant, kind) => all.find((sample) => sample.kind === kind && sample.variant === variant)?.seconds.toFixed(2);
-const edited = (variant) => {
-  const runs = all.filter((sample) => sample.kind === 'edited' && sample.variant === variant);
+const middle = (variant, kind) => {
+  const runs = all.filter((sample) => sample.kind === kind && sample.variant === variant);
   return runs.length ? median(runs.map((sample) => sample.seconds)).toFixed(2) : '';
 };
 const plain = median(warm('plain').map((sample) => sample.seconds));
@@ -960,17 +1011,17 @@ const lines = [
   `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
   ...(native ? ['', `native: \`${project.native}\``] : []),
   '',
-  '| Variant | Cold s | Second s | After an edit s (median) | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
+  '| Variant | First s (median) | Second s | After an edit s (median) | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
   '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
 ];
-for (const variant of variants) {
+for (const variant of labels) {
   const runs = warm(variant);
   const seconds = median(runs.map((sample) => sample.seconds));
   const phase = (key) => {
     const values = runs.map((sample) => sample.timings?.[key]).filter((value) => typeof value === 'number');
     return values.length ? (median(values) / 1000).toFixed(2) : '';
   };
-  lines.push(`| ${variant} | ${once(variant, 'cold')} | ${once(variant, 'second')} | ${edited(variant)} | ${seconds.toFixed(3)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
+  lines.push(`| ${variant} | ${middle(variant, 'cold')} | ${middle(variant, 'second')} | ${middle(variant, 'edited')} | ${seconds.toFixed(3)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
 }
 const statuses = all.map((sample) => `${sample.variant}:${sample.status}`);
 lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
