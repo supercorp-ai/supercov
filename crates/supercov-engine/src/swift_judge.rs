@@ -728,6 +728,28 @@ fn apart(noticed: &[Said], mut ask: impl FnMut(usize, bool) -> Ended) -> Said {
     Said::Survived
 }
 
+/// A short first group is worth its process only where a long selection
+/// follows it. Keep the plan's order within the group. Charge a millisecond
+/// even to tests that finished within a tick of the clock.
+fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usize> {
+    let mut budget = 50;
+    let mut short = Vec::new();
+    let mut left = 0u64;
+    for &test in tests {
+        let cost = milliseconds(test).max(1);
+        if cost <= budget {
+            short.push(test);
+            budget -= cost;
+        } else {
+            left = left.saturating_add(cost);
+        }
+    }
+    if left < 500 {
+        short.clear();
+    }
+    short
+}
+
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
     fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize) -> usize {
@@ -746,7 +768,9 @@ impl Trial<'_> {
                 return;
             }
             let started = Instant::now();
-            let said = self.tried(mutant);
+            let early = self.short_failure(mutant);
+            let confirmed = early.is_some();
+            let said = early.unwrap_or_else(|| self.tried(mutant));
             let Said::Killed { line, by } = &said else {
                 if matches!(said, Said::Late(_)) && self.held_up(mutant, 2) {
                     alone
@@ -758,7 +782,7 @@ impl Trial<'_> {
                 }
                 return;
             };
-            if self.again(mutant, *by) {
+            if confirmed || self.again(mutant, *by) {
                 self.record(mutant, &said, started);
                 killed
                     .lock()
@@ -820,6 +844,33 @@ impl Trial<'_> {
             self.record(mutant, &self.compared(mutant, true), started);
         }
         doubts
+    }
+
+    /// XCTest decides the order of the test names it is given. Ask the
+    /// cheap tests first when otherwise they would wait behind long ones.
+    /// Only a named failure, reproduced on its own with both unmutated
+    /// controls passing, can end the search. Everything else, even a
+    /// timeout, goes to the ordinary full selection.
+    fn short_failure(&self, mutant: &Judged) -> Option<Said> {
+        if mutant.tests.len() < 2 || !mutant.tests.iter().all(|i| self.tests[*i].is_xctest) {
+            return None;
+        }
+        let short = first_group(&mutant.tests, |i| self.tests[i].milliseconds);
+        if short.is_empty() {
+            return None;
+        }
+        let starts = self.starts_of(&short, false);
+        let start = starts.first()?;
+        let Ended::Failed(line, running) = self.one(start, mutant.number) else {
+            return None;
+        };
+        let by = self.culprit(&line, running.as_deref(), &start.tests)?;
+        let alone = self.starts_of(&[by], false);
+        let test = alone.first()?;
+        (self.passes(start)
+            && self.passes(test)
+            && matches!(self.one(test, mutant.number), Ended::Failed(..)))
+        .then_some(Said::Killed { line, by: Some(by) })
     }
 
     /// Whether the tests of a mutant that is late take that `part` of their
@@ -1578,6 +1629,16 @@ mod tests {
         assert_eq!(once, passed);
         assert_eq!(with_room(&room, 3, 5, |_| None), out_of_memory(5));
         assert_eq!(with_room(&room, 3, 3, |_| None), out_of_memory(3));
+    }
+
+    #[test]
+    fn only_long_selections_get_a_short_first_group() {
+        let costs = [5, 800, 44, 0, 7];
+        let first = |order: &[usize]| first_group(order, |test| costs[test]);
+        assert_eq!(first(&[0, 1, 2, 3, 4]), [0, 2, 3]);
+        assert_eq!(first(&[4, 3, 0, 2, 1]), [4, 3, 0]);
+        assert!(first(&[2, 0, 4]).is_empty());
+        assert!(first(&[1]).is_empty());
     }
 
     #[test]
