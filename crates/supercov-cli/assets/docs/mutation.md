@@ -1624,9 +1624,13 @@ reversing their verdicts in the third round. Replacing `<` with `<=` at
 [`swift test` three times](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
 gave one index error and two passes. The unmodified suite passed.
 
-On Vapor the three pairs disagreed on 13 distinct changes. In earlier checks
-even unmodified Vapor crashed in three of nine runs. We report each round
-separately because the results vary.
+On Vapor the tools disagreed on 13 distinct changes. We
+[applied each one separately](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
+and ran all 584 tests three times. Twelve changes passed every time, as
+Supercov reported. Replacing `..<` with `...` on line 186 of `FileIO.swift`
+made the byte-range test fail in all three runs. Muter caught this change
+in all three rounds. Supercov caught it twice and **missed it in round
+three**. Supercov recorded 29 selected tests in each round.
 
 ## Cost, and turning it off
 
