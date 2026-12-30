@@ -1,0 +1,36 @@
+[
+ {
+  "at": [
+   "Sources/ArgumentParser/Parsing/SplitArguments.swift",
+   547,
+   17,
+   "ConditionalBoundaryReplacement"
+  ],
+  "row": {
+   "original": "<",
+   "replacement": "<=",
+   "span": {
+    "start": [
+     547,
+     17
+    ],
+    "end": [
+     547,
+     18
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 0,
+    "muter": "Killed",
+    "supercov": "survived"
+   },
+   {
+    "round": 2,
+    "muter": "Survived",
+    "supercov": "killed"
+   }
+  ]
+ }
+]

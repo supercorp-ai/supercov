@@ -26,7 +26,7 @@ SRC = os.path.join(WORK, NAME)
 ROUNDS = int(os.environ.get("ROUNDS", "3"))
 TRIES = 4
 TESTS = SPEC.get("tests", [])
-SUPERCOV = os.environ["SUPERCOV_BIN"]
+SUPERCOV = None
 ROWS = []
 SUMMARY = {"project": NAME, "commit": SPEC["commit"]}
 
@@ -279,6 +279,7 @@ def by_hand(differ):
         source = open(path, "rb").read()
         starts = [0] + [at + 1 for at, letter in enumerate(source) if letter == 10]
         begin, end = (starts[line - 1] + column - 1 for line, column in (row["span"]["start"], row["span"]["end"]))
+        assert source[begin:end] == row["original"].encode(), one["at"]
         one |= {"original": row["original"], "replacement": row["replacement"], "by hand": []}
         try:
             open(path, "wb").write(source[:begin] + row["replacement"].encode() + source[end:])
@@ -323,9 +324,8 @@ os.makedirs(SRC, exist_ok=True)
 for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{SPEC['repo']}.git"], ["fetch", "-q", "--depth", "1", "origin", SPEC["commit"]], ["checkout", "-q", "FETCH_HEAD"]):
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
-try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
-finally:
-    json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
+with open(os.path.join(HERE, NAME + "-checks.json")) as checks:
+    disputed = json.load(checks)
+SUMMARY["differ"] = by_hand(disputed)
+json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))

@@ -1,0 +1,404 @@
+[
+ {
+  "at": [
+   "Sources/Vapor/Utilities/BaseN.swift",
+   142,
+   21,
+   "ConditionalBoundaryReplacement"
+  ],
+  "row": {
+   "original": ">",
+   "replacement": ">=",
+   "span": {
+    "start": [
+     142,
+     21
+    ],
+    "end": [
+     142,
+     22
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 0,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/Date+RFC1123.swift",
+   58,
+   28,
+   "ConditionalBoundaryReplacement"
+  ],
+  "row": {
+   "original": "<",
+   "replacement": "<=",
+   "span": {
+    "start": [
+     58,
+     28
+    ],
+    "end": [
+     58,
+     29
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 0,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/File.swift",
+   26,
+   24,
+   "ConditionalBoundaryReplacement"
+  ],
+  "row": {
+   "original": ">",
+   "replacement": ">=",
+   "span": {
+    "start": [
+     26,
+     24
+    ],
+    "end": [
+     26,
+     25
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 0,
+    "muter": "Killed",
+    "supercov": "survived"
+   },
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/URI.swift",
+   118,
+   127,
+   "SwapBooleanLiteral"
+  ],
+  "row": {
+   "original": "true",
+   "replacement": "false",
+   "span": {
+    "start": [
+     118,
+     127
+    ],
+    "end": [
+     118,
+     131
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 0,
+    "muter": "Killed",
+    "supercov": "survived"
+   },
+   {
+    "round": 1,
+    "muter": "Killed",
+    "supercov": "survived"
+   },
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/URI.swift",
+   122,
+   101,
+   "SwapBooleanLiteral"
+  ],
+  "row": {
+   "original": "false",
+   "replacement": "true",
+   "span": {
+    "start": [
+     122,
+     101
+    ],
+    "end": [
+     122,
+     106
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 0,
+    "muter": "Killed",
+    "supercov": "survived"
+   },
+   {
+    "round": 1,
+    "muter": "Killed",
+    "supercov": "survived"
+   },
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/Array+Random.swift",
+   3,
+   37,
+   "SwapRangeOperator"
+  ],
+  "row": {
+   "original": "...",
+   "replacement": "..<",
+   "span": {
+    "start": [
+     3,
+     37
+    ],
+    "end": [
+     3,
+     40
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 1,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/BaseN.swift",
+   149,
+   52,
+   "ConditionalBoundaryReplacement"
+  ],
+  "row": {
+   "original": "<",
+   "replacement": "<=",
+   "span": {
+    "start": [
+     149,
+     52
+    ],
+    "end": [
+     149,
+     53
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 1,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/DirectoryConfiguration.swift",
+   39,
+   56,
+   "SwapTernary"
+  ],
+  "row": {
+   "original": "\"./\" : cwd",
+   "replacement": "cwd : \"./\"",
+   "span": {
+    "start": [
+     39,
+     46
+    ],
+    "end": [
+     39,
+     56
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 1,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/ByteCount.swift",
+   54,
+   73,
+   "ChangeLogicalConnector"
+  ],
+  "row": {
+   "original": "||",
+   "replacement": "&&",
+   "span": {
+    "start": [
+     54,
+     73
+    ],
+    "end": [
+     54,
+     75
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/File.swift",
+   26,
+   24,
+   "RelationalOperatorReplacement"
+  ],
+  "row": {
+   "original": ">",
+   "replacement": "<=",
+   "span": {
+    "start": [
+     26,
+     24
+    ],
+    "end": [
+     26,
+     25
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/FileIO.swift",
+   186,
+   35,
+   "SwapRangeOperator"
+  ],
+  "row": {
+   "original": "..<",
+   "replacement": "...",
+   "span": {
+    "start": [
+     186,
+     35
+    ],
+    "end": [
+     186,
+     38
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/URI.swift",
+   53,
+   97,
+   "SwapBooleanLiteral"
+  ],
+  "row": {
+   "original": "true",
+   "replacement": "false",
+   "span": {
+    "start": [
+     53,
+     97
+    ],
+    "end": [
+     53,
+     101
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ },
+ {
+  "at": [
+   "Sources/Vapor/Utilities/URI.swift",
+   124,
+   32,
+   "ConditionalBoundaryReplacement"
+  ],
+  "row": {
+   "original": ">",
+   "replacement": ">=",
+   "span": {
+    "start": [
+     124,
+     32
+    ],
+    "end": [
+     124,
+     33
+    ]
+   }
+  },
+  "rounds": [
+   {
+    "round": 2,
+    "muter": "Killed",
+    "supercov": "survived"
+   }
+  ]
+ }
+]
