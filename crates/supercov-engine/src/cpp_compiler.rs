@@ -97,34 +97,35 @@ pub(crate) struct Compiled {
 
 /// The name a program was started by.
 fn name_of(program: &Path) -> String {
-    let name = program.file_name().unwrap_or_default().to_string_lossy();
+    without_exe(&program.file_name().unwrap_or_default().to_string_lossy()).to_owned()
+}
+
+fn without_exe(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((name, ending)) if ending.eq_ignore_ascii_case("exe") => name.to_owned(),
-        _ => name.into_owned(),
+        Some((stem, ending)) if ending.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
     }
 }
 
-/// Every compiler there may be, and those of `programs` that are one by
-/// their name.
-fn compiler_names(programs: &BTreeSet<String>) -> BTreeSet<String> {
-    let known = COMPILERS.iter().chain(&LAUNCHERS).chain(&OF_WINDOWS);
-    let mut names = known
-        .map(|name| (*name).to_owned())
-        .collect::<BTreeSet<_>>();
-    let named = programs.iter().filter(|name| {
-        let Some((kind, version)) = name.rsplit_once('-') else {
-            return false;
-        };
-        let numbered = version.starts_with(|first: char| first.is_ascii_digit())
-            && version
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.');
-        // `x86_64-linux-gnu-gcc`, and with a version `…-gcc-14`.
-        let compiler = |name: &str| COMPILERS.contains(&name.rsplit('-').next().unwrap_or(name));
-        numbered && compiler(kind) || compiler(name)
-    });
-    names.extend(named.cloned());
-    names
+/// A compiler or launcher that needs a link in the copy.
+fn compiler_name(name: &str) -> bool {
+    if LAUNCHERS.contains(&name) || OF_WINDOWS.contains(&name) {
+        return true;
+    }
+    // `x86_64-linux-gnu-gcc`, and with a version `…-gcc-14`.
+    let Some((kind, version)) = name.rsplit_once('-') else {
+        return COMPILERS.contains(&name);
+    };
+    let numbered = version.starts_with(|first: char| first.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    let compiler = if numbered {
+        kind.rsplit('-').next().unwrap_or(kind)
+    } else {
+        version
+    };
+    COMPILERS.contains(&compiler)
 }
 
 /// Makes the directory of tools of `state`: each a link to `program`, which
@@ -145,25 +146,26 @@ pub(crate) fn make_tools(state: &State, program: &Path, paths: &OsStr) -> Result
     };
     #[cfg(windows)]
     link(program, &tools.join(executable(VISUAL_STUDIO))).map_err(failed)?;
-    let real = names_in(paths, None);
-    let names = compiler_names(&real).into_iter();
     // One that is not here is not here for the project's build either.
-    let mut linked = names
-        .filter(|name| real.contains(name))
-        .map(|name| link(program, &tools.join(executable(&name))));
-    linked.try_for_each(|linked| linked).map_err(failed)
+    names_in(paths, compiler_name)
+        .into_iter()
+        .try_for_each(|name| link(program, &tools.join(executable(&name))).map_err(failed))
 }
 
 fn executable(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// The names of the programs in `paths`, but for those in `except`.
-fn names_in(paths: &OsStr, except: Option<&Path>) -> BTreeSet<String> {
+/// Keep only the names we need before sorting and removing duplicates.
+fn names_in(paths: &OsStr, keep: impl Fn(&str) -> bool) -> BTreeSet<String> {
     std::env::split_paths(paths)
-        .filter(|directory| Some(directory.as_path()) != except)
         .flat_map(|directory| fs::read_dir(directory).into_iter().flatten().flatten())
-        .map(|entry| name_of(Path::new(&entry.file_name())))
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let text = file.to_string_lossy();
+            let name = without_exe(&text);
+            keep(name).then(|| name.to_owned())
+        })
         .collect()
 }
 
@@ -1465,25 +1467,32 @@ mod tests {
             "gcc-14",
             "x86_64-linux-gnu-g++",
             "arm-none-eabi-gcc-9.2",
+            "c++",
+            "ccache",
+            "clang-cl.EXE",
             "clang-tidy",
             "clang-format-18",
             "gcc-ar",
             "python3-12",
+            "ccache-2",
+            "gcc-8x",
+            "cc1",
         ] {
             std::fs::write(directory.path().join(name), "").unwrap();
         }
-        let names = compiler_names(&names_in(directory.path().as_os_str(), None));
-        let odd = names.iter().filter(|name| name.contains('-'));
+        let paths = std::env::join_paths([directory.path(), directory.path()]).unwrap();
+        let names = names_in(&paths, compiler_name);
         assert_eq!(
-            odd.collect::<Vec<_>>(),
+            names.into_iter().collect::<Vec<_>>(),
             [
                 "arm-none-eabi-gcc-9.2",
+                "c++",
+                "ccache",
                 "clang-cl",
                 "gcc-14",
                 "x86_64-linux-gnu-g++"
             ]
         );
-        assert!(names.contains("c++") && names.contains("ccache"));
     }
 
     #[test]
@@ -1980,7 +1989,7 @@ mod stand_ins {
         let make = || make_tools(&yard.state, &yard.compiler, bin.as_os_str());
         make().unwrap();
         make().unwrap();
-        let mut made = names_in(yard.state.tools().as_os_str(), None).into_iter();
+        let mut made = names_in(yard.state.tools().as_os_str(), |_| true).into_iter();
         assert_eq!(made.next().as_deref(), Some("gcc"));
         assert_eq!(made.next().as_deref(), Some(LAUNCHER));
         assert_eq!(made.next(), None);
