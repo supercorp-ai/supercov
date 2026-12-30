@@ -1769,7 +1769,12 @@ struct GradleScript {
 /// The root script of `build`, one of [`gradle_builds`], with what the
 /// listeners of its modules need and its tests always run. `tested` are the
 /// project's modules whose tests a listener is compiled with.
-fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> GradleScript {
+fn gradle_script(
+    workspace: &Path,
+    build: &str,
+    tested: &[&JvmModule],
+    direct: bool,
+) -> GradleScript {
     let directory = workspace.join(build);
     let own = tested
         .iter()
@@ -1806,7 +1811,8 @@ fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> Gradle
         } else {
             "build.gradle"
         });
-    let kotlin = name.ends_with(".kts");
+    let init = direct && build == "." && name.ends_with(".kts");
+    let kotlin = name.ends_with(".kts") && !init;
     let existing = fs::read_to_string(directory.join(name)).unwrap_or_default();
     // The build's own version catalog, or the one it shares with the project.
     let catalog = [directory.as_path(), workspace]
@@ -1836,6 +1842,15 @@ fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> Gradle
     if build != "." {
         let added = text.split_off(existing.len());
         text.push_str(&format!("\nif (project == rootProject) {{{added}}}\n"));
+    }
+    if init {
+        let added = &text[existing.len()..];
+        return GradleScript {
+            name: ".supercov/init.gradle".into(),
+            text: format!("if (gradle.parent == null) {{{added}}}\n"),
+            launcher,
+            vintage,
+        };
     }
     GradleScript {
         name: if build == "." {
@@ -2338,7 +2353,12 @@ fn instrument_prepared(
             gradle_builds(workspace, &modules).iter().try_for_each(
                 |build| -> Result<(), String> {
                     keep_own_configuration(workspace, build)?;
-                    let script = gradle_script(workspace, build, &tested);
+                    let script = gradle_script(
+                        workspace,
+                        build,
+                        &tested,
+                        command.first().is_some_and(|word| word == "./gradlew") && strong.is_none(),
+                    );
                     // fault-site: jvm-run.instrument-workspace.write-3
                     write(&workspace.join(&script.name), &script.text)?;
                     added_vintage |= script.vintage;
@@ -3374,6 +3394,19 @@ pub fn run_direct_jvm(
             }
 
             let mut command = request.command.clone();
+            if instrumented
+                .reruns_tests
+                .iter()
+                .any(|name| name == ".supercov/init.gradle")
+            {
+                command.splice(
+                    1..1,
+                    [
+                        "--init-script".to_owned(),
+                        ".supercov/init.gradle".to_owned(),
+                    ],
+                );
+            }
             // Apache RAT fails the build on a file without a license header, and
             // Supercov's runtime and listeners in the copy are such files: every
             // Apache Commons project stopped before its first test.

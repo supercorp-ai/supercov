@@ -610,12 +610,12 @@ const projects = {
   // are taken away.
   'jvm-kotlinpoet': {
     edit: 'kotlinpoet/src/main/java/com/squareup/kotlinpoet/Util.kt',
-    native: `./gradlew -q --init-script ${resolve(import.meta.dirname, 'jacoco-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:jacocoTestReport`,
+    native: `./gradlew -q --profile --init-script ${resolve(import.meta.dirname, 'jacoco-init.gradle')} :kotlinpoet:cleanTest :kotlinpoet:test :kotlinpoet:jacocoTestReport`,
     nativeReport: 'kotlinpoet/build/reports/jacoco/test/jacocoTestReport.csv',
     repo: 'https://github.com/square/kotlinpoet', ref: '1.14.2',
     setup: './gradlew -q :kotlinpoet:test && ./gradlew -q clean',
     stop: './gradlew -q --stop',
-    test: './gradlew -q :kotlinpoet:cleanTest :kotlinpoet:test',
+    test: './gradlew -q --profile :kotlinpoet:cleanTest :kotlinpoet:test',
   },
 };
 
@@ -906,6 +906,14 @@ for (let round = 0; round < Number(process.env.SPEED_FIRST_ROUNDS ?? 3); round +
   for (const variant of inTurn(round)) {
     asSetUp(variant);
     measure(variant, round, 'cold');
+    const root = rootOf(variant);
+    const files = spawnSync('find', [root, '-path', '*/reports/profile/profile-*.html'], { encoding: 'utf8' }).stdout.trim();
+    for (const [i, file] of files.split('\n').filter(Boolean).entries()) {
+      writeFileSync(join(output, `profile-${variant}-${round}-${i}.html`), readFileSync(file));
+    }
+    const xml = spawnSync('find', [root, '-path', '*/test-results/test/TEST-*.xml'], { encoding: 'utf8' }).stdout.trim();
+    const counts = xml.split('\n').filter(Boolean).map(file => readFileSync(file, 'utf8').match(/<testsuite [^>]+>/)?.[0]);
+    writeFileSync(join(output, `counts-${variant}-${round}.json`), JSON.stringify(counts.sort()));
   }
 }
 // They leave the user's caches as the last of them did: a run of each fills
