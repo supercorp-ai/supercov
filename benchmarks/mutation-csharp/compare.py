@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from verdicts import COMMENT, FOUND, compare, edited, stryker_rows, verdicts
+from verdicts import COMMENT, FOUND, compare, edited, stryker_rows, test_counts, verdicts
 
 STRYKER = "5.2.0"
 supercov, name, out = str(Path(sys.argv[1]).resolve()), sys.argv[2], Path(sys.argv[3]).resolve()
@@ -64,6 +64,7 @@ def with_supercov():
     leave_out(at)
     seconds = []
     rounds = []
+    outcomes = []
     for suffix in ("-first", ""):
         measured = timed("Supercov measures", [supercov, "--", *test], at, SUPERCOV_MUTANTS="1")
         tried = timed("Supercov tries its mutants", [supercov, "runs", "latest", "mutants", "test"], at)
@@ -73,8 +74,13 @@ def with_supercov():
         ).stdout
         (out / f"supercov{suffix}.jsonl").write_bytes(listed)
         rounds.append(verdicts(listed))
+        result = subprocess.check_output([supercov, "runs", "latest", "--json"], cwd=at)
+        data = json.loads(result)["data"]
+        if not data["valid"] or data["stale"] or data["testExitCode"] != 0 or data["measurement"]["evidenceCorruptions"]:
+            raise ValueError(f"{name}: invalid coverage run")
+        outcomes.append(data["testOutcomes"])
     first, again = rounds
-    return seconds, first, again
+    return seconds, first, again, outcomes
 
 
 def annotate(at):
@@ -111,7 +117,7 @@ def with_stryker():
         # A path of the clone, whole or from its root on.
         file = os.path.relpath(file, at) if os.path.isabs(file) else file
         rows.extend(stryker_rows(file, entry, settings["annotate"]))
-    return seconds, rows
+    return seconds, rows, report
 
 
 def by_hand(disagreements):
@@ -137,14 +143,15 @@ def by_hand(disagreements):
                "disagreedIn": rounds}
 
 
-times, ours, again = with_supercov()
-stryker_time, theirs = with_stryker()
+times, ours, again, outcomes = with_supercov()
+stryker_time, theirs, report = with_stryker()
 # Room for the last clone, on a runner's small disk.
 shutil.rmtree(work / "stryker")
 (first, repeated), differ = compare(ours, again, theirs)
 summary = {
     "project": name,
     "filter": selection,
+    "tests": test_counts(outcomes, report),
     "changedOnRepeat": [
         {"id": key, "first": status, "again": again[key]} for key, status in ours.items() if status != again[key]
     ],

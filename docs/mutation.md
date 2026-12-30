@@ -1529,7 +1529,13 @@ batching test failed six times and passed twice. We count this as a
 disagreement. Four other results switched between a timeout and a test
 failure. Both count as detected.
 
-The workflow now saves both reports and rejects failed commands.
+The workflow now saves both reports, rejects failed commands and checks
+Supercov's test outcomes across the two rounds. Stryker.NET reports
+discovered test IDs, which do not always match the number of cases in
+the test runner's summary. GuardClauses had 823 IDs and 953 cases,
+MoreLINQ 2,378 and 2,387, FluentValidation 843 and 895, Polly.Core 746
+and 825, and Serilog 780 and 780. The same filters do not establish
+that both tools ran every data row.
 
 ### C and C++, against Mull 0.40.0
 
@@ -1634,6 +1640,12 @@ Supercov reported. Replacing `..<` with `...` on line 186 of `FileIO.swift`
 made the byte-range test fail in all three runs. Muter caught this change
 in all three rounds. Supercov caught it twice and **missed it in round
 three**. Supercov recorded 29 selected tests in each round.
+
+In a [follow-up](https://github.com/supercorp-ai/supercov/actions/runs/52786012850)
+Supercov selected both range tests. The 29 selected tests passed 12 times
+without the change and failed all 12 times with it. Running just the two
+range tests together with plain `swift test` gave ten passes without the
+change, then eight failures and two passes with it.
 
 ## Cost, and turning it off
 

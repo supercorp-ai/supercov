@@ -50,7 +50,8 @@ jobs:
     needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # Leave ten minutes for the logs even when the comparison times out.
+    timeout-minutes: ${{ matrix.project == 'eshop' && 190 || 130 }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +76,8 @@ jobs:
           name: supercov-bin
           path: ${{ runner.temp }}/bin
       - run: python3 -m unittest discover -s benchmarks/mutation-csharp
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
+      - timeout-minutes: ${{ matrix.project == 'eshop' && 180 || 120 }}
+        run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

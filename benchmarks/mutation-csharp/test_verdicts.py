@@ -1,6 +1,6 @@
 import unittest
 
-from verdicts import COMMENT, compare, edited, stryker_rows, verdicts
+from verdicts import COMMENT, compare, edited, stryker_rows, test_counts as counts_of_tests, verdicts
 
 
 ID = "Foo.cs:1:4-1:9:BooleanLiteral:false"
@@ -46,3 +46,14 @@ class Verdicts(unittest.TestCase):
         for place in [(0, 1, 1, 1), (2, 6, 2, 6), (2, 3, 2, 7), (2, 1, 2, 99)]:
             with self.assertRaises(ValueError):
                 edited(data, ("a.cs", *place), "!=")
+
+    def test_check_both_rounds_and_report_distinct_discovery_ids(self):
+        outcomes = dict(passed=5, skipped=1, failed=0, flaky=0, timedOut=0, unknown=0, unstarted=0, interrupted=0)
+        files = {"testFiles": {"tests.cs": {"tests": [{"id": "one"}, {"id": "two"}]}}}
+        self.assertEqual(counts_of_tests([outcomes, outcomes], files)["strykerTestIds"], 2)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            counts_of_tests([outcomes, dict(outcomes, passed=4)], files)
+        with self.assertRaisesRegex(ValueError, "unsuccessful"):
+            counts_of_tests([dict(outcomes, failed=1)] * 2, files)
+        with self.assertRaisesRegex(ValueError, "discovered no tests"):
+            counts_of_tests([outcomes, outcomes], {"testFiles": {}})

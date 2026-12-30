@@ -73,6 +73,20 @@ def edited(source, place, code):
     return bom + (text[:start] + code + text[end:]).encode()
 
 
+def test_counts(runs, report):
+    """Test cases in Supercov and test IDs discovered by Stryker.NET need not be one-to-one."""
+    first, again = runs
+    if first != again:
+        raise ValueError(f"Supercov test outcomes changed between rounds: {first} and {again}")
+    if first["passed"] < 1 or any(first[name] != 0 for name in
+                                  ("failed", "flaky", "unknown", "unstarted", "interrupted", "timedOut")):
+        raise ValueError(f"unsuccessful Supercov test run: {first}")
+    found = {test["id"] for source in report["testFiles"].values() for test in source["tests"]}
+    if not found:
+        raise ValueError("Stryker.NET discovered no tests")
+    return {"supercov": first, "strykerTestIds": len(found)}
+
+
 def verdicts(listed):
     rows = {}
     for mutant in map(json.loads, listed.splitlines()):
