@@ -4,7 +4,9 @@
 const ordered = new Set(['conditions', 'values', 'witness', 'span', 'start', 'end']);
 
 export function answerOrder(key, items) {
-  if (items.length < 2 || ordered.has(key)) return items;
+  // A journal starts with a scope. Later hits can inherit it, so sorting
+  // its records can move an observation to a different phase or attempt.
+  if (items.length < 2 || ordered.has(key) || key?.startsWith('server/')) return items;
   // Keep scalar lists and tuples in their original order unless we know
   // they are independent hits. The outer list of tuples may still sort.
   if (key !== 'hits' && items.some((item) => item === null || typeof item !== 'object')) return items;

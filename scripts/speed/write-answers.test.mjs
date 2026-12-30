@@ -22,6 +22,8 @@ test('decision values, condition order, source positions and probe table indexes
     ['witness', [{ outcome: true }, { outcome: false }]],
     ['points', ['z', 'a']],
     ['decisions', ['z', 'a']],
+    ['server/attempts/a.jsonl', [{ type: 'values', scope: { phase: 'test' } }, { type: 'hit' }]],
+    ['server/background/b.jsonl', [{ type: 'values' }, { type: 'hit' }]],
     ['start', [23, 12]],
     ['end', [23, 14]],
   ]) {
