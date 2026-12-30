@@ -7,7 +7,7 @@ import test from "node:test";
 
 process.env.SUPERCOV_RUN_ID = "function-text";
 const runtimeUrl = pathToFileURL(resolve(import.meta.dirname, "../../runtime/javascript/runtime.mjs")).href;
-const { registerProbeV2, strongSlot } = await import(runtimeUrl);
+const { registerProbeV2, strongSlot, withRequestPhase } = await import(runtimeUrl);
 
 const native = Function.prototype.toString;
 const definition = () => ({ key: "function-text", points: 8, decisionWidths: [1], defaultCount: 1 });
@@ -67,6 +67,19 @@ test("a helper around a value gives back the value where the text runs", async (
   const [one, two] = [["1:1", 3, 1], ["9:9", 40, 2]].map(([at, point, call]) =>
     `${written(`(a) => __supercovCompareV229(\`a.js:${at}\`,((_scCall${call}=0),__scRV24(__scF7,${point},a.b)),1,0)`, [...HELPERS, "_scCall2"])}`);
   assert.equal(one, two);
+});
+
+test("request registration keeps arrays and options, and a handler shows its own source", () => {
+  const handlers = [() => {}, () => {}];
+  for (const value of [handlers, { fn: handlers[0] }, null, undefined])
+    assert.equal(withRequestPhase(value), value);
+  const handler = written("(request) => {__scH10(1);return request.url;}");
+  const wrapped = withRequestPhase(handler);
+  assert.notEqual(wrapped, handler);
+  assert.equal(wrapped.toString(), "(request) => {return request.url;}");
+  assert.equal(Function.prototype.toString.call(withRequestPhase(wrapped)), handler.toString());
+  assert.equal(String(withRequestPhase(handlers[0])), String(handlers[0]));
+  assert.equal(withRequestPhase(function (n) { return this.value + n; }).call({ value: 2 }, 3), 5);
 });
 
 test("only the text of a measured function changes", () => {

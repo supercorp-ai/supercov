@@ -3000,8 +3000,11 @@ installNodeRequestPropagation();
 function servedRequestContext(context) {
   return context !== void 0 && context[REQUEST_LIFETIME] !== void 0 ? context : void 0;
 }
+// Frameworks also use on("request", value) for options or an array of
+// hooks. Only a callable can be invoked in a request's context.
+const requestHandlers = /* @__PURE__ */ new WeakMap();
 function withRequestPhase(handler, event) {
-  if (!serverPhaseStorage)
+  if (!serverPhaseStorage || typeof handler !== "function")
     return handler;
   // A handler wrapped while a request was being served -- a route module a
   // framework loads on its first request, as Next.js does -- belongs to no
@@ -3009,7 +3012,7 @@ function withRequestPhase(handler, event) {
   // test (a webhook from a mock) ran as that attempt's, in a strong pass with
   // its mutant rather than the one of the test that set the request off.
   const registeredContext = servedRequestContext(serverPhaseStorage.getStore()) ? {} : currentRequestContext();
-  return function coverageRequestPhase(...args) {
+  const wrapped = function coverageRequestPhase(...args) {
     var _a8, _b;
     const requestContext = args.map((argument) => requestCoverageContext(argument)).find((context2) => context2 !== void 0);
     // An untagged request to a test-owned server must not erase that server's
@@ -3039,6 +3042,10 @@ function withRequestPhase(handler, event) {
     };
     return requestContext !== void 0 || context.scope || context.phaseId ? serverPhaseStorage.run(context, withProbeV2Context, context, invoke) : invoke();
   };
+  // Elysia reads the handler's text to decide whether to await a result.
+  // Leave the original alone, including when a handler is wrapped twice.
+  builtinWeakMapSet.call(requestHandlers, wrapped, builtinWeakMapGet.call(requestHandlers, handler) || handler);
+  return wrapped;
 }
 // Whether a page already recorded `event`, recording it if not. Kept per
 // phase, so a first hit looks up its id alone: one key joining the phase, the
@@ -3316,7 +3323,8 @@ function tellTexts(made) {
     const native = functions.toString;
     const { toString } = {
       toString() {
-        const text = apply(native, this === toString ? native : this, []);
+        const original = builtinWeakMapGet.call(requestHandlers, this) || this;
+        const text = apply(native, original === toString ? native : original, []);
         if (!builtinIncludes.call(text, "__s"))
           return text;
         let told = builtinWeakMapGet.call(toldTexts, this);
