@@ -1519,9 +1519,13 @@ For Serilog both tools now skip `ILoggerDefaultMethodsShouldBeInSyncWithLogger`,
 which compares compiled code that instrumentation changes. Both rounds
 disagreed on the same six changes. Replaying them individually with plain
 tests gave five survivors, as Supercov reported. At `BatchingSink.cs` line
-287 the tests caught the change to a timeout comparison, as Stryker.NET
-reported. Four other results switched between a timeout and a test failure.
-Both count as detected.
+287 Stryker.NET caught the change from `completed == timeout` to
+`completed != timeout`. Supercov reported it survived both times. On a
+[separate replay](https://github.com/supercorp-ai/supercov/actions/runs/52779784505)
+all eight unmodified runs passed 780 tests. With the change, the same
+batching test failed six times and passed twice. We count this as a
+disagreement. Four other results switched between a timeout and a test
+failure. Both count as detected.
 
 The workflow now saves both reports and rejects failed commands.
 
