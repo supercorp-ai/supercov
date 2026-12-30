@@ -310,11 +310,15 @@ impl Toolchain {
         made.ok().map(|()| place)
     }
 
-    /// The rewriter, built the first time with this toolchain.
-    pub(crate) fn rewriter(&self, home: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn rewriter_directory(&self, home: &Path) -> PathBuf {
         let mut digest = Sha256::new();
         digest.update(&self.identity);
-        let place = home.join(format!("for-{}", short(digest)));
+        home.join(format!("for-{}", short(digest)))
+    }
+
+    /// The rewriter, built the first time with this toolchain.
+    pub(crate) fn rewriter(&self, home: &Path) -> Result<PathBuf, String> {
+        let place = self.rewriter_directory(home);
         made_whole(&place, |making| {
             let sources = SOURCES
                 .iter()

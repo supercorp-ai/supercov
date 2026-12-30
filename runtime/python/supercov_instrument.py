@@ -434,8 +434,16 @@ class _Inserter(ast.NodeTransformer):
     def visit_With(self, node: ast.With):
         return self._in_block(self.generic_visit, node)
 
+    def visit_Expr(self, node: ast.Expr) -> ast.AST:
+        if isinstance(node.value, (ast.Yield, ast.YieldFrom)):
+            node._scv_suspends = node.value._scv_statement = True
+            # Reserve the block for the finally that refreshes the slot.
+            return self._in_block(self.generic_visit, node)
+        return self.generic_visit(node)
+
     def visit_Yield(self, node: ast.AST) -> ast.AST:
-        self.askers = None
+        if not getattr(node, "_scv_statement", False):
+            self.askers = None
         return self.generic_visit(node)
 
     visit_YieldFrom = visit_Yield
@@ -661,11 +669,10 @@ class _Inserter(ast.NodeTransformer):
     def _hold(self, body: list, position: int) -> None:
         """Have a function with a loop take its slot once, `last, mark, own =
         hits().seen`, for its hits to store into: fetching it, a call, is most
-        of what a store costs. One in a loop first asks whether its byte was
+        of what a store costs. Each probe first asks whether its byte was
         last stored for this very slot, `if last[k] is not mark: own[k] = 1;
-        last[k] = mark`: a loop stores the same few bytes over and over, and a
-        look into a list costs a quarter of a store. A function without a loop
-        does each store once, and gains nothing.
+        last[k] = mark`. A test can call the same function in a loop of
+        its own, so the probes outside the loop can repeat too.
 
         A byte is in the slot as soon as anything has reached it, as ever: a
         process that is killed keeps it. Nothing is cleared between tests:
@@ -676,7 +683,8 @@ class _Inserter(ast.NodeTransformer):
         """
         once: list = []
         repeated: list = []
-        self._hits_of(body, once, repeated)
+        suspends: list = []
+        self._hits_of(body, once, repeated, suspends)
         if len(repeated) < FEWEST_REPEATED:
             return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
@@ -686,17 +694,21 @@ class _Inserter(ast.NodeTransformer):
             return ast.Name(id=of, ctx=context, lineno=line, col_offset=column, end_lineno=line, end_col_offset=column)
 
         for statements, index in once + repeated:
-            statements[index]._scv_byte.value = name(own, ast.Load())
-        for statements, index in repeated:
             hit = statements[index]
+            at = {"lineno": hit.lineno, "col_offset": hit.col_offset,
+                  "end_lineno": hit.lineno, "end_col_offset": hit.col_offset}
+            hit._scv_byte.value = ast.Name(id=own, ctx=_LOAD, **at)
+            # Its index is already positioned, either a constant or the
+            # local that accumulated a decision's vector. All three uses
+            # read it, no visitor changes it after this.
             byte = hit._scv_byte.slice
-
-            def asked(context: ast.expr_context) -> ast.expr:
-                return ast.Subscript(value=name(last, ast.Load()), slice=copy.deepcopy(byte), ctx=context)
-
-            other = ast.Compare(left=asked(ast.Load()), ops=[ast.IsNot()], comparators=[name(mark, ast.Load())])
-            kept = ast.Assign(targets=[asked(ast.Store())], value=name(mark, ast.Load()))
-            statements[index] = _at(ast.If(test=other, body=[hit, kept], orelse=[]), hit.lineno, hit.col_offset)
+            seen = ast.Name(id=last, ctx=_LOAD, **at)
+            tick = ast.Name(id=mark, ctx=_LOAD, **at)
+            check = ast.Subscript(value=seen, slice=byte, ctx=_LOAD, **at)
+            write = ast.Subscript(value=seen, slice=byte, ctx=_STORE, **at)
+            other = ast.Compare(left=check, ops=[ast.IsNot()], comparators=[tick], **at)
+            kept = ast.Assign(targets=[write], value=tick, **at)
+            statements[index] = ast.If(test=other, body=[hit, kept], orelse=[], **at)
         names = last, mark, own
         targets = [name(of, ast.Store()) for of in names]
         slot = ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[])
@@ -704,29 +716,45 @@ class _Inserter(ast.NodeTransformer):
             targets=[ast.Tuple(elts=targets, ctx=ast.Store())],
             value=ast.Attribute(value=slot, attr="seen", ctx=ast.Load()),
         )
+        # A generator can resume in a different test, even by throw()
+        # or close(). Release the slot before yielding and fetch the
+        # resuming context before running any more of the generator.
+        for statements, index in reversed(suspends):
+            statement = statements[index]
+            release = ast.Assign(
+                targets=[name(of, ast.Store()) for of in names], value=ast.Constant(value=None)
+            )
+            resume = _at(copy.deepcopy(fetch), statement.lineno, statement.col_offset)
+            around = ast.Try(body=[statement], handlers=[], orelse=[], finalbody=[resume])
+            statements[index:index + 1] = [
+                _at(release, statement.lineno, statement.col_offset),
+                ast.copy_location(around, statement),
+            ]
         clear = ast.Delete(targets=[name(of, ast.Del()) for of in names])
         inner = ast.Try(body=body[position:], handlers=[], orelse=[], finalbody=[_at(clear, line, column)])
         inner.lineno, inner.col_offset = line, column
         inner.end_lineno, inner.end_col_offset = body[-1].end_lineno, body[-1].end_col_offset
         body[position:] = [_at(fetch, line, column), inner]
 
-    def _hits_of(self, body: list, once: list, repeated: list) -> None:
+    def _hits_of(self, body: list, once: list, repeated: list, suspends: list) -> None:
         """Where the hits of a function are in its statements: those in the
         body of a loop into `repeated`."""
         for index, statement in enumerate(body):
             if getattr(statement, "_scv_byte", None) is not None:
                 once.append((body, index))
+            elif getattr(statement, "_scv_suspends", False):
+                suspends.append((body, index))
             elif not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 looped = isinstance(statement, (ast.For, ast.While))
                 for field, value in _fields(statement):
                     if type(value) is list and value:
                         into = repeated if looped and field == "body" else once
                         if isinstance(value[0], ast.stmt):
-                            self._hits_of(value, into, repeated)
+                            self._hits_of(value, into, repeated, suspends)
                         # Handlers and cases have statements of their own.
                         elif isinstance(value[0], (ast.ExceptHandler, _CASE)):
                             for item in value:
-                                self._hits_of(item.body, into, repeated)
+                                self._hits_of(item.body, into, repeated, suspends)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         outer = self.vectors, self.askers

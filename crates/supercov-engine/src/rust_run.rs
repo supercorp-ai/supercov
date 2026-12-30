@@ -792,6 +792,7 @@ fn run_direct_rust_timed(
                 .join(&request.run_id),
         )
         .map_err(|error| error.to_string())?;
+        crate::lifecycle::sweep_trash_in_background(&root);
         let evidence_publication_ms = elapsed_ms(publication_started);
         let timings = RunTimings {
             initialization_ms,

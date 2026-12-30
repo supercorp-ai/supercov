@@ -266,12 +266,33 @@ fn test_results(entries: &[EvidenceArchiveEntry]) -> Result<Vec<CheckedTestResul
     })
 }
 
+/// Bun appends snapshots while a callback runs. The newline commits one
+/// complete snapshot. A process stopped partway through the next one leaves
+/// the previous outcome and assertion phases intact. Keep the same single
+/// record in the archive as a writer that replaces its file atomically.
+fn last_bun_snapshot(entry: &mut EvidenceArchiveEntry) -> Result<(), String> {
+    let Some(attempt) = entry.path.strip_suffix(".bun.jsonl") else {
+        return Ok(());
+    };
+    if !attempt.starts_with("attempt-") || attempt.contains('/') {
+        return Ok(());
+    }
+    let bytes = &entry.contents;
+    let end = memchr::memrchr(b'\n', bytes)
+        .ok_or_else(|| format!("{} has no complete Bun snapshot", entry.path))?;
+    let start = memchr::memrchr(b'\n', &bytes[..end]).map_or(0, |at| at + 1);
+    entry.path = format!("{attempt}/mcdc.json");
+    entry.contents = bytes[start..end].to_vec();
+    Ok(())
+}
+
 fn javascript_archive_entries(
     mut entries: Vec<EvidenceArchiveEntry>,
     limitations: &[String],
     run_id: &str,
     exit_code: i32,
 ) -> Result<(Vec<EvidenceArchiveEntry>, Vec<CheckedTestResult>), String> {
+    entries.iter_mut().try_for_each(last_bun_snapshot)?;
     let mend = |entry: &mut EvidenceArchiveEntry| crate::recorded_json::mend(&mut entry.contents);
     let mut results = match test_results(&entries) {
         // The archive has what can be read of a test's title.
@@ -3468,7 +3489,26 @@ mod tests {
         };
         let good =
             serde_json::to_vec(&result(Some("a"), Some(0), Some(("w1", "a", 0)), true)).unwrap();
+        let snapshot = "attempt-a.bun.jsonl";
+        for before in [b"".as_slice(), b"{\"status\":\"unknown\"}\n"] {
+            let text = [before, &good, b"\n{\"status\":\"pass"].concat();
+            let saved = read(vec![entry(snapshot, &text)], 1).unwrap();
+            let record = saved
+                .iter()
+                .find(|e| e.path == "attempt-a/mcdc.json")
+                .unwrap();
+            assert_eq!(record.contents, good);
+        }
+        let mut unrelated = entry("other.bun.jsonl", b"");
+        last_bun_snapshot(&mut unrelated).unwrap();
+        unrelated.path = "attempt-logs/more.bun.jsonl".into();
+        last_bun_snapshot(&mut unrelated).unwrap();
         for (entries, said) in [
+            (vec![entry(snapshot, b"{")], "no complete Bun snapshot"),
+            (
+                vec![entry(snapshot, b"{}\n{\n")],
+                "invalid attempt-a/mcdc.json",
+            ),
             (
                 vec![entry("results/a/mcdc.json", b"{")],
                 "invalid results/a/mcdc.json",

@@ -21,6 +21,7 @@ export function testCounts(project, log) {
     return matches.reduce((totals, match) => match.slice(1).map((count, i) => (totals[i] ?? 0) + Number(count ?? 0)), []);
   };
   switch (project.split('-')[0]) {
+    case 'jvm': return add(/^JUnit totals: (\d+) (\d+) (\d+) (\d+)$/gm);
     case 'swift': {
       // XCTest prints each nested suite, then one overall total per
       // bundle. Swift Testing has its own total, frequently zero even
@@ -65,6 +66,49 @@ export function testCounts(project, log) {
   }
 }
 
+// The Maven and Gradle commands are quiet. Read what Surefire and Gradle
+// wrote for each suite, including tests skipped by either runner.
+export function junitCounts(reports) {
+  const sums = [0, 0, 0, 0];
+  for (const xml of reports) {
+    const suite = xml.match(/<testsuite\s[^>]*>/)?.[0];
+    const fields = ['tests', 'skipped', 'failures', 'errors'];
+    for (const [i, field] of fields.entries()) {
+      const match = suite?.match(new RegExp(`\\s${field}="(\\d+)"`));
+      if (!match) throw new Error(`missing ${field} in JUnit report`);
+      sums[i] += Number(match[1]);
+    }
+  }
+  return sums;
+}
+
+// Go prints the packages that ran, but only names tests with -json or -v.
+// Compare those names and outcomes in a separate run outside the timings.
+export function goPackages(text) {
+  return [...text.matchAll(/^ok\s+(\S+)/gm)].map((match) => match[1]).sort();
+}
+
+// Testify formats Go values into subtest names. Preserve types, pointer
+// equality within the name, and the two identical time.Now() arguments.
+function goTestName(pkg, name) {
+  if (pkg !== 'github.com/stretchr/testify/assert') return name;
+  const seen = new Map();
+  return name.replace(/(\((?:\*[\w.]+|func\(\)(?:_[\w.]+)?)\))\((0x[\da-f]+)\)/g, (_, type, address) => {
+    if (!seen.has(address)) seen.set(address, seen.size);
+    return `${type}(@${seen.get(address)})`;
+  }).replace(/^(TestObjectsAreEqualValues\/ObjectsAreEqualValues\()(time\.Date\([^)]+,_time\.Local\)),_\2\)$/, '$1now,_now)');
+}
+
+export function goResults(text) {
+  const results = [];
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    const { Test, Package, Action } = JSON.parse(line);
+    if (Test && ['pass', 'fail', 'skip'].includes(Action)) results.push([Package, goTestName(Package, Test), Action]);
+  }
+  return results.sort();
+}
+
 export const kinds = ['cold', 'warm', 'edited'];
 export const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -72,17 +116,70 @@ export const median = (values) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 
+// Keep the first failure of each command. A competing tool can fail
+// throughout a run in which a later Supercov or plain test also fails.
+export function failedCommands(project, edit, samples) {
+  const failures = new Map();
+  for (const { variant, status, kind, round } of samples) {
+    if (status === 0 || failures.has(variant)) continue;
+    const failure = status == null ? 'did not exit normally' : `exited ${status}`;
+    failures.set(variant, `${kind} ${round} ${variant} ${failure}`);
+  }
+  if (failures.size) return { project, language: languageOf(project, edit), reason: [...failures.values()].join(', ') };
+}
+
 // Use unrounded seconds from a complete job. Never pool timings across
 // machines or let one missing sample change the mix of rounds for a tool.
 export function score(project, edit, samples, readLog, expected = {}) {
-  const language = languageOf(project, edit);
-  const row = { project, language, countsChecked: true };
-  const omit = (reason) => ({ project, language, reason });
-  if (!language) return omit('unrecognized language');
   const variants = ['plain', 'native', 'supercov'];
   if (samples.some(({ variant }) => variant === 'before')) variants.push('before');
-  const failed = samples.find((run) => variants.includes(run.variant) && run.status !== 0);
-  if (failed) return omit(`${failed.kind} ${failed.round} ${failed.variant} exited ${failed.status}`);
+  const compare = (tools) => scoreVariants(project, edit, samples, readLog, expected, tools);
+  const row = compare(variants);
+  // A native coverage failure still fails the job and excludes this case
+  // from every ranking. A complete, independently checked pair can answer
+  // how far Supercov is from plain tests on that project.
+  if (row.reason && samples.some(({ variant, status }) => variant === 'native' && status !== 0)) {
+    const pair = compare(variants.filter((variant) => variant !== 'native'));
+    if (!pair.reason && pair.countsChecked) row.plainPair = pair;
+  }
+  return row;
+}
+
+// The benchmark already times the first query of every Supercov run.
+// Read it after timing, including the warm-up and both builds of a trial.
+function measurement(sample, readLog) {
+  const { kind, round, variant, run } = sample;
+  let reply;
+  try {
+    const log = readLog(`${kind}-${round}-${variant}-first-query`);
+    reply = JSON.parse(log.replace(/^\$ [^\n]+\nexit 0\n/, ''));
+  } catch {
+    return { reason: 'missing or malformed first query' };
+  }
+  const data = reply?.data;
+  if (!run || reply?.command !== 'coverage.summary' || reply.ok !== true || data?.run !== run ||
+      data.valid !== true || data.stale !== false || data.testExitCode !== 0) {
+    return { reason: 'invalid or stale coverage run' };
+  }
+  const { measurement: status, testOutcomes: tests } = data;
+  if (status?.evidenceCorruptions !== 0 || !(data.coverage?.lines?.covered > 0) ||
+      !Number.isSafeInteger(status.blocking) || status.blocking < 0 ||
+      status.complete !== (status.blocking === 0)) {
+    return { reason: 'missing or corrupt coverage evidence' };
+  }
+  if (!(tests?.passed > 0) || ['failed', 'flaky', 'timedOut', 'interrupted', 'unknown', 'unstarted'].some((k) => tests[k] !== 0)) {
+    return { reason: 'unsuccessful or unfinished tests in coverage report' };
+  }
+  return { blocking: status.blocking };
+}
+
+function scoreVariants(project, edit, samples, readLog, expected, variants) {
+  const language = languageOf(project, edit);
+  const row = { project, language, countsChecked: true, blocking: 0 };
+  const omit = (reason) => ({ project, language, reason });
+  if (!language) return omit('unrecognized language');
+  const failed = failedCommands(project, edit, samples.filter((run) => variants.includes(run.variant)));
+  if (failed) return failed;
   // The warm-up for the repeat median still has to run the same tests.
   for (const kind of [...kinds, 'second']) {
     const runs = samples.filter((run) => run.kind === kind);
@@ -101,13 +198,33 @@ export function score(project, edit, samples, readLog, expected = {}) {
     }
     for (const [round, set] of rounds) {
       if (set.size !== variants.length) return omit(`incomplete ${kind} round ${round}`);
-      const counts = variants.map((variant) => testCounts(project, readLog(`${kind}-${round}-${variant}`)));
+      const logs = variants.map((variant) => readLog(`${kind}-${round}-${variant}`));
+      if (language === 'Go') {
+        const packages = logs.map(goPackages);
+        if (!packages[0].length || new Set(packages.map(String)).size !== 1) {
+          return omit(`check Go packages in ${kind} round ${round}`);
+        }
+      }
+      const counts = logs.map((log) => testCounts(project, log));
       if (counts.some((value) => !value)) row.countsChecked = false;
       const seen = new Set(counts.filter(Boolean).map(String));
       if (seen.size > 1 || counts.some((value) => value?.every((n) => n === 0))) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
         return omit(`check test counts in ${kind} round ${round} (${results})`);
       }
+    }
+    const limits = new Map();
+    for (const sample of runs.filter(({ variant }) => variant === 'supercov' || variant === 'before')) {
+      const result = measurement(sample, readLog);
+      if (result.reason) return omit(`${kind} ${sample.round} ${sample.variant}: ${result.reason}`);
+      if (!limits.has(sample.round)) limits.set(sample.round, {});
+      limits.get(sample.round)[sample.variant] = result.blocking;
+    }
+    for (const [round, { supercov, before }] of limits) {
+      if (before !== undefined && supercov > before) {
+        return omit(`more blocking limits in ${kind} round ${round} (before ${before}, supercov ${supercov})`);
+      }
+      row.blocking = Math.max(row.blocking, supercov);
     }
     if (kind === 'second') continue;
     row[kind] = Object.fromEntries(variants.map((variant) =>

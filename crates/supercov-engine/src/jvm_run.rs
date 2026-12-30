@@ -1766,10 +1766,45 @@ struct GradleScript {
     vintage: bool,
 }
 
+const GRADLE_INIT: &str = ".supercov/init.gradle";
+
+/// A direct wrapper invocation in the root build can take an init script.
+/// Keep the build-file path for shells, other build roots, and commands
+/// whose own init scripts may need to run first.
+fn accepts_gradle_init(command: &[String]) -> bool {
+    command.first().is_some_and(|word| word == "./gradlew")
+        && !command.iter().any(|word| {
+            [
+                "-p",
+                "-b",
+                "-c",
+                "-I",
+                "--project-dir",
+                "--build-file",
+                "--settings-file",
+                "--init-script",
+            ]
+            .iter()
+            .any(|option| word.starts_with(option))
+        })
+}
+
+fn with_gradle_init(mut command: Vec<String>, scripts: &[String]) -> Vec<String> {
+    if scripts.iter().any(|name| name == GRADLE_INIT) {
+        command.splice(1..1, ["--init-script".to_owned(), GRADLE_INIT.to_owned()]);
+    }
+    command
+}
+
 /// The root script of `build`, one of [`gradle_builds`], with what the
 /// listeners of its modules need and its tests always run. `tested` are the
 /// project's modules whose tests a listener is compiled with.
-fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> GradleScript {
+fn gradle_script(
+    workspace: &Path,
+    build: &str,
+    tested: &[&JvmModule],
+    direct: bool,
+) -> GradleScript {
     let directory = workspace.join(build);
     let own = tested
         .iter()
@@ -1806,7 +1841,11 @@ fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> Gradle
         } else {
             "build.gradle"
         });
-    let kotlin = name.ends_with(".kts");
+    // Appending to the root Kotlin script makes Gradle recompile it and
+    // invalidates compiled accessors. Use the same Groovy rules as a
+    // build.gradle project, scoped to this build, outside the user's script.
+    let init = direct && build == "." && name.ends_with(".kts");
+    let kotlin = name.ends_with(".kts") && !init;
     let existing = fs::read_to_string(directory.join(name)).unwrap_or_default();
     // The build's own version catalog, or the one it shares with the project.
     let catalog = [directory.as_path(), workspace]
@@ -1836,6 +1875,15 @@ fn gradle_script(workspace: &Path, build: &str, tested: &[&JvmModule]) -> Gradle
     if build != "." {
         let added = text.split_off(existing.len());
         text.push_str(&format!("\nif (project == rootProject) {{{added}}}\n"));
+    }
+    if init {
+        let added = &text[existing.len()..];
+        return GradleScript {
+            name: GRADLE_INIT.into(),
+            text: format!("if (gradle.parent == null) {{{added}}}\n"),
+            launcher,
+            vintage,
+        };
     }
     GradleScript {
         name: if build == "." {
@@ -2338,7 +2386,12 @@ fn instrument_prepared(
             gradle_builds(workspace, &modules).iter().try_for_each(
                 |build| -> Result<(), String> {
                     keep_own_configuration(workspace, build)?;
-                    let script = gradle_script(workspace, build, &tested);
+                    let script = gradle_script(
+                        workspace,
+                        build,
+                        &tested,
+                        strong.is_none() && accepts_gradle_init(command),
+                    );
                     // fault-site: jvm-run.instrument-workspace.write-3
                     write(&workspace.join(&script.name), &script.text)?;
                     added_vintage |= script.vintage;
@@ -3373,7 +3426,7 @@ pub fn run_direct_jvm(
                 );
             }
 
-            let mut command = request.command.clone();
+            let mut command = with_gradle_init(request.command.clone(), &instrumented.reruns_tests);
             // Apache RAT fails the build on a file without a license header, and
             // Supercov's runtime and listeners in the copy are such files: every
             // Apache Commons project stopped before its first test.
@@ -6837,6 +6890,47 @@ mod tests {
     /// A Gradle build whose root holds only its settings still gets the
     /// launcher its listeners compile against: in a root build file made in
     /// the copy, for each settings language.
+    #[test]
+    fn a_direct_gradle_wrapper_can_keep_the_compiled_kotlin_script() {
+        let root = temporary_root("gradle-init");
+        let script = root.join("build.gradle.kts");
+        let original = "plugins { java }\n";
+        write(&script, original).unwrap();
+        java_module(&root, ".", true);
+        let command = jvm_request(&root, &["./gradlew", "-q", "test"]).command;
+        let instrumented =
+            instrument_workspace(&root, &root.join("evidence"), &command, false, None, None)
+                .expect("instrument");
+        assert_eq!(fs::read_to_string(&script).unwrap(), original);
+        assert_eq!(instrumented.added_launcher, [GRADLE_INIT]);
+        assert_eq!(instrumented.reruns_tests, [GRADLE_INIT]);
+        let made = fs::read_to_string(root.join(GRADLE_INIT)).unwrap();
+        assert!(made.starts_with("if (gradle.parent == null) {"));
+        assert!(!made.contains(original));
+        assert!(made.contains(LAUNCHER_ARTIFACT));
+        assert!(made.contains(&gradle_tests_always_run(false)));
+        assert_eq!(
+            with_gradle_init(command.clone(), &instrumented.reruns_tests),
+            ["./gradlew", "--init-script", GRADLE_INIT, "-q", "test"]
+        );
+        assert_eq!(with_gradle_init(command.clone(), &[]), command);
+        for words in [
+            &["sh", "-c", "./gradlew test"][..],
+            &["./gradlew", "--project-dir=lib", "test"],
+            &["./gradlew", "-papp", "test"],
+            &["./gradlew", "-I", "first.gradle", "test"],
+            &["./gradlew", "--settings-file", "other.gradle", "test"],
+        ] {
+            assert!(!accepts_gradle_init(&jvm_request(&root, words).command));
+        }
+        let nested = gradle_script(&root, "nested", &[], true);
+        assert_eq!(nested.name, "nested/build.gradle");
+        let embedded = gradle_script(&root, ".", &[], false);
+        assert_eq!(embedded.name, "build.gradle.kts");
+        assert!(embedded.text.starts_with(original));
+        fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn a_gradle_root_with_only_its_settings_gets_the_launcher_in_a_root_build_file() {
         for (settings, build) in [

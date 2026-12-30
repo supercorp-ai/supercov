@@ -8,9 +8,10 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
-import { median, score } from './coverage-score.mjs';
+import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
+import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 
@@ -754,8 +755,13 @@ function shell(cwd, command, label, mayFail = false) {
   });
   const seconds = Number(process.hrtime.bigint() - started) / 1e9;
   writeFileSync(join(output, 'logs', `${label}.log`), `$ ${command}\nexit ${result.status}\n${result.stdout}${result.stderr}`);
-  if (!mayFail) assert.equal(result.status, 0, `${label} failed (exit ${result.status}): see logs/${label}.log\n${(result.stdout + result.stderr).slice(-3000)}`);
-  return { seconds, status: result.status, text: result.stdout + result.stderr };
+  const run = { seconds, status: result.status, text: result.stdout + result.stderr };
+  if (!mayFail) checkExit(run, label);
+  return run;
+}
+
+function checkExit(run, label) {
+  assert.equal(run.status, 0, `${label} failed (exit ${run.status}): see logs/${label}.log\n${run.text.slice(-3000)}`);
 }
 
 // Setups download from registries that fail now and then (Maven
@@ -771,7 +777,13 @@ function downloading(cwd, command, label) {
 }
 
 // Each binary measures its own clone, so one's cache never serves another.
-const rootOf = (label) => resolve(output, '..', `project-${label}`);
+// A path two characters longer can wrap a traceback in Rich, exercising
+// different branches in the same test. Pad the prefix, keeping labels distinct.
+const withNative = process.env.SPEED_NATIVE === '1' && project.native;
+const labels = ['plain', ...(withNative ? ['native'] : []), ...binaries.map(({ label }) => label)];
+assert.equal(new Set(labels).size, labels.length, 'each variant needs its own checkout');
+const width = Math.max(...labels.map((label) => label.length));
+const rootOf = (label) => resolve(output, '..', `project${'_'.repeat(width - label.length)}-${label}`);
 function clone(label) {
   const root = rootOf(label);
   const dir = join(root, project.directory ?? '');
@@ -820,7 +832,7 @@ function record(sample) {
 
 // SPEED_NATIVE=1 adds the language's own coverage tool (`native`), run as its
 // users run it, with branch coverage where it has it, in a clone of its own.
-const native = process.env.SPEED_NATIVE === '1' && project.native ? clone('native') : undefined;
+const native = withNative ? clone('native') : undefined;
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
@@ -838,7 +850,6 @@ const same = (from, to) => {
   const { status, stderr } = spawnSync('rsync', ['-a', '--delete', '--exclude=/caches/modules-2', `${from}/`, `${to}/`], { encoding: 'utf8' });
   assert.equal(status, 0, `rsync ${from} ${to}: ${stderr}`);
 };
-const labels = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ label }) => label)];
 for (const place of [...labels.map(rootOf), ...userCaches]) same(place, join(kept, basename(place)));
 const before = new Set(temporary && readdirSync(temporary));
 
@@ -865,10 +876,41 @@ function asSetUp(variant) {
 const configured = (kind, dir, command) =>
   kind === 'cold' && command ? shell(dir, command, `cold-configure-${basename(dir)}`).seconds : 0;
 
+// Only the reports returned to the project count, never another copy in
+// Supercov's workspace. The runner must have written reports this time.
+const failures = [];
+function timed(directory, command, kind, round, variant) {
+  const label = `${kind}-${round}-${variant}`;
+  const check = process.env.SPEED_SCORE && name.startsWith('jvm-');
+  const reports = () => globSync(['{,*/}target/surefire-reports/TEST-*.xml', '*/build/test-results/test/TEST-*.xml'], { cwd: directory })
+    .map((file) => join(directory, file));
+  const last = check && new Map(reports().map((file) => [file, statSync(file).mtimeMs]));
+  const run = shell(directory, command, label, true);
+  if (run.status !== 0) {
+    // A failed test can stop the job before the final score. Leave an
+    // exclusion in the summary even if a run or a report is missing.
+    if (process.env.SPEED_SCORE) {
+      failures.push({ variant, kind, round, status: run.status });
+      writeFileSync(process.env.SPEED_SCORE, JSON.stringify(failedCommands(name, project.edit, failures)));
+    }
+    if (variant !== 'native') checkExit(run, label);
+  }
+  if (check && run.status === 0) {
+    const files = reports();
+    assert.ok(files.length, `${label} wrote no JUnit reports`);
+    for (const file of files) {
+      assert.ok(!last.has(file) || statSync(file).mtimeMs > last.get(file), `${label} left a stale report at ${file}`);
+    }
+    const counts = junitCounts(files.map((file) => readFileSync(file, 'utf8')));
+    appendFileSync(join(output, 'logs', `${label}.log`), `\nJUnit totals: ${counts.join(' ')}\n`);
+  }
+  return run;
+}
+
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const before = configured(kind, plainDir, project.configure);
-    const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
+    const { seconds, status } = timed(plainDir, project.test, kind, round, variant);
     record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
@@ -877,7 +919,7 @@ function measure(variant, round, kind) {
     const file = report.file && join(native, project.nativeReport ?? report.file);
     if (file) rmSync(file, { force: true });
     const before = configured(kind, native, project.nativeConfigure);
-    const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
+    const { seconds, status, text } = timed(native, project.native, kind, round, variant);
     const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
     assert.match(written, project.covered ?? report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
     record({ project: name, variant, round, kind, seconds: before + seconds, status });
@@ -885,7 +927,7 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
+  const { seconds, status } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, kind, round, variant);
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
@@ -894,7 +936,7 @@ function measure(variant, round, kind) {
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
   // And what each test ran, which the workflow compares across binaries.
   shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
-  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery });
+  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery, checkout: basename(rootOf(variant)) });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
     // variation, against which the binaries are compared.
@@ -941,13 +983,28 @@ if (project.edit) {
   for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
 }
 
+let goTestCount;
+if (process.env.SPEED_SCORE && name.startsWith('go-')) {
+  const outcomes = (directory, command, label) => {
+    const { text } = shell(directory, command.replace('go test', 'go test -json'), `verify-${label}`);
+    return goResults(text);
+  };
+  const expected = outcomes(plainDir, project.test, 'plain');
+  goTestCount = expected.length;
+  assert.ok(expected.length, 'go test -json reported no test results');
+  assert.deepEqual(outcomes(native, project.native, 'native'), expected, 'native Go tests differ from plain');
+  for (const { label, path, args } of binaries) {
+    assert.deepEqual(outcomes(dirs[label], `${path} ${args} -- ${project.test}`, label), expected, `${label} Go tests differ from plain`);
+  }
+}
+
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
 const diagnose = process.env.SPEED_DIAGNOSE === '1' ? binaries[binaries.length - 1] : undefined;
 if (diagnose) {
   const dir = dirs[diagnose.label];
   const diag = join(output, 'diag');
   mkdirSync(diag, { recursive: true });
-  const workspace = join(dir, '.supercov', 'workspaces', 'workspace', `project-${diagnose.label}`);
+  const workspace = join(dir, '.supercov', 'workspaces', 'workspace', basename(rootOf(diagnose.label)));
   if (name.startsWith('go-') && project.edit) {
     // Every step of the build after an edit, with its times, for each
     // variant; and each wait for the disk in an unchanged run.
@@ -1038,6 +1095,14 @@ if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMM
 if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
+  if (goTestCount) row.goTestCount = goTestCount;
+  if (!row.reason && labels.includes('before')) {
+    const single = rounds === 1 || process.env.SPEED_FULL_ANSWERS === '1';
+    const comparison = compareSamples(join(output, 'answers'), single);
+    row.answers = comparison;
+    if (comparison === 'different') row.reason = 'coverage answers differ between builds in both samples';
+    if (comparison === 'single difference') row.reason = 'coverage answers differ in the only sample';
+  }
   writeFileSync(process.env.SPEED_SCORE, JSON.stringify(row));
   assert.ok(!row.reason, row.reason);
 }

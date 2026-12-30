@@ -1519,25 +1519,29 @@ Supercov takes longer than Stryker.NET: 1.4x as long on eShopOnWeb.
 
 ### C and C++, against Mull 0.40.0
 
-Each project in one job on GitHub's `ubuntu-26.04` runner (4 CPUs),
-2026-12-27, the tools taking turns: Mull with Clang 22 and its default
-mutators, Supercov with Clang 22 and with GCC 15. A time is the median of
-three from a checkout to the last verdict, the project's configuration and
-builds included (`benchmarks/mutation-cpp/compare.py`). Mull needs its
-compiler plugin and flags in the build, a configuration file, and a call of
-`mull-runner` for each test program, and works with Clang only:
+Each project ran on one GitHub `ubuntu-26.04` runner with four CPUs.
+The [cJSON run](https://github.com/supercorp-ai/supercov/actions/runs/52763564410)
+was on 30 December 2026 and the other four were on 27 December. Mull used
+Clang 22 and its default mutators. Supercov ran with Clang 22 and with GCC 15.
+The tools took turns. Times include configuration and builds from checkout
+to the last verdict. The table shows medians of three runs except for
+LevelDB, which ran once with the slowest tests left out for both tools.
+The [benchmark](https://github.com/supercorp-ai/supercov/blob/main/benchmarks/mutation-cpp/compare.py) runs Mull with its
+compiler plugin, flags and configuration file, and calls `mull-runner` for
+each test program.
 
 | Project | Mutants: Mull / Supercov | Mull | Supercov, Clang | | Supercov, GCC |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| cJSON c859b25 | 670 / 1,061 | 13.1 s | 11.0 s | 1.2x | 10.5 s |
+| cJSON c859b25 | 670 / 1,061 | 14.3 s | 13.3 s | 1.1x | 12.2 s |
 | CLI11 cbd58a3 | 1,242 / 2,635 | 102.2 s | 70.9 s | 1.4x | 85.2 s |
 | fmt 208219d | 1,785 / 3,097 | 148.9 s | 97.2 s | 1.5x | 102.4 s |
 | yaml-cpp 56e3bb5 | 894 / 1,954 | 453.6 s | 95.6 s | 4.7x | 102.2 s |
 | leveldb 2946558 | 1,494 / 2,648 | 1,251.8 s | 507.1 s | 2.5x | 514.7 s |
 
-The unnamed column is how many times as long Mull took as Supercov with Clang,
-which ran about twice as many mutants. leveldb was timed once, without its
-slowest tests for either tool.
+The unnamed column divides Mull's time by Supercov's time with Clang.
+On cJSON both compilers produced the same Supercov verdicts in all three
+rounds. For the 670 shared mutations both agreed with Mull on 520 detections
+and 150 survivors.
 
 What the two say of the mutants both make, Supercov with Clang. A mutant that
 no test reaches survived, as Mull has it:
@@ -1556,10 +1560,15 @@ could settle one:
 - **fmt**: four that Mull calls detected pass all of fmt's tests when changed by
   hand. Four that only Supercov detects fail those tests, write past an array
   or have other undefined behaviour, and so has the ninth.
-- **leveldb**: seven are detected by Supercov only. Changed by hand, six of them
-  fail leveldb's tests or never end; we did not look into the seventh. Four are
-  detected by Mull only, and all four have undefined behaviour or read out of
-  range, so what a test sees is up to the build.
+- **leveldb** had seven detections by Supercov alone. We applied each
+  change separately and [ran CTest without either mutation tool](https://github.com/supercorp-ai/supercov/actions/runs/52762533202)
+  on the same revision with Clang 22 and the same test filter. Three failed
+  tests and two reached the 45-second limit. For each of the changes at
+  lines 1227 and 1504 of `db/version_set.cc`, `c_test` failed an assertion
+  in nine of ten runs and passed once. Both verdicts can occur. The three
+  unchanged runs passed. The other four differences were detections by Mull
+  alone. All four have undefined behaviour or read out of range, so what a
+  test sees depends on the build.
 
 Almost all that are not in Supercov are operators inside `assert(…)` or in
 what another macro is given, which it does not change: all 207 of leveldb's

@@ -11,6 +11,12 @@ on:
       - .github/workflows/mutation-cpp.yml
       - benchmarks/mutation-cpp/**
   workflow_dispatch:
+    inputs:
+      project:
+        description: Compare only this project
+        type: choice
+        options: [all, cJSON, CLI11, fmt, yaml-cpp, leveldb]
+        default: all
 
 permissions:
   contents: read
@@ -27,8 +33,23 @@ jobs:
   build:
     runs-on: ubuntu-26.04
     timeout-minutes: 40
+    outputs:
+      projects: ${{ steps.plan.outputs.projects }}
     steps:
       - uses: actions/checkout@v6
+      - run: python3 -m unittest discover -s benchmarks/mutation-cpp
+      - id: plan
+        working-directory: benchmarks/mutation-cpp
+        env:
+          PROJECT: ${{ inputs.project || 'all' }}
+        run: |
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, os
+          from compare import PROJECTS
+          cases = list(PROJECTS) if os.environ["PROJECT"] == "all" else [os.environ["PROJECT"]]
+          assert all(case in PROJECTS for case in cases)
+          print("projects=" + json.dumps([{"project": case, "rounds": 1 if case == "leveldb" else 3} for case in cases]))
+          PYTHON
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -48,12 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { project: cJSON, rounds: 3 }
-          - { project: CLI11, rounds: 3 }
-          - { project: fmt, rounds: 3 }
-          - { project: yaml-cpp, rounds: 3 }
-          - { project: leveldb, rounds: 1 }
+        include: ${{ fromJSON(needs.build.outputs.projects) }}
     env:
       MULL: "0.40.0"
       LLVM: "22"

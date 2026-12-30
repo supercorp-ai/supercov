@@ -1,0 +1,69 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from report import compare, read_stage, report
+
+FILE = "lib/src/request.dart"
+REFERENCE = dict(file=FILE, line=63, column=35, original="_onHijack != null",
+                 operator="equality", description="!= → ==", status="killed")
+CANDIDATE = dict(file=FILE, span={"start": [63, 25], "end": [63, 42]}, mutator="EqualityOperator",
+                 id=f"{FILE}:63:25-63:42:EqualityOperator:==", original="_onHijack != null", strong={"status": "timeout"})
+
+
+class ReportTest(unittest.TestCase):
+    def test_operator_inside_the_expression(self):
+        for status, verdict in [("killed", "agree"), ("survived", "different"), ("invalid", "undecided")]:
+            result = compare([dict(REFERENCE, status=status)], [CANDIDATE])
+            self.assertEqual(result["pairs"][0]["verdict"], verdict)
+
+    def test_hex_integer_keeps_its_spelling_in_the_original(self):
+        ref = dict(REFERENCE, column=25, original="0x80", operator="number-literal", description="128 → 129")
+        candidate = dict(CANDIDATE, original="0x80", mutator="NumberLiteral", id="a:0x81")
+        self.assertEqual(len(compare([ref], [candidate])["pairs"]), 1)
+        for changes in [dict(original="128"), dict(id="a:0x82"), dict(id="a:129.0")]:
+            self.assertFalse(compare([ref], [dict(candidate, **changes)])["pairs"])
+
+    def test_unrelated_or_ambiguous_pairs_are_unmatched(self):
+        for changes in [dict(file="other"), dict(column=42), dict(description="== → !="),
+                        dict(operator="logical"), dict(original="a != null")]:
+            result = compare([dict(REFERENCE, **changes)], [CANDIDATE])
+            self.assertFalse(result["pairs"])
+        for refs, candidates in [([REFERENCE] * 2, [CANDIDATE]), ([REFERENCE], [CANDIDATE] * 2)]:
+            result = compare(refs, candidates)
+            self.assertFalse(result["pairs"])
+            self.assertEqual(result["mutantOnly"], refs)
+            self.assertEqual(result["supercovOnly"], candidates)
+
+    def test_edit_uses_only_the_named_file_and_checks_the_strong_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            times = [dict(stage="edit", tool=tool, file=FILE, seconds=2) for tool in ("supercov", "mutant")]
+            (out / "edit-mutant").mkdir()
+            (out / "edit-mutant" / "report.json").write_text(json.dumps(dict(summary=dict(total=1), mutants=[REFERENCE])))
+            (out / "edit-supercov.jsonl").write_text(json.dumps(CANDIDATE) + "\n" + json.dumps(dict(file="other", strong=None)))
+            for count in (1, 2):
+                summary = dict(mutants=count, commandExitCode=1, error=0, notRun={})
+                (out / "edit-supercov.stdout").write_text(json.dumps(dict(summary=summary)))
+                if count == 1:
+                    line = read_stage(out, "edit", times)
+                    self.assertIn("1.00×", line)
+                    # A kill and timeout both detect a change but are not identical.
+                    self.assertIn("| 1 | 1 | 0 | 1 | 0 | 0 | 0 / 0 |", line)
+                else:
+                    with self.assertRaises(ValueError):
+                        read_stage(out, "edit", times)
+
+    def test_failed_or_missing_timing_cannot_be_ranked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            row = dict(project="p", commit="a", exitCode=0, seconds=1, stage="clean", tool="supercov")
+            for log in ["", (json.dumps(row) + "\n") * 4, (json.dumps(dict(row, exitCode=1)) + "\n") * 4]:
+                (out / "times.jsonl").write_text(log)
+                with self.assertRaises(ValueError):
+                    report(out)
+
+
+if __name__ == "__main__":
+    unittest.main()
