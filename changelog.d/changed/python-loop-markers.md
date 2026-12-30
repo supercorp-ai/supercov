@@ -1,0 +1,1 @@
+- Speed up repeated calls to Python functions with loops by skipping writes for statements the current test has already covered.
