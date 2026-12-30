@@ -30,6 +30,8 @@ pub(super) struct Wanted {
     /// test's data does: a fork of the loaded suite has done that already.
     pub(super) before_tests: bool,
     pub(super) candidates: Vec<usize>,
+    /// Those of them that did not run its code themselves.
+    pub(super) others: HashSet<usize>,
 }
 
 /// What the pass allows a process.
@@ -139,6 +141,9 @@ struct Trial {
     wanted: usize,
     list: ListId,
     cold: bool,
+    /// What is still to be tried if these tests pass, and whether in a suite
+    /// made with the mutant on.
+    then: Vec<(ListId, bool)>,
     /// Whether a process that ran it was lost.
     again: bool,
     tests: u64,
@@ -202,6 +207,8 @@ pub(super) struct Round {
     pub(super) one_at_a_time: bool,
     /// Whether the mutants' turn has come.
     begun: bool,
+    /// Whether each process starts anew here, whatever is asked for.
+    never_forks: bool,
     needs: HashMap<usize, Needs>,
     /// Tests that fail without a mutant.
     failing: BTreeSet<usize>,
@@ -276,6 +283,7 @@ impl Round {
             queue: VecDeque::new(),
             one_at_a_time: false,
             begun: false,
+            never_forks: false,
             needs: HashMap::new(),
             failing: BTreeSet::new(),
             strict: true,
@@ -405,19 +413,42 @@ impl Round {
                 });
                 continue;
             }
-            tests.sort_by_key(|test| (self.step(*test), *test));
-            trials.push((at, wanted.own_file, self.lists.of(self.together(tests))));
+            tests.sort_by_key(|test| (wanted.others.contains(test), self.step(*test), *test));
+            let all = self.lists.of(self.together(tests.clone()));
+            let mut then = Vec::new();
+            if wanted.before_tests && wanted.own_file {
+                // A suite that has its file is made with it at once.
+                then.extend([(all, false), (all, true)]);
+            } else if wanted.before_tests {
+                // A test that did not run its code itself sees it only in
+                // what is made before the tests: those that did are tried
+                // first, and then all of them in a suite made with it.
+                let ran = tests.partition_point(|test| !wanted.others.contains(test));
+                let others = tests.split_off(ran);
+                for (tests, cold) in [(tests, false), (Vec::new(), true), (others, false)] {
+                    if cold {
+                        then.push((all, true));
+                    } else if !tests.is_empty() {
+                        then.push((self.lists.of(self.together(tests)), false));
+                    }
+                }
+            } else {
+                then.push((all, false));
+            }
+            let (list, cold) = then.remove(0);
+            trials.push((at, wanted.own_file, all, (list, cold, then)));
         }
-        trials.sort_by_key(|(at, own_file, list)| {
-            let time = self.time(self.lists.tests(*list));
+        trials.sort_by_key(|(at, own_file, all, _)| {
+            let time = self.time(self.lists.tests(*all));
             (!*own_file, std::cmp::Reverse(time), *at)
         });
-        for (wanted, _, list) in trials {
+        for (wanted, _, _, (list, cold, then)) in trials {
             self.queue_trial(
                 Trial {
                     wanted,
                     list,
-                    cold: false,
+                    cold,
+                    then,
                     again: false,
                     tests: 0,
                     ms: 0,
@@ -602,13 +633,21 @@ impl Round {
     fn tried(&mut self, mut trial: Trial, answer: Answer) -> Vec<Found> {
         trial.tests += answer.ran.len() as u64;
         trial.ms += answer.ms;
+        let own_file = self.wanted[trial.wanted].own_file;
+        if answer.cold && !trial.cold {
+            self.never_forks |= !own_file;
+            let done = trial.list;
+            trial.then.retain(|(list, _)| !own_file && *list != done);
+        }
         trial.cold = answer.cold;
         let last = answer.ran.last().copied().flatten();
         let finding = match answer.outcome {
             Outcome::Passed => {
                 self.passing.extend(trail(answer.cold, &answer.ran));
-                if self.wanted[trial.wanted].before_tests && !answer.cold {
-                    trial.cold = true;
+                let never_forks = self.never_forks;
+                trial.then.retain(|(_, cold)| *cold || !never_forks);
+                if !trial.then.is_empty() {
+                    (trial.list, trial.cold) = trial.then.remove(0);
                     self.queue_trial(trial, false);
                     return Vec::new();
                 }

@@ -171,6 +171,10 @@ pub struct PlannedMutant {
     /// How many tests ran its code: what a pass by coverage alone would run
     /// it against. The candidates are those of them that infected it.
     pub covering: usize,
+    /// How many of its candidates ran its code themselves: they come first.
+    /// The others only may have caused work that did and names no test.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ran_it: usize,
     /// The statement and function points its reach is read from, for
     /// whoever checks a plan.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1061,7 @@ fn plan_with_workers(
             server_ran: false,
             passed_before: 0,
             covering: 0,
+            ran_it: 0,
             statement: mutant.statement.clone(),
             function: mutant.function.clone(),
             function_hit_by: BTreeMap::new(),
@@ -1150,13 +1155,17 @@ fn plan_with_workers(
                     .map(|(test, reason)| Candidate { test, reason })
                     .collect::<Vec<_>>();
                 // The likeliest to kill it first: the first kill ends the
-                // mutant's run.
+                // mutant's run. Those that ran its code come before those
+                // that only may have caused it to run: in brick/math, whose
+                // data sets are made with the code they test, that is each
+                // of 24,803 tests.
                 let source = file_stem(file);
                 let near = order.near(file, mutant.start.0);
                 candidates.sort_by_cached_key(|candidate| {
                     let test = &tests[candidate.test];
                     let own = names_its_test_file(&source, test_stems[candidate.test].as_deref());
                     (
+                        !broad.covering.contains(&candidate.test),
                         test.duration_ms.is_none(),
                         order.rank(&near, candidate.test, own, test.duration_ms),
                         &test.name,
@@ -1183,9 +1192,11 @@ fn plan_with_workers(
                 }
                 let mut whole_files = whole_files.into_iter().collect::<Vec<_>>();
                 whole_files.sort();
+                let ran_it = |candidate: &&Candidate| broad.covering.contains(&candidate.test);
+                planned.ran_it = candidates.iter().filter(ran_it).count();
                 planned.candidates = candidates;
                 planned.whole_files = whole_files;
-                planned.covering = broad.covering;
+                planned.covering = broad.covering.len();
             }
         }
         planned
@@ -1253,8 +1264,8 @@ struct Selection {
     server_wide: Option<ServerWide>,
     /// A server ran its code for a record it may be killed by.
     server_ran: bool,
-    /// How many tests ran its code.
-    covering: usize,
+    /// The tests that ran its code.
+    covering: HashSet<usize>,
 }
 
 /// What choosing a mutant's candidates reads.
@@ -1517,7 +1528,7 @@ impl Selecting<'_> {
             whole_files,
             server_wide,
             server_ran,
-            covering: covering.len(),
+            covering,
         }
     }
 }
@@ -1815,6 +1826,27 @@ mod tests {
             candidates(&selected, "point"),
             [("a".into(), CandidateReason::Unattributed)]
         );
+    }
+
+    /// What ran a mutant's code comes before what only may have caused it to
+    /// run, whichever is told of first.
+    #[test]
+    fn tests_that_ran_a_mutant_s_code_are_its_first_candidates() {
+        let mut raw = vec![
+            record("a", "test", Some("t.js"), &[]),
+            record("bg", "background", None, &["p"]),
+            record("z", "test", Some("t.js"), &["p"]),
+        ];
+        for _ in 0..2 {
+            let item = mutant(serde_json::json!({"id":"point", "statement":"p"}));
+            let plan = plan(&raw, listed(vec![item], &[])).unwrap();
+            let names = candidates(&plan, "point").into_iter().map(|(name, _)| name);
+            assert_eq!(names.collect::<Vec<_>>(), ["z", "a"]);
+            // As a driver reads it.
+            let written = serde_json::to_value(planned(&plan, "point")).unwrap();
+            assert_eq!(written["ranIt"], 1);
+            raw.reverse();
+        }
     }
 
     /// Each mutant's candidates as the names of their tests and why.
@@ -3182,6 +3214,7 @@ mod tests {
                     server_ran: false,
                     passed_before: 0,
                     covering: 0,
+                    ran_it: 0,
                     statement: None,
                     function: None,
                     function_hit_by: BTreeMap::new(),

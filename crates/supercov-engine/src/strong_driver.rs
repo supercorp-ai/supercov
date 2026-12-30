@@ -742,6 +742,7 @@ mod tests {
             server_ran: false,
             passed_before: 0,
             covering: 0,
+            ran_it: 0,
             statement: None,
             function: None,
             function_hit_by: Default::default(),
