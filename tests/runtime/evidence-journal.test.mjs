@@ -713,7 +713,7 @@ for (const [durable, shared] of [[false, true], [true, true], [false, false]]) {
       let syncs = 0, interrupt = false;
       const { fsyncSync, renameSync, writeFileSync } = fs;
       fs.writeFileSync = (...args) => {
-        if (interrupt && String(args[0]).endsWith('.bun.jsonl')) throw new Error('interrupted');
+        if (interrupt && (typeof args[0] === 'number' || String(args[0]).endsWith('.bun.jsonl'))) throw new Error('interrupted');
         return writeFileSync(...args);
       };
       fs.fsyncSync = (fd) => { syncs++; return fsyncSync(fd); };
@@ -743,6 +743,23 @@ for (const [durable, shared] of [[false, true], [true, true], [false, false]]) {
       assert.deepEqual(read().phases, ['first', 'second']);
       assert.equal(read().status, 'passed');
       assert.equal(lines().length, journal ? 3 : 1);
+      if (journal) {
+        write('unknown', []);
+        fs.unlinkSync(file);
+        write('unknown', ['after unlink']);
+        assert.deepEqual(read().phases, ['after unlink']);
+        const other = { ...identity, name: 'other' };
+        const second = runnerExecutionScope(other);
+        writeRunnerEvidence(other, 'unknown', second, undefined, [], [], true);
+        write('passed', ['done']);
+        writeRunnerEvidence(other, 'failed', second, undefined, [], [], true);
+        const otherFile = path.join(process.env.SUPERCOV_EVIDENCE_DIR, 'attempt-' + second.attemptId + '.bun.jsonl');
+        const otherLines = fs.readFileSync(otherFile, 'utf8').trimEnd().split('\\n');
+        assert.deepEqual(otherLines.map(line => JSON.parse(line).status), ['unknown', 'failed']);
+        assert.equal(read().status, 'passed');
+        assert.deepEqual(read().phases, ['done']);
+        fs.unlinkSync(otherFile);
+      }
       const phases = Array.from({ length: 8 }, (_, i) => i);
       interrupt = true;
       assert.throws(() => write('unknown', phases), /interrupted/);

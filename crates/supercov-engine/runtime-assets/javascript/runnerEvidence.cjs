@@ -337,6 +337,38 @@ function syncAttemptJournal(scope) {
         closeSync(descriptor);
     }
 }
+// A Bun callback writes once before it starts, once per assertion and
+// once as it finishes. Keep at most one file open between those writes.
+// An interleaved callback or an interrupted test gives up its descriptor
+// as soon as the next attempt writes. Windows needs a closed file to move it.
+let snapshotFile;
+function closeSnapshot() {
+    const file = snapshotFile;
+    snapshotFile = undefined;
+    if (file) closeSync(file.fd);
+}
+function appendSnapshot(path, text, pending) {
+    if (process.platform === "win32") return appendJsonLineSync(path, text);
+    if (snapshotFile && (snapshotFile.path !== path || !files.fstatSync(snapshotFile.fd).nlink))
+        closeSnapshot();
+    if (!snapshotFile) {
+        if (!pending) return appendJsonLineSync(path, text);
+        try {
+            snapshotFile = { path, fd: openSync(path, "a", 0o600) };
+        }
+        catch (error) {
+            // The first write may also have to create the directory.
+            if (error.code !== "ENOENT") throw error;
+            return appendJsonLineSync(path, text);
+        }
+    }
+    try {
+        files.writeFileSync(snapshotFile.fd, text + "\n");
+    }
+    finally {
+        if (!pending) closeSnapshot();
+    }
+}
 // `server` is the log of what the test reached in this process
 // (flushBufferedServerEvidence). What its journal has, the report joins. Where
 // a process runs one test at a time, `runtime` is what ran since the one before
@@ -381,10 +413,12 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
             const path = resolve(evidenceDirectory, `${attempt}.bun.jsonl`);
             // A long list of assertions would write a quadratic amount
             // of data to one file. Keep only the latest snapshot then.
-            if (phases.length >= 8 || text.length >= 8192)
+            if (phases.length >= 8 || text.length >= 8192) {
+                closeSnapshot();
                 writeFileWhole(path, text + "\n");
-            else
-                appendJsonLineSync(path, text);
+            } else {
+                appendSnapshot(path, text, status === "unknown");
+            }
         }
     } else {
         appendEvidenceRecord(evidenceDirectory, recorded.journal, payload);
