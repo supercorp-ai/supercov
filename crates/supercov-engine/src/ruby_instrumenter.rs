@@ -1385,10 +1385,17 @@ impl<'a> Collector<'a> {
                 .iter()
                 .enumerate()
                 .for_each(|(index, (leaf_start, leaf_end, _))| {
+                    // Save the prefix in the argument list, on Ruby's own
+                    // stack, before this operand can recurse.
+                    let before = if index == 0 {
+                        "0".to_owned()
+                    } else {
+                        format!("{RUBY_PROBE_RECEIVER}.b({key})")
+                    };
                     self.wrap(
                         *leaf_start,
                         *leaf_end,
-                        format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, ("),
+                        format!("{RUBY_PROBE_RECEIVER}.c({key}, {index}, {before}, ("),
                     );
                 });
             self.depth -= 1;
@@ -4695,7 +4702,7 @@ end
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "module Supercov; def self.const_missing(name) = const_set(name, []); end\n$__supercov_hits = []\n$__supercov_loop = {}\n$__supercov = Object.new\nclass << $__supercov\n  def c(_k, _i, v) = v\n  %i[d w u f l n ok hm].each { |m| define_method(m) { |_k, v| v } }\n  %i[pre es hs h hm0 p ok0 z].each { |m| define_method(m) { |*| nil } }\nend\n";
+    const STUB_RUNTIME: &str = "module Supercov; def self.const_missing(name) = const_set(name, []); end\n$__supercov_hits = []\n$__supercov_loop = {}\n$__supercov = Object.new\nclass << $__supercov\n  def b(_k) = 0\n  def c(_k, _i, _before, v) = v\n  %i[d w u f l n ok hm].each { |m| define_method(m) { |_k, v| v } }\n  %i[pre es hs h hm0 p ok0 z].each { |m| define_method(m) { |*| nil } }\nend\n";
 
     fn ruby_prints(program: &str) -> String {
         use std::io::Write as _;

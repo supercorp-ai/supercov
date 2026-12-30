@@ -45,7 +45,8 @@ end
 # expression evaluated to, so a file that behaves differently under probes
 # raises here instead of passing silently.
 class StubProbe
-  def c(_key, _index, value) = value
+  def b(_key) = 0
+  def c(_key, _index, _before, value) = value
   %i[d w u f l n ok hm t].each { |name| define_method(name) { |_key, value| value } }
   %i[pre es hs h hm0 p ok0 z lp].each { |name| define_method(name) { |*| nil } }
 end
