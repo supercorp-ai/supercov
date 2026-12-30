@@ -6,7 +6,7 @@
 //   node benchmarks/mutation-go/by-hand.mjs <module dir> <compare.json> [runs] [kinds]
 //
 // <compare.json> is `gremlins-compare.mjs --json`'s output. Each mutant of
-// the listed kinds (default `soundness,other`) is applied to a copy of the
+// the listed kinds (default `soundness,other,variable`) is applied to a copy of the
 // module (its token, from its id, replaced) and `go test -json -count=1 ./...`
 // runs `runs` times (default 5). Prints one JSON line per mutant.
 
@@ -17,7 +17,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 
-const [moduleArgument, compareArgument, runsArgument = "5", kindsArgument = "soundness,other"] =
+const [moduleArgument, compareArgument, runsArgument = "5", kindsArgument = "soundness,other,variable"] =
   process.argv.slice(2);
 const module = resolve(moduleArgument);
 const runs = Number(runsArgument);

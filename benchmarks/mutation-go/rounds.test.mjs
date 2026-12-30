@@ -58,6 +58,16 @@ test("an early disagreement is replayed once even when the last pair agrees", (t
   assert.deepEqual(changed.gremlins[0].statuses, ["KILLED", "LIVED", "KILLED"]);
 });
 
+test("matching verdicts that change between rounds still get a plain replay", (t) => {
+  const { read, add, id } = fixture(t);
+  add(1);
+  add(2, { gremlins: "LIVED", status: "survived" });
+  const result = read();
+  assert.equal(result.status, 0, result.stderr);
+  const { list } = JSON.parse(result.stdout);
+  assert.deepEqual(list, [{ id, kind: "variable", statuses: ["killed", "survived", "killed"], disputes: [] }]);
+});
+
 test("incomplete or ambiguous rounds stop the comparison", (t) => {
   const { read, add } = fixture(t);
   for (const bad of [{ passed: 0 }, { passed: 2 }, { run: 1 }, { twice: true }, { status: "unfinished" }, { gremlins: "UNKNOWN" }]) {

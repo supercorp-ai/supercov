@@ -54,4 +54,9 @@ function changes(rows) {
   });
 }
 const changed = { supercov: changes(answers.supercov), gremlins: changes(answers.gremlins) };
+// Even two matching reports can both detect an edit in one round and
+// both miss it in the next. Replay those edits too, once per source span.
+for (const { edit: id, statuses } of changed.supercov) {
+  if (!replay.has(id)) replay.set(id, { id, kind: "variable", statuses, disputes: [] });
+}
 console.log(JSON.stringify({ rounds, changed, list: [...replay.values()] }, null, 2));
