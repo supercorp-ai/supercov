@@ -1,0 +1,1 @@
+- PHP mutation testing tries short test classes first when they have the same priority, so a failure can end the run of a mutant sooner.

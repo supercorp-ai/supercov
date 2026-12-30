@@ -116,8 +116,11 @@ without a mutant, only failed tests count.
 **In what order.** First the candidates run without a mutant, in shares, for
 how long each takes and how many turns its loops take. Mutants with a file of
 their own follow, while no process has loaded those files, and then those that
-take longest. A mutant's quick tests run first; the tests of a class stay
-together.
+take longest. Within each class a mutant's quick tests run first. PHPUnit
+runs a class as a group, so one quick test could put thousands of slow ones
+ahead of a class that finds the failure straight away. Among classes with
+the same priority we order them by the total time of the selected tests,
+rounded down to whole seconds. Ties keep the order of the first test.
 
 ## What makes a verdict right
 
