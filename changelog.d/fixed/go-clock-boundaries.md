@@ -1,0 +1,1 @@
+- Go builds comparison boundary changes that depend on the clock with only the literal edit in their file. Other mutation switches in that file could slow a loop enough to hide a failure.

@@ -2446,13 +2446,22 @@ pub fn strong_rewrite(
     let mut by_token = std::collections::HashMap::<usize, Vec<(usize, String)>>::new();
     let mut unplaceable = Vec::new();
     mutants.iter().for_each(|mutant| {
-        let found = sites
+        let site = sites
             .get(&mutant.token.0)
-            .is_some_and(|site| site.token == mutant.token);
-        match (found, refused.contains(&mutant.token.0)) {
-            (false, _) => unplaceable.push((mutant.index, "node-not-found".to_owned())),
-            (true, true) => unplaceable.push((mutant.index, "refused-by-compiler".to_owned())),
-            (true, false) => by_token
+            .filter(|site| site.token == mutant.token);
+        match site {
+            None => unplaceable.push((mutant.index, "node-not-found".to_owned())),
+            Some(_) if refused.contains(&mutant.token.0) => {
+                unplaceable.push((mutant.index, "refused-by-compiler".to_owned()));
+            }
+            // Switches can slow a loop until two readings of the same
+            // clock never coincide. Build just this edit in its file.
+            Some(site)
+                if crate::go_mutants::clock_boundary(&tree, source, site, &mutant.replacement) =>
+            {
+                unplaceable.push((mutant.index, "clock comparison boundary".to_owned()));
+            }
+            Some(_) => by_token
                 .entry(mutant.token.0)
                 .or_default()
                 .push((mutant.index, mutant.replacement.clone())),
@@ -2650,6 +2659,29 @@ mod strong_tests {
         .unwrap();
         parse(&file.text).unwrap_or_else(|error| panic!("{error}\n{}", file.text));
         file
+    }
+
+    #[test]
+    fn only_a_clock_boundary_needs_its_own_build() {
+        for (op, change) in [("<", "<="), ("<=", "<"), (">", ">="), (">=", ">")] {
+            let source = format!(
+                "package p\nfunc f(last int64) bool {{ t := time.Now().UnixNano(); now := t >> 8; return now {op} last }}\n"
+            );
+            let file = rewritten(&source, &HashMap::new(), 22);
+            let mutants = every(&source);
+            let boundary = mutants.iter().find(|m| m.replacement == change).unwrap();
+            assert_eq!(
+                file.unplaceable,
+                [(boundary.index, "clock comparison boundary".into())]
+            );
+            assert_eq!(file.switched.len(), mutants.len() - 1);
+            let random = source.replace("time.Now().UnixNano()", "rand.Int63()");
+            assert!(
+                rewritten(&random, &HashMap::new(), 22)
+                    .unplaceable
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

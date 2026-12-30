@@ -507,6 +507,24 @@ pub fn comparison_site(file: &str, source: &str, operator: usize) -> String {
     format!("{file}:{line}:{column}")
 }
 
+/// A change that only matters when two values meet, one of them
+/// derived from a clock reading in this function.
+pub(crate) fn clock_boundary(
+    tree: &tree_sitter::Tree,
+    source: &str,
+    site: &GoSite,
+    replacement: &str,
+) -> bool {
+    matches!(
+        (site.operator.as_str(), replacement),
+        ("<=", "<") | ("<", "<=") | (">=", ">") | (">", ">=")
+    ) && tree
+        .root_node()
+        .descendant_for_byte_range(site.node.0, site.node.1)
+        .and_then(|node| reading(node, source))
+        == Some("clock")
+}
+
 /// Whether a comparison's operands are worked out from a clock reading
 /// (`Now()`, `UnixNano()`, `Since(`, `Until(`) or a random one (`rand.`),
 /// in the function around it: either directly, or through the names its

@@ -42385,6 +42385,14 @@ fn go_mutants_are_killed_kept_or_found_not_to_compile() {
         "calc_test.go",
         "package calc\n\nimport \"testing\"\n\nfunc TestClamp(t *testing.T) {\n\tif Clamp(5) != 5 || Clamp(6) != 5 || Clamp(1) != 1 {\n\t\tt.Fatal(\"clamp\")\n\t}\n}\n\nfunc TestSum(t *testing.T) {\n\tif Sum(4) != 6 {\n\t\tt.Fatal(\"sum\")\n\t}\n}\n\nfunc TestJoinAndHalf(t *testing.T) {\n\tif Join(\"a\", \"b\") != \"ab\" || Half(0) != 0 {\n\t\tt.Fatal(\"join\")\n\t}\n}\n",
     );
+    project.write(
+        "clock.go",
+        "package calc\nimport \"time\"\nfunc Due(t time.Time, last int64) bool { return t.UnixNano() <= last }\n",
+    );
+    project.write(
+        "clock_test.go",
+        "package calc\nimport (\"testing\"; \"time\")\nfunc TestDue(t *testing.T) { if !Due(time.Unix(0, 7), 7) { t.Fatal(\"due\") } }\n",
+    );
     project
         .supercov_with(
             &["mutants", "--json", "--", go, "test", "./..."],
@@ -42404,6 +42412,20 @@ fn go_mutants_are_killed_kept_or_found_not_to_compile() {
             .clone()
     };
     assert_eq!(listed["data"]["mutantSet"], "gremlins@0.6.0", "{listed}");
+    let boundary = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["file"] == "clock.go"
+                && row["id"].as_str().unwrap().ends_with(":EqualityOperator:<")
+        })
+        .unwrap();
+    assert_eq!(boundary["strong"]["status"], "killed");
+    assert_eq!(
+        boundary["strong"]["reason"],
+        "built alone (clock comparison boundary)"
+    );
     // Built alone: a constant declaration has no place for a switch.
     assert_eq!(status("calc.go:3:17-3:18:ArithmeticOperator:-"), "killed");
     // At 5, `n > 5` and `n >= 5` both return 5: no test can tell them.
