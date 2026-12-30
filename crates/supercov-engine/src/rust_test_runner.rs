@@ -95,8 +95,21 @@ impl<'a> RecordedHits<'a> {
 struct RustEventData<'a> {
     phases: Vec<&'a str>,
     decisions: Vec<(&'a str, Vec<u64>)>,
-    data: Vec<i64>,
+    data: References,
     logicals: [u8; 0],
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum References {
+    Plain(Vec<i64>),
+    Packed(crate::result_ids::PackedEvents),
+}
+
+impl Default for References {
+    fn default() -> Self {
+        Self::Plain(Vec::new())
+    }
 }
 
 // Use the existing event references. Preserve the sequence number of
@@ -134,18 +147,23 @@ fn rust_event_runs<'a>(
     }
     if !witnessed.is_empty() {
         let mut previous = 0;
-        runs.data.reserve(4 * witnessed.len());
-        witnessed
-            .chunk_by(|a, b| a.phase == b.phase)
-            .for_each(|group| {
-                let at = runs.phases.len() as i64;
-                runs.phases.push(&phases[group[0].phase].id);
-                runs.data.extend(group.iter().flat_map(|event| {
-                    let delta = event.sequence - previous;
-                    previous = event.sequence;
-                    [delta, at, 1, event.reference]
-                }));
-            });
+        runs.data = if packing.is_some() {
+            References::Packed(crate::result_ids::PackedEvents::new(witnessed.len()))
+        } else {
+            References::Plain(Vec::with_capacity(4 * witnessed.len()))
+        };
+        for group in witnessed.chunk_by(|a, b| a.phase == b.phase) {
+            let at = runs.phases.len() as i64;
+            runs.phases.push(&phases[group[0].phase].id);
+            for (index, event) in group.iter().enumerate() {
+                let delta = event.sequence - previous;
+                previous = event.sequence;
+                match &mut runs.data {
+                    References::Plain(data) => data.extend([delta, at, 1, event.reference]),
+                    References::Packed(data) => data.push(delta, at, event.reference, index == 0),
+                }
+            }
+        }
         return Some(RustEventRuns {
             hits: RecordedHits::of(&snapshot.hits, packing),
             comparisons: &snapshot.comparisons,
@@ -160,7 +178,7 @@ fn rust_event_runs<'a>(
         .collect();
     let mut phases = FastMap::default();
     let mut previous = 0;
-    runs.data.reserve(4 * snapshot.events.len());
+    let mut data = Vec::with_capacity(4 * snapshot.events.len());
     for event in &snapshot.events {
         let id = event.id.as_str();
         let reference = match (
@@ -179,7 +197,7 @@ fn rust_event_runs<'a>(
                 at
             })
         });
-        runs.data.extend([
+        data.extend([
             event.timestamp_ms.checked_sub(previous)?,
             phase,
             1,
@@ -187,6 +205,7 @@ fn rust_event_runs<'a>(
         ]);
         previous = event.timestamp_ms;
     }
+    runs.data = References::Plain(data);
     Some(RustEventRuns {
         hits: RecordedHits::of(&snapshot.hits, packing),
         comparisons: &snapshot.comparisons,
@@ -3723,6 +3742,42 @@ pub(crate) fn cargo_option_value(argument: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn native_event_runs_unpack_to_the_same_record_across_threads() {
+        use super::*;
+        let raw: RawTestResult = serde_json::from_value(serde_json::json!({
+            "test":"case", "phases":[
+                {"id":"a","kind":"test","operation":"a","startedAtMs":1},
+                {"id":"b","kind":"test","operation":"b","startedAtMs":2}
+            ], "runtime":[{
+                "hits":["first","last"],
+                "decisions":[{"id":"d","vectors":[{"values":[true,null,false],"outcome":true}]}]
+            }]
+        }))
+        .unwrap();
+        let event = |phase, sequence, reference| EventRef {
+            phase,
+            sequence,
+            reference,
+        };
+        let observed = [
+            event(1, 2, 0),
+            event(1, 3, -1),
+            event(0, 1, 1),
+            event(1, 4, 0),
+        ];
+        let ids = ["first", "last", "d"];
+        let packer = crate::result_ids::Packer::new(&ids, &[]);
+        let packed = rust_archive_result(&raw, &observed, Some(&packer));
+        let held = crate::result_ids::Ids::read(&serde_json::to_vec(&ids).unwrap()).unwrap();
+        let bytes = held.unpack(&packed).unwrap();
+        assert_eq!(bytes, rust_archive_result(&raw, &observed, None));
+        let read: RawTestResult = serde_json::from_slice(&bytes).unwrap();
+        let mut expected = raw.clone();
+        expand_events(&mut expected.runtime[0], &raw.phases, observed.to_vec());
+        assert_eq!(read, expected);
+    }
 
     #[test]
     fn rust_event_sequences_round_trip_across_threads_and_long_decisions() {

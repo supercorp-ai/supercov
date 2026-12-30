@@ -45,6 +45,13 @@ Required namespaces:
   evaluated, 1 false, 2 true), and the outcome. All are LEB128 numbers. A list
   with an id that is not in the array, or an evaluation of more than 30
   conditions, is JSON. A reader puts these lists back too, as compact JSON.
+  Rust can write the data array of event runs as the byte `0x04` and an
+  event count. Each event starts with twice its zigzag-encoded reference.
+  An even number means the sequence advanced by one in the same phase
+  (initially 0). An odd number adds one to the code and is followed by the
+  zigzag-encoded sequence change and the phase index. Each event expands to
+  `[sequence change, phase index, 1, reference]` in the flat array. These
+  numbers use the same LEB128 encoding and leave the id position unchanged.
   Without this entry the records hold their ids as written.
 
 JSONL preserves one JSON object per line and a final newline. File names are

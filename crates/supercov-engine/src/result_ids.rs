@@ -46,6 +46,7 @@ pub(crate) const RESULT_IDS_ENTRY: &str = "result-ids.json";
 const REFERENCE: u8 = 1;
 const HITS: u8 = 2;
 const DECISIONS: u8 = 3;
+const EVENTS: u8 = 4;
 
 /// The most conditions an evaluation kept as a number has: two bits each,
 /// beside its outcome and the bit that says where they begin, in what nine
@@ -197,6 +198,36 @@ impl<'a> Packer<'a> {
     }
 }
 
+/// Rust records one reference per event, in observation order. Most
+/// follow the previous event in the same phase. The others carry both
+/// the actual sequence jump and the phase, including jumps backwards
+/// when two threads reach assertions in a different order.
+pub(crate) struct PackedEvents(Vec<u8>);
+
+impl PackedEvents {
+    pub(crate) fn new(count: usize) -> Self {
+        let mut bytes = Vec::with_capacity(8 + 2 * count);
+        bytes.push(EVENTS);
+        number(&mut bytes, count as u64);
+        Self(bytes)
+    }
+
+    pub(crate) fn push(&mut self, delta: i64, phase: i64, reference: i64, first: bool) {
+        let explicit = first || delta != 1;
+        number(&mut self.0, zigzag(reference) * 2 + u64::from(explicit));
+        if explicit {
+            number(&mut self.0, zigzag(delta));
+            number(&mut self.0, phase as u64);
+        }
+    }
+}
+
+impl Serialize for PackedEvents {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
 /// A record's hits, as the packer it is written with writes them.
 pub(crate) struct PackedHits<'a> {
     pub(crate) hits: &'a Hits,
@@ -335,7 +366,15 @@ fn refer(bytes: &mut Vec<u8>, previous: &Cell<i64>, place: i64) {
 fn step(bytes: &mut Vec<u8>, previous: &Cell<i64>, place: i64) {
     let distance = place - previous.replace(place);
     // Zigzag: the sign in the lowest bit, so a step back is short too.
-    number(bytes, ((distance << 1) ^ (distance >> 63)) as u64);
+    number(bytes, zigzag(distance));
+}
+
+fn zigzag(distance: i64) -> u64 {
+    ((distance << 1) ^ (distance >> 63)) as u64
+}
+
+fn signed(number: u64) -> i64 {
+    (number >> 1) as i64 ^ -((number & 1) as i64)
 }
 
 /// `number` as LEB128.
@@ -442,7 +481,11 @@ impl Ids {
             place: 0,
             ids: &self.0,
         };
-        while let Some(at) = memchr::memchr3(REFERENCE, HITS, DECISIONS, packed.rest) {
+        while let Some(at) = packed
+            .rest
+            .iter()
+            .position(|byte| matches!(*byte, REFERENCE..=EVENTS))
+        {
             let (text, code) = packed.rest.split_at(at);
             bytes.extend_from_slice(text);
             packed.rest = &code[1..];
@@ -454,6 +497,7 @@ impl Ids {
                     bytes.push(b'"');
                     Some(())
                 })?,
+                EVENTS => packed.events(&mut bytes)?,
                 _ => packed.list(&mut bytes, |packed, bytes| {
                     bytes.extend_from_slice(b"{\"id\":\"");
                     bytes.extend_from_slice(packed.id()?.as_bytes());
@@ -495,7 +539,7 @@ impl<'a> Packed<'a> {
     fn id(&mut self) -> Option<&'a str> {
         let number = self.number()?;
         // From a place in the table, by less than 2^62: no overflow.
-        self.place += (number >> 1) as i64 ^ -((number & 1) as i64);
+        self.place += signed(number);
         let id = self.ids.get(usize::try_from(self.place).ok()?)?;
         Some(id)
     }
@@ -512,6 +556,32 @@ impl<'a> Packed<'a> {
                 bytes.push(b',');
             }
             item(self, bytes)?;
+        }
+        bytes.push(b']');
+        Some(())
+    }
+
+    /// Recreate the exact eventRuns.data array, including its single
+    /// reference counts. Read lengths incrementally, as for the other lists.
+    fn events(&mut self, bytes: &mut Vec<u8>) -> Option<()> {
+        let mut phase = 0;
+        bytes.push(b'[');
+        for i in 0..self.number()? {
+            if i != 0 {
+                bytes.push(b',');
+            }
+            let code = self.number()?;
+            if code & 1 == 1 {
+                let delta = signed(self.number()?);
+                phase = self.number()?;
+                serde_json::to_writer(&mut *bytes, &delta).unwrap();
+            } else {
+                bytes.push(b'1');
+            }
+            bytes.push(b',');
+            serde_json::to_writer(&mut *bytes, &phase).unwrap();
+            bytes.extend_from_slice(b",1,");
+            serde_json::to_writer(&mut *bytes, &signed(code >> 1)).unwrap();
         }
         bytes.push(b']');
         Some(())
@@ -552,6 +622,21 @@ mod tests {
         let ids = Ids::read(&serde_json::to_vec(ids).unwrap()).unwrap();
         ids.unpack(record)
             .map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn event_references_preserve_every_sequence_jump_and_phase() {
+        let mut events = PackedEvents::new(5);
+        events.push(1, 0, 0, true);
+        events.push(1, 0, -1, false);
+        events.push(289, 0, 3100, false);
+        events.push(-241, 1, -1052, true);
+        events.push(1, 1, 186, false);
+        let text = "[1,0,1,0,1,0,1,-1,289,0,1,3100,-241,1,1,-1052,1,1,1,186]";
+        assert_eq!(unpacked(&[], &events.0).as_deref(), Some(text));
+        for n in 1..events.0.len() {
+            assert_eq!(unpacked(&[], &events.0[..n]), None);
+        }
     }
 
     /// Ids far enough apart for references of one byte and of two, forwards
