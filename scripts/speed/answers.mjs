@@ -9,11 +9,12 @@
 // record of its evidence. --quick, for a large run, leaves out the files,
 // lines, decisions and, past 300, the tests: each is a query of its own.
 // Random ids (run, attempt, worker, test key), times, process ids and paths
-// are replaced by stable names, and lists are sorted after that. A change meant
+// are replaced by stable names, and independent records sorted. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { writeFile } from 'node:fs/promises';
 import { answerChunks } from './write-answers.mjs';
+import { answerOrder } from './answer-order.mjs';
 import { allMutants } from './mutant-pages.mjs';
 import { logRecords } from './log-records.mjs';
 import { readArchive } from './archive.mjs';
@@ -246,7 +247,7 @@ function scrub(value, key) {
   }
   if (Array.isArray(value)) {
     const items = value.map((item) => scrub(item, key));
-    return items.map((item) => [JSON.stringify(item), item]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, item]) => item);
+    return answerOrder(key, items);
   }
   // Each event whole, by name and without its time, so that a sorted snapshot
   // compares with one whose writer packed the same events another way. Some of
@@ -259,7 +260,7 @@ function scrub(value, key) {
   if (value && typeof value === 'object') {
     const object = {};
     for (const name of Object.keys(value).sort()) {
-      if (/^(timestampMs|startedAtMs|endedAtMs|durationMs|at|t|pid|ppid|generatedAt|createdAt|duration|elapsedMs|timings|span|sha256|bytes|size|mtime.*|.*Ms)$/.test(name)) continue;
+      if (/^(timestampMs|startedAtMs|endedAtMs|durationMs|at|t|pid|ppid|generatedAt|createdAt|duration|elapsedMs|timings|sha256|bytes|size|mtime.*|.*Ms)$/.test(name)) continue;
       if (name === 'child' && value.event === 'child-exit' && typeof value.child === 'number') continue;
       object[scrub(name)] = scrub(value[name], name);
     }
