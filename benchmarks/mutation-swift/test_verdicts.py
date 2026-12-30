@@ -1,6 +1,6 @@
 import unittest
 
-from verdicts import Source, compare_round, verify_tests
+from verdicts import Source, compare_round, repeated, snapshot, verify_tests
 
 
 class SwiftVerdicts(unittest.TestCase):
@@ -42,6 +42,30 @@ class SwiftVerdicts(unittest.TestCase):
             self.record(0)
         with self.assertRaisesRegex(ValueError, "no shared verdicts"):
             self.record(0, dict(self.row, strong={"status": "unviable"}))
+
+    def test_records_changes_outside_the_join_and_within_a_verdict_category(self):
+        extra = dict(self.row, id="b.swift:5:7-5:11:SwapBooleanLiteral:false", file="b.swift")
+        first = snapshot(self.report, [self.row, extra], {"a.swift": [3]})
+        extra["strong"] = {"status": "killed"}
+        self.muter["status"] = "NoCoverage"
+        again = snapshot(self.report, [self.row, extra], {"a.swift": [3]})
+        changes = repeated([first, again, first])
+        self.assertEqual(changes["supercov"], [
+            {"edit": extra["id"], "verdicts": ["survived", "killed", "survived"]},
+        ])
+        self.assertEqual(changes["muter"][0]["verdicts"], ["Survived", "NoCoverage", "Survived"])
+        self.assertEqual(changes["muter"][0]["edit"][:3], ("a.swift", 5, 7))
+
+    def test_rejects_missing_verdict_or_different_work_at_the_same_size(self):
+        with self.assertRaisesRegex(ValueError, "missing Supercov verdict"):
+            snapshot(self.report, [dict(self.row, strong=None)], {})
+        first = snapshot(self.report, [self.row], {})
+        self.muter["replacement"] = "true"
+        with self.assertRaisesRegex(ValueError, "muter edits changed"):
+            repeated([first, snapshot(self.report, [self.row], {})])
+        self.muter["replacement"] = "false"
+        with self.assertRaisesRegex(ValueError, "supercov edits changed"):
+            repeated([first, snapshot(self.report, [dict(self.row, id="other")], {})])
 
     def test_ambiguous_pairs_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate Supercov"):

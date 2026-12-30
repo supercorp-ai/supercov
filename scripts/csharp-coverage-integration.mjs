@@ -207,14 +207,18 @@ function found(project) {
 /** When each of the sample's libraries was written, in `under`. */
 const written = (under) => Object.fromEntries(globSync('*/*/bin/Debug/**/*.dll', { cwd: under }).map((file) => [file, statSync(resolve(under, file)).mtimeMs]));
 
-try {
-  const project = resolve(temporary, 'sample');
-  cpSync(fixture, project, { recursive: true });
+function trackFixture(project) {
   writeFileSync(resolve(project, '.gitignore'), 'bin/\nobj/\n.supercov/\n');
-  writeFileSync(resolve(project, 'Sample.sln'), solution(globSync('*/*/*.csproj', { cwd: project }).sort()));
   passes('git', ['init', '-q', '.'], project);
   passes('git', ['add', '-A'], project);
   passes('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'fixture'], project);
+}
+
+try {
+  const project = resolve(temporary, 'sample');
+  cpSync(fixture, project, { recursive: true });
+  writeFileSync(resolve(project, 'Sample.sln'), solution(globSync('*/*/*.csproj', { cwd: project }).sort()));
+  trackFixture(project);
 
   // The same tests end the same way, and the project's own builds are as the
   // plain run left them.
@@ -364,6 +368,20 @@ try {
   assert.notEqual(unpublished.status, 0, unpublished.stderr);
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, `${unpublished.stdout}${unpublished.stderr}`);
   assert.doesNotMatch(unpublished.stderr, /panicked/u);
+
+  // The static field forces a new copy for the control run. A named EF Core
+  // store must keep rows across contexts in one copy and lose them between copies.
+  if (major >= 11) {
+    const store = resolve(temporary, 'store');
+    cpSync(resolve(repository, 'tests/fixtures/csharp-in-memory'), store, { recursive: true });
+    trackFixture(store);
+    const checked = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], store, { SUPERCOV_STRONG_WORKERS: '1' });
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+    const rows = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], store).trim().split('\n').map((line) => JSON.parse(line));
+    const rates = Array.from({ length: 11 }, (_, i) => Array(i + 2).fill('1').join(' + '));
+    assert.deepEqual(rows.map(({ original }) => original).sort(), [...rates, 'n * Rate']);
+    for (const row of rows) assert.equal(row.strong?.status, 'killed', row.id);
+  }
 
   console.log(`[csharp-coverage] .NET SDK ${sdk}: each of the ${tests} tests is told apart, with exact totals; a second run compiles nothing; failures, what the command writes and affected tests read as they are`);
 } finally {

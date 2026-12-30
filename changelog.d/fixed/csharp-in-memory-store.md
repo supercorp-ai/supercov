@@ -1,0 +1,1 @@
+- C# mutation testing keeps named EF Core in-memory databases separate across copies of the test code. Rows left by a previous copy could make a test fail without the mutation and hide a real kill.
