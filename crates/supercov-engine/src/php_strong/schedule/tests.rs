@@ -586,6 +586,32 @@ fn a_class_that_passes_only_in_a_fork() {
     assert_eq!(found[&0], order);
 }
 
+/// What is left of a class that was settled is one mutant's own list. Where
+/// that does not pass either, it is settled from there, and what was left out
+/// of it before is not tried again.
+#[test]
+fn a_list_that_is_what_is_left_of_a_class() {
+    // 1 fails always, and 2 without 0 before it or where the command starts
+    // again.
+    let does = |run: Run| match (run.test, run.cold) {
+        (1, _) | (2, true) => Fails,
+        (2, false) if !run.before.contains(&0) => Fails,
+        _ => Passes,
+    };
+    let mut mutant = wanted(0, &[0, 2]);
+    mutant.before_tests = true;
+    let mut suite = Suite::of(&[0, 0, 0], vec![mutant, wanted(1, &[2])], 1, does);
+    let found = suite.run();
+    assert_eq!(found[&0], Finding::Survived);
+    assert_eq!(found[&1], Finding::Survived);
+    let cold = suite.jobs.iter().filter(|(_, _, cold)| *cold);
+    let cold = cold.map(|(mutant, ran, _)| (*mutant, ran.clone()));
+    let own = (Some(0), vec![0, 2]);
+    let without = [(None, vec![0, 2]), (None, vec![0, 2]), (None, vec![0])];
+    let all = [vec![own], without.to_vec(), vec![(Some(0), vec![0])]];
+    assert_eq!(cold.collect::<Vec<_>>(), all.concat());
+}
+
 /// A control that passes without having come to the test in question settles
 /// nothing.
 #[test]
