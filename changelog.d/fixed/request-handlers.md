@@ -1,0 +1,1 @@
+- JavaScript keeps arrays passed to `on("request", handlers)` intact. Frameworks that inspect a handler’s source see the handler again. Two Elysia tests failed before this fix.
