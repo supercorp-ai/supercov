@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { answerPaths, fixtureScope } from './answer-paths.mjs';
 import { answerOrder } from './answer-order.mjs';
 import { answerChunks } from './write-answers.mjs';
 
@@ -49,4 +50,34 @@ test('canonical comparison distinguishes a swapped MC/DC vector after reordering
   const changed = check();
   assert.equal(changed.status, 1);
   assert.match(changed.stdout, /DIFFER/);
+});
+
+test('PHPUnit fixture names compare across checkouts but distinguish files and cases', () => {
+  const phase = 'testParse with data set "tmp/build/test/a.test#2"#call';
+  const scrub = value => answerPaths(value, '/tmp/build');
+  const expected = 'testParse with data set "PROJECT_RELATIVE/test/a.test#2"#call';
+  assert.equal(scrub(phase), expected);
+  assert.equal(answerPaths(phase.replace('build', 'other'), '/tmp/other'), expected);
+  assert.notEqual(scrub(phase.replace('a.test', 'b.test')), expected);
+  assert.notEqual(scrub(phase.replace('#2', '#1')), expected);
+  assert.notEqual(scrub(phase.replace('tmp', '/tmp')), expected);
+  const elsewhere = phase.replace('build', 'build2');
+  assert.equal(scrub(elsewhere), elsewhere);
+  assert.equal(scrub('user text tmp/build/test/a.test'), 'user text tmp/build/test/a.test');
+  assert.equal(scrub('/tmp/build/.supercov/workspaces/workspace/a'), 'PROJECTWORKSPACE');
+});
+
+test('a checkout-specific fixture key must identify the original test', () => {
+  const scope = {
+    workerId: '.',
+    testId: '.::testParse with data set "tmp/build/test/a.test#2"',
+    testKey: 'owned-test:d881be0381ae33b7ed32ecec',
+  };
+  const expected = 'owned-test:1026d24b26c22c38f556ef52';
+  assert.equal(fixtureScope(scope, '/tmp/build').testKey, expected);
+  const other = { ...scope, testId: scope.testId.replace('build', 'other'), testKey: 'owned-test:4687f9b251d0e39493fdc747' };
+  assert.equal(fixtureScope(other, '/tmp/other').testKey, expected);
+  assert.throws(() => fixtureScope({ ...other, testKey: scope.testKey }, '/tmp/other'), /identify its fixture/);
+  assert.equal(fixtureScope(scope, '/elsewhere'), scope);
+  assert.equal(fixtureScope({}, '/tmp/build').testKey, undefined);
 });
