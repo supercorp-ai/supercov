@@ -1242,12 +1242,14 @@ fn if_node(collector: &mut Collector, node: Node) -> Option<()> {
         .flatten()
         .for_each(|arm| collector.ensure_block(arm));
     if narrows {
-        // The condition stays exactly as written, and the branch is
-        // recorded from inside the arms instead. Which way it went
-        // is still measured; only the vectors are lost, because
-        // those need the operands wrapped.
+        // For a single condition both arm probes say everything the
+        // ordinary branch wrapper would. Only a compound expression
+        // needs a vector to distinguish paths to the same arm.
         if measured {
             collector.record_arms(node, language, &probes);
+            if !contains_logical(condition, collector.source) {
+                return Some(());
+            }
         }
         let limitation = collector.limitation_id(node, "condition-narrows-a-type");
         collector.limitations.push(serde_json::json!({
@@ -1325,7 +1327,16 @@ fn is_statement(node: Node, source: &str, language: JvmLanguage) -> bool {
     }
 }
 
-/// A Java `&&` or `||`.
+/// Look through negations and calls too. Their outer expression has
+/// one result, but the arm cannot tell which operands ran inside it.
+fn contains_logical(node: Node, source: &str) -> bool {
+    is_logical(node, source)
+        || node
+            .named_children(&mut node.walk())
+            .any(|child| contains_logical(child, source))
+}
+
+/// A Java or Kotlin `&&` or `||`.
 fn is_logical(node: Node, source: &str) -> bool {
     node.kind() == "binary_expression"
         && node
@@ -1785,7 +1796,7 @@ class Outer {
     int walk(java.util.List<Object> items) {
         int sum = 0;
         for (Object item : items) {
-            if (item instanceof Integer value) {
+            if (item instanceof Integer value && value > 0) {
                 sum += value;
             }
         }
@@ -2592,6 +2603,35 @@ class Outer {
     }
 
     #[test]
+    fn only_a_compound_guard_needs_more_than_its_two_arms() {
+        for (obligations, _) in [
+            java(
+                "class X { int f(Object o) { if (o instanceof String s) return s.length(); return 0; } }",
+            ),
+            kotlin("fun f(o: Any): Int { if (o is String) return o.length; return 0 }"),
+            kotlin("fun f(s: String?): Int { if (s != null) return s.length; return 0 }"),
+        ] {
+            assert!(obligations.manifest.limitations.is_empty());
+            assert!(obligations.manifest.decisions.is_empty());
+            assert_eq!(obligations.manifest.branches.len(), 1);
+            assert_eq!(obligations.manifest.branches[0].alternatives.len(), 2);
+        }
+        for (obligations, _) in [
+            java(
+                "class X { boolean f(Object o) { if (!(o instanceof String s && s.isEmpty())) return false; return true; } }",
+            ),
+            kotlin(
+                "fun f(s: String?): Boolean { if (s != null && s.isEmpty()) return true; return false }",
+            ),
+        ] {
+            assert_eq!(
+                obligations.manifest.limitations[0]["kind"],
+                "condition-narrows-a-type"
+            );
+        }
+    }
+
+    #[test]
     fn the_arms_of_a_condition_that_narrows_a_type_are_measured() {
         let (obligations, probed) = java_runs_alike(
             "class X {\n  static int f(Object o) {\n    if (o instanceof String s) {\n      if (s.isEmpty() || s.length() > 3) return 1;\n      return 2;\n    }\n    return 3;\n  }\n  public static void main(String[] args) {\n    System.out.println(f(\"\") + \" \" + f(\"ab\") + \" \" + f(1));\n  }\n}\n",
@@ -2866,17 +2906,14 @@ class Outer {
     /// condition stays as written.
     #[test]
     fn an_equality_on_a_safe_cast_stays_as_written() {
-        for (after, limited) in [("x.length", true), ("1", false)] {
+        for (after, narrows) in [("x.length", true), ("1", false)] {
             let source = format!(
                 "fun f(x: Any?): Int {{\n    if ((x as? String)?.length == 3) return {after}\n    return 0\n}}\n"
             );
             let (obligations, out) = kotlin(&source);
-            assert_eq!(
-                !obligations.manifest.limitations.is_empty(),
-                limited,
-                "{out}"
-            );
-            assert_eq!(out.contains(kotlin_conditions::BRANCH), !limited, "{out}");
+            assert!(obligations.manifest.limitations.is_empty(), "{out}");
+            assert_eq!(obligations.manifest.branches[0].alternatives.len(), 2);
+            assert_eq!(out.contains(kotlin_conditions::BRANCH), !narrows, "{out}");
         }
         // One on the name itself is measured, and says what is not null.
         let (obligations, out) = kotlin(
