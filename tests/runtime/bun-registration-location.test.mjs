@@ -29,8 +29,15 @@ test("Bun proxied registration keeps each source file, including call/apply/bind
       cwd: directory, encoding: "utf8", env: { ...env, SUPERCOV_RUN_ID: "registration-location", SUPERCOV_EVIDENCE_DIR: evidence },
     });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    const records = readdirSync(evidence).filter(name => name.startsWith("attempt-")).map(name =>
-      JSON.parse(readFileSync(join(evidence, name, "mcdc.json"), "utf8")));
+    const records = readdirSync(evidence).filter(name => name.startsWith("attempt-")).map(name => {
+      assert.ok(name.endsWith(".bun.jsonl"));
+      const text = readFileSync(join(evidence, name), "utf8");
+      assert.ok(text.endsWith("\n"));
+      const snapshots = text.trimEnd().split("\n").map(line => JSON.parse(line));
+      assert.equal(snapshots[0].status, "unknown");
+      assert.equal(snapshots.at(-1).status, "passed");
+      return snapshots.at(-1);
+    });
     assert.equal(records.length, modes.length);
     assert.deepEqual(records.map(record => record.testFile).sort(), [...files].sort());
     assert.equal(new Set(records.map(recordedTestId)).size, modes.length,

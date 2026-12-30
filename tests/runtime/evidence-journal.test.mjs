@@ -702,8 +702,8 @@ test('repeated probes stay with the attempt that is active when they run', async
   check(a, 51, 52);
 });
 
-for (const durable of [false, true]) {
-  test(`Bun publishes a complete snapshot before a callback ends (durable=${durable})`, (t) => {
+for (const [durable, shared] of [[false, true], [true, true], [false, false]]) {
+  test(`Bun publishes a complete snapshot before a callback ends (durable=${durable}, shared=${shared})`, (t) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'supercov-attempt-'));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
@@ -711,7 +711,11 @@ for (const durable of [false, true]) {
       import path from 'node:path';
       import assert from 'node:assert/strict';
       let syncs = 0, interrupt = false;
-      const { fsyncSync, renameSync } = fs;
+      const { fsyncSync, renameSync, writeFileSync } = fs;
+      fs.writeFileSync = (...args) => {
+        if (interrupt && String(args[0]).endsWith('.bun.jsonl')) throw new Error('interrupted');
+        return writeFileSync(...args);
+      };
       fs.fsyncSync = (fd) => { syncs++; return fsyncSync(fd); };
       fs.renameSync = (...args) => {
         if (interrupt) throw new Error('interrupted');
@@ -721,7 +725,10 @@ for (const durable of [false, true]) {
       const identity = { runner: 'bun:test', name: 'case' };
       const scope = runnerExecutionScope(identity);
       const dir = path.join(process.env.SUPERCOV_EVIDENCE_DIR, 'attempt-' + scope.attemptId);
-      const read = () => JSON.parse(fs.readFileSync(path.join(dir, 'mcdc.json'), 'utf8'));
+      const journal = ${!durable && shared};
+      const file = journal ? dir + '.bun.jsonl' : path.join(dir, 'mcdc.json');
+      const lines = () => fs.readFileSync(file, 'utf8').trimEnd().split('\\n');
+      const read = () => JSON.parse(lines().at(-1));
       const write = (status, phases) => writeRunnerEvidence(identity, status, scope, undefined, phases, [], true);
       write('unknown', []);
       assert.equal(read().status, 'unknown');
@@ -735,9 +742,22 @@ for (const durable of [false, true]) {
       write('passed', ['first', 'second']);
       assert.deepEqual(read().phases, ['first', 'second']);
       assert.equal(read().status, 'passed');
-      assert.deepEqual(fs.readdirSync(dir), ['mcdc.json']);
+      assert.equal(lines().length, journal ? 3 : 1);
+      const phases = Array.from({ length: 8 }, (_, i) => i);
+      interrupt = true;
+      assert.throws(() => write('unknown', phases), /interrupted/);
+      assert.equal(read().status, 'passed');
+      interrupt = false;
+      write('unknown', phases);
+      assert.equal(lines().length, 1);
+      assert.deepEqual(read().phases, phases);
+      write('passed', ['x'.repeat(8192)]);
+      assert.equal(lines().length, 1);
+      assert.equal(read().status, 'passed');
+      assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
       console.log(syncs);
     `], { encoding: 'utf8', env: { ...process.env, SUPERCOV_RUN_ID: 'run', SUPERCOV_EVIDENCE_DIR: directory,
+      SUPERCOV_EXECUTION_LOG_SHARD: shared ? undefined : 'guest',
       SUPERCOV_DURABLE_EVIDENCE_EACH_TEST: durable ? '1' : '0' } });
     assert.equal(result.status, 0, result.stderr);
     assert.ok(durable ? Number(result.stdout) >= 3 : Number(result.stdout) === 0, result.stdout);

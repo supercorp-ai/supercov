@@ -3,7 +3,7 @@ const { findSourceMap } = require("node:module");
 const { basename, dirname, isAbsolute, join, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex, writeFileWhole } = require("./atomic.cjs");
-const { SYNCS_EACH_TEST, callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
+const { SHARES_FILES, SYNCS_EACH_TEST, appendJsonLineSync, callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
 const { closeSync, fsyncSync, openSync, readFileSync } = files;
 const [major, minor] = process.versions.node.split(".").map(Number);
@@ -370,11 +370,22 @@ function writeRunnerEvidence(identity, status, scope, evidenceDirectoryOverride,
     if (SYNCS_EACH_TEST && scope)
         syncAttemptJournal(scope);
     if (snapshot) {
-        // Bun can stop a callback without running its finally. Publish the
-        // latest complete snapshot immediately, including for a running test.
-        // As with journals, only a durable run also syncs each change to disk.
-        const publish = SYNCS_EACH_TEST ? atomicWriteFileSync : writeFileWhole;
-        publish(resolve(evidenceDirectory, `attempt-${scope.attemptId}`, "mcdc.json"), JSON.stringify(payload));
+        // A timeout can stop a Bun callback before its final write. Commit
+        // every snapshot as a complete line, even the first unknown result.
+        const attempt = `attempt-${scope.attemptId}`;
+        const text = JSON.stringify(payload);
+        if (SYNCS_EACH_TEST || !SHARES_FILES) {
+            const publish = SYNCS_EACH_TEST ? atomicWriteFileSync : writeFileWhole;
+            publish(resolve(evidenceDirectory, attempt, "mcdc.json"), text);
+        } else {
+            const path = resolve(evidenceDirectory, `${attempt}.bun.jsonl`);
+            // A long list of assertions would write a quadratic amount
+            // of data to one file. Keep only the latest snapshot then.
+            if (phases.length >= 8 || text.length >= 8192)
+                writeFileWhole(path, text + "\n");
+            else
+                appendJsonLineSync(path, text);
+        }
     } else {
         appendEvidenceRecord(evidenceDirectory, recorded.journal, payload);
     }
