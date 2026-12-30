@@ -306,6 +306,8 @@ static class Own
                 if (!tables.IsAssembly) continue;
                 var name = System.IO.Path.GetFileNameWithoutExtension(file);
                 uses[name] = tables.AssemblyReferences.Select(r => tables.GetString(tables.GetAssemblyReference(r).Name)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                // A named in-memory database can hold entities from the previous copy of the tests.
+                if (name.Equals("Microsoft.EntityFrameworkCore.InMemory", StringComparison.OrdinalIgnoreCase)) own.Add(name);
                 // MSTest's runner keeps the first copy of the tests that it loads.
                 if (name.Contains("MSTest", StringComparison.OrdinalIgnoreCase) && !name.Contains("TestFramework", StringComparison.OrdinalIgnoreCase)) own.Add(name);
                 // What writes types as it runs (a library for mocks) ties them to the first copy it sees.
