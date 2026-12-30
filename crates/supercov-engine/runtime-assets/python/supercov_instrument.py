@@ -23,6 +23,7 @@ MOST_BLOCKS = 16
 # How many hits a function has in its loops for which taking its slot once
 # costs less than fetching it for each.
 FEWEST_REPEATED = 2
+FEWEST_HITS = 8
 # `match` is newer than the oldest interpreter.
 _CASE = getattr(ast, "match_case", ast.ExceptHandler)
 
@@ -667,13 +668,13 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def _hold(self, body: list, position: int) -> None:
-        """Have a function with a loop take its slot once, `last, mark, own =
+        """Have a function with a loop or many probes take its slot once, `last, mark, own =
         hits().seen`, for its hits to store into: fetching it, a call, is most
         of what a store costs. One in a loop first asks whether its byte was
         last stored for this very slot, `if last[k] is not mark: own[k] = 1;
         last[k] = mark`: a loop stores the same few bytes over and over, and a
-        look into a list costs a quarter of a store. A function without a loop
-        does each store once, and gains nothing.
+        look into a list costs a quarter of a store. Calls to the same function in
+        one test often store the same bytes too.
 
         A byte is in the slot as soon as anything has reached it, as ever: a
         process that is killed keeps it. Nothing is cleared between tests:
@@ -686,7 +687,7 @@ class _Inserter(ast.NodeTransformer):
         repeated: list = []
         suspends: list = []
         self._hits_of(body, once, repeated, suspends)
-        if len(repeated) < FEWEST_REPEATED:
+        if len(repeated) < FEWEST_REPEATED and (len(once) < FEWEST_HITS or suspends):
             return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
         line, column = body[position].lineno, body[position].col_offset
@@ -695,17 +696,21 @@ class _Inserter(ast.NodeTransformer):
             return ast.Name(id=of, ctx=context, lineno=line, col_offset=column, end_lineno=line, end_col_offset=column)
 
         for statements, index in once + repeated:
-            statements[index]._scv_byte.value = name(own, ast.Load())
-        for statements, index in repeated:
             hit = statements[index]
+            at = {"lineno": hit.lineno, "col_offset": hit.col_offset,
+                  "end_lineno": hit.lineno, "end_col_offset": hit.col_offset}
+            hit._scv_byte.value = ast.Name(id=own, ctx=_LOAD, **at)
+            # Its index is already positioned, either a constant or the
+            # local that accumulated a decision's vector. All three uses
+            # read it, no visitor changes it after this.
             byte = hit._scv_byte.slice
-
-            def asked(context: ast.expr_context) -> ast.expr:
-                return ast.Subscript(value=name(last, ast.Load()), slice=copy.deepcopy(byte), ctx=context)
-
-            other = ast.Compare(left=asked(ast.Load()), ops=[ast.IsNot()], comparators=[name(mark, ast.Load())])
-            kept = ast.Assign(targets=[asked(ast.Store())], value=name(mark, ast.Load()))
-            statements[index] = _at(ast.If(test=other, body=[hit, kept], orelse=[]), hit.lineno, hit.col_offset)
+            seen = ast.Name(id=last, ctx=_LOAD, **at)
+            tick = ast.Name(id=mark, ctx=_LOAD, **at)
+            check = ast.Subscript(value=seen, slice=byte, ctx=_LOAD, **at)
+            write = ast.Subscript(value=seen, slice=byte, ctx=_STORE, **at)
+            other = ast.Compare(left=check, ops=[ast.IsNot()], comparators=[tick], **at)
+            kept = ast.Assign(targets=[write], value=tick, **at)
+            statements[index] = ast.If(test=other, body=[hit, kept], orelse=[], **at)
         names = last, mark, own
         targets = [name(of, ast.Store()) for of in names]
         slot = ast.Call(func=ast.Name(id=self.hits, ctx=ast.Load()), args=[], keywords=[])

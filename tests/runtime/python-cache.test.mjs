@@ -465,7 +465,12 @@ index = probes.index_plan({'root': '.', 'files': {'m.py': {'matches': [{
 file = index.files['m.py']
 tree = probes.instrument(ast.parse(source), file)
 namespace = {}
-hits = bytearray(index.slot_bytes)
+class Hits(bytearray):
+    @property
+    def seen(self):
+        return [None] * len(self), object(), self
+
+hits = Hits(index.slot_bytes)
 probes.hits_get = lambda: hits
 # What the runtime does as it installs: probed code reads its probes there.
 import builtins
