@@ -378,7 +378,9 @@ try {
     const checked = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], store, { SUPERCOV_STRONG_WORKERS: '1' });
     assert.equal(checked.status, 0, checked.stdout + checked.stderr);
     const rows = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], store).trim().split('\n').map((line) => JSON.parse(line));
-    assert.deepEqual(rows.map(({ original, strong }) => [original, strong?.status]).sort(), [['1 + 1', 'killed'], ['n * Rate', 'killed']]);
+    const rates = Array.from({ length: 11 }, (_, i) => Array(i + 2).fill('1').join(' + '));
+    assert.deepEqual(rows.map(({ original }) => original).sort(), [...rates, 'n * Rate']);
+    for (const row of rows) assert.equal(row.strong?.status, 'killed', row.id);
   }
 
   console.log(`[csharp-coverage] .NET SDK ${sdk}: each of the ${tests} tests is told apart, with exact totals; a second run compiles nothing; failures, what the command writes and affected tests read as they are`);
