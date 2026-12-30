@@ -109,7 +109,11 @@ those that wait for a timer do, there are up to three times as many.
 
 The tests and the code they test are loaded into a context of their own
 (`AssemblyLoadContext`), so a second copy starts with static fields as they
-were at first. A mutant is tried twice at most:
+were at first. Each copy loads the EF Core in-memory provider too. Two contexts
+in the same test can open the same named database, while the next copy starts
+without rows of the previous copy's types.
+
+A mutant is tried twice at most:
 
 1. In a copy that other mutants were tried in, whose code is compiled
    already. Only a kill counts here, and only a certain one: the test fails by
