@@ -1593,3 +1593,70 @@ fn runs() -> usize {
         "{killed}"
     );
 }
+
+#[test]
+fn a_rust_custom_harness_runs_as_one_test_with_its_own_arguments() {
+    let project = Project::empty("rust-own-harness");
+    project.write(
+        "Cargo.toml",
+        r#"
+[package]
+name = "sample"
+version = "0.1.0"
+edition = "2021"
+[[test]]
+name = "web"
+path = "tests/checks.rs"
+harness = false
+"#,
+    );
+    project.write("src/lib.rs", "pub fn sum(a: i32) -> i32 { a + 1 }\n");
+    project.write(
+        "tests/checks.rs",
+        r#"fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert!(args.is_empty() || args == ["query", "--cases", "--nocapture"]);
+    println!("custom cases {args:?}");
+    assert_eq!(sample::sum(4), 5);
+}
+"#,
+    );
+    project.write(
+        "tests/regular.rs",
+        "#[test] fn regular() { assert_eq!(sample::sum(1), 2); }\n",
+    );
+    let both = project.supercov(&["--", "cargo", "test", "--tests"]);
+    both.succeeds();
+    assert_eq!(both.stdout().matches("custom cases []").count(), 1);
+    let summary = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(summary["data"]["testOutcomes"]["passed"], 2, "{summary}");
+    let one = project.supercov(&[
+        "--",
+        "cargo",
+        "test",
+        "--test",
+        "web",
+        "query",
+        "--",
+        "--cases",
+        "--nocapture",
+    ]);
+    one.succeeds();
+    assert!(
+        one.stdout()
+            .contains(r#"custom cases ["query", "--cases", "--nocapture"]"#)
+    );
+    let coverage = project
+        .supercov(&["runs", "latest", "test", "tests/checks.rs::web", "--json"])
+        .json();
+    assert!(coverage.to_string().contains("rust-custom"), "{coverage}");
+    let result = project
+        .supercov(&["runs", "latest", "mutants", "test", "--json"])
+        .json();
+    assert_eq!(result["summary"]["killed"], 5, "{result}");
+    assert_eq!(result["summary"]["error"], 0, "{result}");
+    let failed = project.supercov(&["--", "cargo", "test", "--test", "web", "--", "bad"]);
+    assert_ne!(failed.code(), 0);
+    let summary = project.supercov(&["runs", "latest", "--json"]).json();
+    assert_eq!(summary["data"]["testOutcomes"]["failed"], 1, "{summary}");
+}
