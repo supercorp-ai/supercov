@@ -1556,10 +1556,15 @@ could settle one:
 - **fmt**: four that Mull calls detected pass all of fmt's tests when changed by
   hand. Four that only Supercov detects fail those tests, write past an array
   or have other undefined behaviour, and so has the ninth.
-- **leveldb**: seven are detected by Supercov only. Changed by hand, six of them
-  fail leveldb's tests or never end; we did not look into the seventh. Four are
-  detected by Mull only, and all four have undefined behaviour or read out of
-  range, so what a test sees is up to the build.
+- **leveldb** had seven detections by Supercov alone. We applied each
+  change separately and [ran CTest without either mutation tool](https://github.com/supercorp-ai/supercov/actions/runs/52762533202)
+  on the same revision with Clang 22 and the same test filter. Three failed
+  tests and two reached the 45-second limit. For each of the changes at
+  lines 1227 and 1504 of `db/version_set.cc`, `c_test` failed an assertion
+  in nine of ten runs and passed once. Both verdicts can occur. The three
+  unchanged runs passed. The other four differences were detections by Mull
+  alone. All four have undefined behaviour or read out of range, so what a
+  test sees depends on the build.
 
 Almost all that are not in Supercov are operators inside `assert(…)` or in
 what another macro is given, which it does not change: all 207 of leveldb's
