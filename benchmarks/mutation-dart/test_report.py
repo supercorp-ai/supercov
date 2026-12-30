@@ -40,7 +40,10 @@ class ReportTest(unittest.TestCase):
                 summary = dict(mutants=count, commandExitCode=1, error=0, notRun={})
                 (out / "edit-supercov.stdout").write_text(json.dumps(dict(summary=summary)))
                 if count == 1:
-                    self.assertIn("1.00×", read_stage(out, "edit", times))
+                    line = read_stage(out, "edit", times)
+                    self.assertIn("1.00×", line)
+                    # A kill and timeout both detect a change but are not identical.
+                    self.assertIn("| 1 | 1 | 0 | 1 | 0 | 0 | 0 / 0 |", line)
                 else:
                     with self.assertRaises(ValueError):
                         read_stage(out, "edit", times)
@@ -48,8 +51,8 @@ class ReportTest(unittest.TestCase):
     def test_failed_or_missing_timing_cannot_be_ranked(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
-            row = dict(project="p", commit="a", exitCode=1, seconds=1)
-            for log in ["", (json.dumps(row) + "\n") * 4]:
+            row = dict(project="p", commit="a", exitCode=0, seconds=1, stage="clean", tool="supercov")
+            for log in ["", (json.dumps(row) + "\n") * 4, (json.dumps(dict(row, exitCode=1)) + "\n") * 4]:
                 (out / "times.jsonl").write_text(log)
                 with self.assertRaises(ValueError):
                     report(out)

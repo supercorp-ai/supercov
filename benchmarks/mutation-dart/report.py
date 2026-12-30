@@ -2,6 +2,7 @@
 
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -99,24 +100,27 @@ def read_stage(out, stage, times):
     counts = Counter(pair["verdict"] for pair in compared["pairs"])
     if not counts["agree"] + counts["different"]:
         raise ValueError("no common decisions")
+    other_status = sum(p["verdict"] == "agree" and p["mutant"] != p["supercov"] for p in compared["pairs"])
     (out / f"{stage}-comparison.json").write_text(json.dumps(compared, indent=2) + "\n")
     return (f"| {stage} | {a['seconds']:.2f} s | {b['seconds']:.2f} s | {a['seconds']/b['seconds']:.2f}× "
-            f"| {len(reference)} | {len(candidate)} | {counts['agree']} | {counts['different']} | {counts['undecided']} "
+            f"| {len(reference)} | {len(candidate)} | {counts['agree'] - other_status} | {other_status} | {counts['different']} | {counts['undecided']} "
             f"| {len(compared['mutantOnly'])} / {len(compared['supercovOnly'])} |")
 
 
 def report(out):
     times = rows(out / "times.jsonl")
+    expected = {(stage, tool) for stage in ("clean", "edit") for tool in ("mutant", "supercov")}
     if (len(times) != 4 or len({(r["project"], r["commit"]) for r in times}) != 1
-            or any(r["exitCode"] != 0 or r["seconds"] <= 0 for r in times)):
+            or any(r["exitCode"] != 0 or not math.isfinite(r["seconds"]) or r["seconds"] <= 0 for r in times)
+            or {(r["stage"], r["tool"]) for r in times} != expected):
         raise ValueError("missing, failed or mismatched runs")
     lines = [read_stage(out, stage, times) for stage in ("clean", "edit")]
     print(f"### {times[0]['project']} at {times[0]['commit']}\n")
     print("Elapsed time includes each tool’s own mutants and Supercov’s measured test run. Speed is mutant time divided by Supercov time. "
-          "The edit reruns one source file. Detection counts kills and timeouts. Invalid and unviable pairs are undecided. "
+          "The edit reruns one source file. Kills and timeouts both count as detected. The table separates exact matches from different statuses with the same detection result. Invalid and unviable pairs are undecided. "
           "The comparison JSON files include all unmatched changes and each paired verdict.\n")
-    print("| Run | mutant | Supercov | Speed | mutant count | Supercov count | Agree | Differ | Undecided | Unmatched (mutant / Supercov) |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print("| Run | mutant | Supercov | Speed | mutant count | Supercov count | Same status | Same result, other status | Differ | Undecided | Unmatched (mutant / Supercov) |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     print(*lines, sep="\n")
 
 
