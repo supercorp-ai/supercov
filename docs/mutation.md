@@ -1098,9 +1098,12 @@ and one of them fails with it again by itself. Any other answer could come from
 something an earlier mutant left behind, so that mutant is tried again in a
 start of its own. Code that a UI test reaches is judged by your whole command.
 
-`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once; an app that is
-started for its tests takes them one by one. The default is half the processors,
-since most test processes keep more than one busy.
+`SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is
+half the processors, with at least one worker. On Linux with four to seven
+processors the default is four workers. If a test reaches its smaller
+share of memory, Supercov runs it again alone with the usual allowance
+before deciding the verdict. An app started for its tests takes mutants
+one by one.
 
 Limits:
 

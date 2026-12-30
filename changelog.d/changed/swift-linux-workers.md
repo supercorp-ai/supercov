@@ -1,0 +1,1 @@
+- Swift mutation testing runs four mutants at once by default on Linux with four to seven processors. Set `SUPERCOV_STRONG_WORKERS` to choose another number.
