@@ -1367,9 +1367,16 @@ public final class Supercov {
   // slot is swept at each test boundary as every probe is.
 
   private static void value(int slot, int bit) {
-    if (slot >= 0 && slot < HITS.length) {
-      HITS[slot] |= bit;
+    if (slot >= 0 && slot < HITS.length && (HITS[slot] & bit) != bit) {
+      rememberValue(slot, bit);
     }
+  }
+
+  // Two workers can observe different relations at the same site. Merge
+  // under the same lock as the sweep, reading the slot again inside it.
+  // A repeated observation needs only the check above.
+  private static synchronized void rememberValue(int slot, int bit) {
+    HITS[slot] |= bit;
   }
 
   private static int relation(long a, long b) {
