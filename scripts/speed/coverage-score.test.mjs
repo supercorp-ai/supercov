@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
+import { failedCommands, goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
 const samples = [...kinds, 'second'].flatMap((kind) =>
@@ -115,4 +115,20 @@ test('a failed native command leaves only complete checked plain pairs outside t
   assert.equal(evaluate([...runs, runs[0]]).plainPair, undefined);
   assert.equal(evaluate(runs.map((r) => r.variant === 'supercov' ? { ...r, status: 1 } : r)).plainPair, undefined);
   assert.equal(evaluate([...runs, { ...runs[0], variant: 'before' }]).plainPair, undefined);
+});
+
+test('a later test failure is visible alongside a failed native tool, even on an interrupted job', () => {
+  const runs = [
+    { kind: 'cold', variant: 'native', round: 0, status: 1 },
+    { kind: 'cold', variant: 'native', round: 1, status: 1 },
+    { kind: 'second', variant: 'supercov', round: 0, status: 1 },
+  ];
+  const exclusion = failedCommands('js-elysia', 'src/utils.ts', runs);
+  assert.deepEqual(exclusion, {
+    project: 'js-elysia', language: 'TypeScript',
+    reason: 'cold 0 native exited 1, second 0 supercov exited 1',
+  });
+  assert.deepEqual(score('js-elysia', 'src/utils.ts', runs, assert.fail), exclusion);
+  assert.match(report([exclusion]), /js-elysia .*second 0 supercov exited 1/);
+  assert.match(evaluate([{ ...samples[0], status: null }]).reason, /plain did not exit normally/);
 });
