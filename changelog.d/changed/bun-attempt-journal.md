@@ -1,0 +1,1 @@
+- Bun records test updates in a short journal on the host. On Elysia, the median repeat fell from 6.61 to 5.96 seconds in five paired runs with the same test outcomes.
