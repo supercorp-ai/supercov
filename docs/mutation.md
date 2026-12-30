@@ -1498,11 +1498,11 @@ time by Supercov's first time.
 
 | Project | Mutants | Joined | The same | Stryker.NET | Supercov, first / again | |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GuardClauses (xUnit) | 284 | 271 | 271 | 62.5 s | 17.1 / 8.9 s | 3.7x |
+| GuardClauses (xUnit) | 284 | 271 | 271 | 55.6 s | 12.2 / 8.0 s | 4.6x |
 | MoreLINQ (NUnit) | 2,424 | 2,171 | 2,155 | 238.8 s | 88.4 / 69.5 s | 2.7x |
 | FluentValidation (xUnit) | 4,871 | 4,649 | 4,642 | 2,468.6 s | 141.8 / 132.5 s | 17.4x |
 | Polly.Core (xUnit) | 1,051 | 937 | 937 | 851.4 s | 178.4 / 180.3 s | 4.8x |
-| Serilog (xUnit) | 2,358 | 2,175 | 2,169 | 820.8 s | 343.5 / 271.0 s | 2.4x |
+| Serilog (xUnit) | 2,358 | 2,175 | 2,174 / 2,173 | 813.9 s | 295.5 / 262.5 s | 2.8x |
 
 Joined counts changes with a verdict from both tools. In the
 [27 December run](https://github.com/supercorp-ai/supercov/actions/runs/52058635130),
@@ -1515,22 +1515,22 @@ This recovered 44 more shared changes, all with the same verdict.
 
 We dropped two results from that run. On Serilog two tests failed before
 Supercov tried any changes. On GuardClauses only Stryker.NET skipped
-`ReturnsExpectedValueWhenGivenValidSqlDateTime`. The
-[rerun](https://github.com/supercorp-ai/supercov/actions/runs/52771919314)
-used the same filter for both tools. All 271 shared verdicts matched on
-both runs of Supercov.
+`ReturnsExpectedValueWhenGivenValidSqlDateTime`. The table uses the
+[30 December rerun](https://github.com/supercorp-ai/supercov/actions/runs/52794102383)
+with matching filters. All 271 shared verdicts on GuardClauses matched
+on both runs of Supercov.
 
-For Serilog both tools now skip `ILoggerDefaultMethodsShouldBeInSyncWithLogger`,
-which compares compiled code that instrumentation changes. Both rounds
-disagreed on the same six changes. Replaying them individually with plain
-tests gave five survivors, as Supercov reported. At `BatchingSink.cs` line
-287 Stryker.NET caught the change from `completed == timeout` to
-`completed != timeout`. Supercov reported it survived both times. On a
+On Serilog both tools skip `ILoggerDefaultMethodsShouldBeInSyncWithLogger`,
+which compares compiled code that instrumentation changes. The two
+agreement counts are for Supercov's first and second runs against the same
+Stryker.NET report. Removing the statement on line 78 of `LogEvent.cs`
+survived both times and in a plain source replay. Stryker.NET timed out.
+Changing `completed == timeout` to `completed != timeout` on line 287 of
+`BatchingSink.cs` survived in Stryker.NET and on Supercov's first run.
+Supercov and the source replay caught it on the second run. In a
 [separate replay](https://github.com/supercorp-ai/supercov/actions/runs/52779784505)
-all eight unmodified runs passed 780 tests. With the change, the same
-batching test failed six times and passed twice. We count this as a
-disagreement. Four other results switched between a timeout and a test
-failure. Both count as detected.
+the same test failed six times and passed twice with the edit. All eight
+unmodified runs passed 780 tests.
 
 The workflow now saves both reports, rejects failed commands and checks
 Supercov's test outcomes across the two rounds. Stryker.NET reports
@@ -1548,6 +1548,25 @@ Of 687 shared changes, the tools agreed on 590 the first time and
 72 of its 2,114 changes, including 48 in Web. We found 21 disputes
 only on the second run. The workflow now replays disagreements from
 either run and checks the plain test summary before counting a kill.
+
+We found that an EF Core in-memory database could keep rows from a
+previous copy of the test code. This made tests fail with the change
+turned off and hid real kills. On two account pages, [giving each copy
+its own store](https://github.com/supercorp-ai/supercov/actions/runs/52803082719)
+recovered seven missed kills and matched all 45 verdicts from fresh workers
+twice. In a separate [whole-solution check with fresh workers](https://github.com/supercorp-ai/supercov/actions/runs/52797474417),
+682 of 687 shared verdicts matched Stryker.NET. We [edited the five
+disputed sites directly](https://github.com/supercorp-ai/supercov/actions/runs/52806366860).
+The tests failed twice on every edit, as Supercov reported. The
+unmodified project passed all 87 tests before, between and after the rounds.
+
+With [separate databases in reused workers](https://github.com/supercorp-ai/supercov/actions/runs/52811635343),
+2,109 of 2,114 verdicts matched the fresh workers. We [applied the five
+differences by hand](https://github.com/supercorp-ai/supercov/actions/runs/52817846505).
+In all three rounds the tests caught four edits, as the reused workers
+reported. The fifth enabled endpoint discovery at line 69 of `Program.cs`.
+It survived every replay. Supercov reported a service resolution failure
+only in the reused worker. All four unmodified runs passed 87 tests.
 
 ### C and C++, against Mull 0.40.0
 
@@ -1617,11 +1636,11 @@ runs from checkout to last verdict, including builds. We used Muter at
 
 | Package | Mutants, Muter / Supercov | Joined | Same verdict in rounds 1 / 2 / 3 | Muter | Supercov |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| swift-log | 58 / 215 | 56 | 56 / 56 / 56 | 76.8 s | 81.3 s |
-| swift-argument-parser | 221 / 384 | 219 | 218 / 219 / 218 | 1,049.0 s | 233.3 s |
+| swift-log | 58 / 215 | 56 | 56 / 56 / 56 | 79.2 s | 61.8 s |
+| swift-argument-parser | 221 / 384 | 219 | 219 / 219 / 219 | 1,102.1 s | 212.7 s |
 | Vapor's utilities | 98 / 265 | 97 | 92 / 92 / 89 | 1,173.9 s | 901.9 s |
-| swift-algorithms | 16 / 922 | 12 | 12 / 12 / 12 | 74.3 s | 307.8 s |
-| swift-collections' deques | 95 / 1,237 | 18 | 18 / 18 / 18 | 657.2 s | 1,149.6 s |
+| swift-algorithms | 16 / 922 | 12 | 12 / 12 / 12 | 108.6 s | 224.7 s |
+| swift-collections' deques | 95 / 1,237 | 18 | 18 / 18 / 18 | 688.6 s | 1,094.5 s |
 
 Muter compiles all its changes together. To get a build we first disabled
 77 changes in Vapor, 817 in swift-algorithms and 979 in swift-collections.
@@ -1629,21 +1648,24 @@ Muter's time excludes this preparation. Supercov handles compiler refusals
 itself. In swift-collections an `#if` excludes 77 of Muter's 95 changes from
 the build. Muter counted them as survivors. Supercov left them out.
 
-The [package runs](https://github.com/supercorp-ai/supercov/actions/runs/52136183779)
-and [Vapor runs](https://github.com/supercorp-ai/supercov/actions/runs/52140802212)
-on 27 December originally compared Muter's first run with Supercov's warm-up.
-The table now compares the timed runs in pairs and uses the
-[30 December rerun of swift-log](https://github.com/supercorp-ai/supercov/actions/runs/52774865412).
+The [30 December comparison](https://github.com/supercorp-ai/supercov/actions/runs/52790632259)
+covers swift-log, swift-argument-parser, swift-algorithms and the deques in
+swift-collections. The [Vapor runs](https://github.com/supercorp-ai/supercov/actions/runs/52140802212)
+are from 27 December. We paired each timed Muter run with the corresponding
+timed Supercov run and excluded Supercov's warm-up.
 A timeout counts as killed.
 For each shared change we checked that the two edits produced identical
 source, including spaces in strings and line breaks. A run that crashed
 before producing verdicts was repeated and excluded from the times.
 
-In swift-argument-parser the tools disagreed twice on the same change,
-reversing their verdicts in the third round. Replacing `<` with `<=` at
-`SplitArguments.swift` line 547 and running
-[`swift test` three times](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
-gave one index error and two passes. The unmodified suite passed.
+The two tools agreed in every round on all 305 shared edits in the four
+packages we reran. Agreement does not guarantee a repeatable result.
+For `<` replaced with `<=` at `SplitArguments.swift` line 547 both tools
+reported killed, survived, then killed. In a
+[plain replay](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
+the same change gave one index error and two passes. In swift-algorithms
+removing a sort on line 53 of `MinMax.swift` survived twice and was killed
+once. This edit was outside the 12 shared by the tools.
 
 On Vapor the tools disagreed on 13 distinct changes. We
 [applied each one separately](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Compares a Go strong pass's verdicts with Gremlins' on the same module.
 //
-//   node benchmarks/mutation-go/gremlins-compare.mjs <module dir> <gremlins report.json> [--json]
+//   node benchmarks/mutation-go/gremlins-compare.mjs <module dir> <gremlins report.json> [--supercov strong-mutation.json] [--json]
 //
 // Gremlins is run with every test per mutant and the mutators Supercov
 // lists:
@@ -31,28 +31,36 @@ import { join, resolve } from "node:path";
 
 const [moduleArgument, reportArgument, ...flags] = process.argv.slice(2);
 if (!moduleArgument || !reportArgument) {
-  console.error("usage: gremlins-compare.mjs <module dir> <gremlins report.json> [--json]");
+  console.error("usage: gremlins-compare.mjs <module dir> <gremlins report.json> [--supercov strong-mutation.json] [--json]");
   process.exit(2);
 }
 const module = resolve(moduleArgument);
-const runs = join(module, ".supercov/runs");
-const latest = readdirSync(runs)
-  .filter((name) => name.startsWith("run_"))
-  .map((name) => ({ name, at: statSync(join(runs, name)).mtimeMs }))
-  .filter(({ name }) => {
-    try {
-      statSync(join(runs, name, "strong-mutation.json"));
-      return true;
-    } catch {
-      return false;
-    }
-  })
-  .sort((a, b) => b.at - a.at)[0];
-if (!latest) {
-  console.error(`no run with strong verdicts under ${runs}`);
-  process.exit(2);
+const report = JSON.parse(readFileSync(reportArgument, "utf8"));
+const paired = flags.indexOf("--supercov");
+const strong = paired < 0 ? latestReport() : flags[paired + 1];
+const { run, mutants: verdicts } = JSON.parse(readFileSync(strong, "utf8"));
+if (!run || !Object.keys(verdicts).length) throw new Error("empty Supercov report");
+
+function latestReport() {
+  const runs = join(module, ".supercov/runs");
+  const latest = readdirSync(runs)
+    .filter((name) => name.startsWith("run_"))
+    .map((name) => ({ name, at: statSync(join(runs, name)).mtimeMs }))
+    .filter(({ name }) => {
+      try {
+        statSync(join(runs, name, "strong-mutation.json"));
+        return true;
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => b.at - a.at)[0];
+  if (!latest) {
+    console.error(`no run with strong verdicts under ${runs}`);
+    process.exit(2);
+  }
+  return join(runs, latest.name, "strong-mutation.json");
 }
-const verdicts = JSON.parse(readFileSync(join(runs, latest.name, "strong-mutation.json"), "utf8")).mutants;
 
 const sources = new Map();
 function tokenAt(file, line, column) {
@@ -84,18 +92,26 @@ function gremlinsType(file, line, column, mutator, replacement) {
 
 const ours = new Map();
 for (const [id, verdict] of Object.entries(verdicts)) {
+  if (!["killed", "timeout", "survived", "unviable", "no-coverage", "error"].includes(verdict.status)) {
+    throw new Error(`unrecognized Supercov status for ${id}: ${verdict.status}`);
+  }
   const match = id.match(/^(.*):(\d+):(\d+)-(\d+):(\d+):([A-Za-z_]+):(.*)$/);
-  if (!match) continue;
+  if (!match) throw new Error(`unrecognized mutation: ${id}`);
   const [, file, line, column, , , mutator, replacement] = match;
   const key = `${file}:${line}:${column} ${gremlinsType(file, +line, +column, mutator, replacement)}`;
+  if (ours.has(key)) throw new Error(`ambiguous Supercov edit: ${key}`);
   ours.set(key, { id, ...verdict });
 }
 
-const report = JSON.parse(readFileSync(reportArgument, "utf8"));
 const theirs = new Map();
 for (const file of report.files) {
   for (const mutation of file.mutations) {
-    theirs.set(`${file.file_name}:${mutation.line}:${mutation.column} ${mutation.type}`, mutation.status);
+    const key = `${file.file_name}:${mutation.line}:${mutation.column} ${mutation.type}`;
+    if (!["KILLED", "TIMED OUT", "LIVED", "NOT COVERED", "NOT VIABLE"].includes(mutation.status)) {
+      throw new Error(`unrecognized Gremlins status for ${key}: ${mutation.status}`);
+    }
+    if (theirs.has(key)) throw new Error(`ambiguous Gremlins edit: ${key}`);
+    theirs.set(key, mutation.status);
   }
 }
 
@@ -118,8 +134,10 @@ for (const [key, status] of theirs) {
     if (status !== "NOT VIABLE") kind = "unviable";
   } else if (status === "NOT COVERED") {
     if (verdict.status !== "no-coverage" && verdict.status !== "survived") kind = "uncovered";
+  } else if (verdict.status === "error") {
+    kind = "other";
   } else if (gremlinsDetected && !detected(verdict.status)) {
-    kind = verdict.status === "error" ? "other" : "soundness";
+    kind = "soundness";
   } else if (status === "LIVED" && detected(verdict.status)) {
     kind = "soundness";
   } else if (status === "NOT VIABLE") {
@@ -142,11 +160,12 @@ for (const key of ours.keys()) {
 }
 const byKind = {};
 for (const { kind } of disagreements) byKind[kind] = (byKind[kind] ?? 0) + 1;
-const result = { run: latest.name, matched, counts, disagreements: byKind, list: disagreements };
+if (!matched) throw new Error("no shared mutations");
+const result = { run, matched, counts, disagreements: byKind, list: disagreements };
 if (flags.includes("--json")) {
   console.log(JSON.stringify(result, null, 2));
 } else {
-  console.log(`run ${latest.name}: ${matched} mutants joined`);
+  console.log(`run ${run}: ${matched} mutants joined`);
   for (const [pair, count] of Object.entries(counts).sort()) console.log(`  ${pair.padEnd(28)} ${count}`);
   console.log("disagreements:", JSON.stringify(byKind));
   for (const entry of disagreements.filter((entry) => entry.kind === "soundness" || entry.kind === "other")) {

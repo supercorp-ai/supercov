@@ -8,6 +8,7 @@
 #               mutant): the ground truth the strong pass is compared with.
 #   pit         PIT as a team runs it (stops at the first kill): the time
 #               the strong pass is measured against.
+#   join        Compare the current Supercov copy to PIT when PIT ran second.
 #   supercov    `supercov -- <tests>`, `supercov runs latest mutants test`,
 #               and, given PIT's report in <results-dir> (pit-matrix.xml,
 #               else pit.xml), `supercov runs latest mutants pit`.
@@ -114,6 +115,34 @@ PY
 fi
 
 [ -n "${WARM:-}" ] && [ "$scenario" != supercov ] && targets="supercov.nothing.to.mutate.*"
+
+# In even rounds PIT runs second. Join its report to the measured copy
+# from this round before either tool starts its next one.
+join_reports() {
+  local report="$results/pit-matrix.xml"
+  [ -f "$report" ] || report="$results/pit.xml"
+  test -s "$report"
+  local code=0
+  "$supercov" runs latest mutants pit "$report" --json "${file_options[@]}" > "$results/supercov-pit.json" || code=$?
+  # The CLI returns one for disagreements and two for a refused comparison.
+  [ "$code" -le 1 ]
+}
+
+if [ "$scenario" = supercov ] || [ "$scenario" = join ]; then
+  # shellcheck disable=SC2086
+  file_options=()
+  for f in "${shard_files[@]}"; do file_options+=(--file "$f"); done
+  # Whole, a module's own files: PIT mutates only the module's classes.
+  if [ -n "$module" ] && [ ${#shard_files[@]} = 0 ]; then
+    while read -r f; do shard_files+=("$f"); file_options+=(--file "$f"); done \
+      < <(cd "$source" && find "$module" -path '*/src/main/*' \( -name '*.java' -o -name '*.kt' \) | sort)
+  fi
+fi
+if [ "$scenario" = join ]; then
+  cd "$work/$project-supercov"
+  join_reports
+  exit 0
+fi
 
 copy="$work/$project-$scenario"
 rm -rf "$copy"
@@ -266,7 +295,9 @@ texts = [p.read_text() for p in reports]
 if texts:
     head = re.match(r".*?<mutations[^>]*>", texts[0], re.S).group(0)
     inner = [re.search(r"<mutations[^>]*>(.*)</mutations>", t, re.S) for t in texts]
-    pathlib.Path("pit-all.xml").write_text(head + "".join(m.group(1) for m in inner if m) + "</mutations>\n")
+    if not all(inner):
+        raise SystemExit("incomplete PIT report for a Maven module")
+    pathlib.Path("pit-all.xml").write_text(head + "".join(m.group(1) for m in inner) + "</mutations>\n")
     print("pit-all.xml")
 PY
   else
@@ -286,7 +317,12 @@ case "$scenario" in
     [ "$scenario" = pit ] && matrix=0
     for attempt in 1 2 3 4; do
       started="$(now)"
-      report="$(run_pit "$matrix" 2> "$results/$scenario.log")" || true
+      # A conditional around a shell function suppresses errexit inside
+      # it. A failed build must not return a previous attempt's XML.
+      set +e
+      report="$(set -e; run_pit "$matrix" 2> "$results/$scenario.log")"
+      code=$?
+      set -e
       ended="$(now)"
       cat "$results/$scenario.log" >&2
       download_failed "$results/$scenario.log" && [ "$attempt" -lt 4 ] || break
@@ -294,6 +330,7 @@ case "$scenario" in
       sleep $((30 * attempt))
       export MIRROR=1
     done
+    [ "$code" = 0 ] || exit "$code"
     cp "$report" "$results/$scenario.xml"
     echo "{\"project\":\"$project\",\"scenario\":\"$scenario\",\"shard\":\"${SHARD:-}\",\"ms\":$(elapsed "$started" "$ended"),\"threads\":$threads}" > "$results/$scenario.json"
     ;;
@@ -305,15 +342,16 @@ case "$scenario" in
     if [ "${PLAIN:-}" = 1 ]; then
       plain_started="$(now)"
       # shellcheck disable=SC2086
-      $command > "$results/plain.log" 2>&1 || true
+      $command > "$results/plain.log" 2>&1
       plain_ms="$(elapsed "$plain_started" "$(now)")"
     fi
     for attempt in 1 2 3 4; do
       started="$(now)"
-      # shellcheck disable=SC2086
       # Measured with the mutants listed and their values recorded, as
       # `supercov mutants` measures.
-      SUPERCOV_MUTANTS=1 "$supercov" -- $command > "$results/supercov-run.log" 2>&1 || true
+      code=0
+      # shellcheck disable=SC2086
+      SUPERCOV_MUTANTS=1 "$supercov" -- $command > "$results/supercov-run.log" 2>&1 || code=$?
       measured="$(now)"
       download_failed "$results/supercov-run.log" && [ "$attempt" -lt 4 ] || break
       echo "[mutation-jvm] a download failed (attempt $attempt): again in $((30 * attempt)) s through Maven Central's mirror" >&2
@@ -321,32 +359,21 @@ case "$scenario" in
       export MIRROR=1
       command="$(tests_command)"
     done
+    [ "$code" = 0 ] || exit "$code"
     [ -n "${WARM:-}" ] && exit 0
-    # shellcheck disable=SC2086
-    file_options=()
-    for f in "${shard_files[@]}"; do file_options+=(--file "$f"); done
-    # Whole, a module's own files: PIT mutates only the module's classes.
-    if [ -n "$module" ] && [ ${#shard_files[@]} = 0 ]; then
-      while read -r f; do shard_files+=("$f"); file_options+=(--file "$f"); done \
-        < <(cd "$source" && find "$module" -path '*/src/main/*' \( -name '*.java' -o -name '*.kt' \) | sort)
-    fi
     # BUDGET (seconds) ends the pass in time, the verdicts reached saved:
     # what it leaves shows as mutants without a verdict.
     budget_options=()
     [ -n "${BUDGET:-}" ] && budget_options=(--budget "$BUDGET")
     SUPERCOV_STRONG_JVMS="$threads" "$supercov" runs latest mutants test --json "${budget_options[@]}" "${file_options[@]}" -- $command \
-      > "$results/supercov-strong.json" 2> "$results/supercov-strong.log" || true
+      > "$results/supercov-strong.json" 2> "$results/supercov-strong.log"
     ended="$(now)"
-    cp .supercov/runs/*/strong-mutation.json "$results/" 2>/dev/null || true
+    "$supercov" runs latest --json > "$results/summary.json"
+    cp .supercov/runs/*/strong-mutation.json "$results/"
     mkdir -p "$results/strong"
     cp -r .supercov/strong/* "$results/strong/" 2>/dev/null || true
-    # PIT's full matrix where it ran, else its report as a team runs it:
-    # both say which mutants PIT detects.
-    pit_report="$results/pit-matrix.xml"
-    [ -f "$pit_report" ] || pit_report="$results/pit.xml"
-    if [ -f "$pit_report" ]; then
-      "$supercov" runs latest mutants pit "$pit_report" --json "${file_options[@]}" > "$results/supercov-pit.json" || true
-      "$supercov" runs latest mutants pit "$pit_report" "${file_options[@]}" > "$results/supercov-pit.txt" || true
+    if [ -f "$results/pit.xml" ] || [ -f "$results/pit-matrix.xml" ]; then
+      join_reports
     fi
     echo "{\"project\":\"$project\",\"scenario\":\"supercov\",\"plainMs\":$plain_ms,\"measureMs\":$(elapsed "$started" "$measured"),\"strongMs\":$(elapsed "$measured" "$ended"),\"threads\":$threads}" > "$results/supercov.json"
     ;;

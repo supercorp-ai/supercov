@@ -4,8 +4,8 @@ performance change must leave as it was.
 
     python3 benchmarks/mutation-jvm/compare.py <old-artifacts> <new-artifacts>
 
-Each directory is a run's `agreement` artifact (<project>/<shard>/
-strong-mutation.json). Prints, per project, how many mutants each pair of
+Each directory is a run's `agreement` artifact (<project>/<shard>/rounds/
+<number>/strong-mutation.json). Prints, per shard and round, how many mutants each pair of
 statuses holds and every mutant whose verdict changed; exits 1 when one did.
 A `timeout` against `killed` is listed apart: both detect the mutant, and
 which one a mutant gets depends on the machine's speed.
@@ -19,10 +19,14 @@ import sys
 def verdicts(root):
     found = collections.defaultdict(dict)
     for path in pathlib.Path(root).rglob("strong-mutation.json"):
-        project = path.relative_to(root).parts[0]
+        project = str(path.parent.relative_to(root))
         data = json.loads(path.read_text())
-        for mutant, verdict in data.get("mutants", {}).items():
-            found[project][mutant] = verdict.get("status")
+        if not data["mutants"]:
+            raise ValueError(f"{path}: no mutation verdicts")
+        for mutant, verdict in data["mutants"].items():
+            found[project][mutant] = verdict["status"]
+    if not found:
+        raise ValueError(f"{root}: no mutation reports")
     return found
 
 

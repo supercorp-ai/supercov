@@ -14,6 +14,7 @@
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { writeFile } from 'node:fs/promises';
 import { answerChunks } from './write-answers.mjs';
+import { answerPaths, fixtureScope } from './answer-paths.mjs';
 import { answerOrder } from './answer-order.mjs';
 import { allMutants } from './mutant-pages.mjs';
 import { logRecords } from './log-records.mjs';
@@ -226,7 +227,6 @@ for (const { path, text } of entries)
 // A key is named after the attempts, which begin with it. For a while it was
 // the digits its test's id ends with.
 for (const [key, test] of keys) if (!test.endsWith(key)) names.set(key, `KEY(${test})`);
-const workspace = /\/\.supercov\/workspaces\/[^"\s]*/g;
 
 // Shared test and phase identifiers recur in millions of observations.
 // Normalize each spelling once after the name table is complete.
@@ -238,7 +238,7 @@ function scrub(value, key) {
     if (key === 'workerId') return 'WORKER';
     if (key === 'testKey' && keys.has(value)) return `KEY(${keys.get(value)})`;
     if (spellings.has(value)) return spellings.get(value);
-    let text = value.replace(workspace, 'WORKSPACE').split(project).join('PROJECT');
+    let text = answerPaths(value, project);
     for (const [from, to] of names) if (text.includes(from)) text = text.split(from).join(to);
     text = text.replace(/run_[0-9a-f]{16}/g, 'RUN').replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, 'TIME');
     text = text.replace(/pid-\d+-[0-9a-z]+/g, 'PID');
@@ -258,6 +258,7 @@ function scrub(value, key) {
       ({ id, type, phaseId, environment, vector })) });
   }
   if (value && typeof value === 'object') {
+    if (key === 'scope') value = fixtureScope(value, project);
     const object = {};
     for (const name of Object.keys(value).sort()) {
       if (/^(timestampMs|startedAtMs|endedAtMs|durationMs|at|t|pid|ppid|generatedAt|createdAt|duration|elapsedMs|timings|sha256|bytes|size|mtime.*|.*Ms)$/.test(name)) continue;
