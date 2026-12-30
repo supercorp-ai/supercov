@@ -36,7 +36,7 @@ jobs:
           name: supercov
           path: ${{ runner.temp }}/bin
       - name: Compare both builds on the same ripgrep tests as the full run
-        timeout-minutes: 28
+        timeout-minutes: 32
         env:
           SPEED_PROJECT: rust-ripgrep
           SPEED_ROUNDS: "5"
