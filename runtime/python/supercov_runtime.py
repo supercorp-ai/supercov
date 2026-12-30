@@ -386,6 +386,24 @@ def _same(a, b) -> bool:
     return False
 
 
+class _Tested:
+    """Pass the first truth read on to Python. Some versions test the
+    same object again in nested expressions, so only reuse it once."""
+
+    __slots__ = ("value", "truth")
+
+    def __init__(self, value, truth):
+        self.value = value
+        self.truth = truth
+
+    def __bool__(self):
+        truth = self.truth
+        if truth is None:
+            return not not self.value
+        self.truth = None
+        return truth
+
+
 class _Operand:
     """What a standalone BoolOp's right operand gave."""
 
@@ -1594,17 +1612,26 @@ class Runtime:
         return outcome
 
     def _condition_value_probe(self, d: int, index: int, value, inverted: bool):
-        """A condition of a decision used as a value (`x = a or b or c`): its
-        truth is recorded as any condition's, and the operand itself is
-        returned, since the expression hands back operands rather than truths.
-        The interpreter then reads its truth once more, as it would have."""
-        self._condition_probe(d, index, value, inverted)
-        return value
+        """The interpreter still needs the value if this operand wins."""
+        truth = self._condition_probe(d, index, value, inverted)
+        # Common immutable builtins have no user truth method or side effects.
+        if value is None or value is True or value is False or type(value) is str or type(value) is int:
+            return value
+        return _Tested(value, truth)
 
-    def _decision_value_probe(self, d: int, value):
-        """A decision used as a value: its vector is recorded, its value kept."""
-        self._decision_probe(d, value)
-        return value
+    def _decision_value_probe(self, d: int, value, short=None, slots=None):
+        """A negation gives a boolean. For a chain, its last operand is
+        marked only if the prefix completed without short-circuiting."""
+        if short is None:
+            self._decision_probe(d, value)
+            return value
+        evaluated, skipped = slots
+        if type(value) is _Operand:
+            self.hits_var.get()[evaluated] = 1
+            return value.value
+        self._decision_probe(d, short)
+        self.hits_var.get()[skipped] = 1
+        return value.value if type(value) is _Tested else value
 
     def _operand_probe(self, value):
         """A right operand of a standalone BoolOp was evaluated: its value,

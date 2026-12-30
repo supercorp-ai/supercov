@@ -1,0 +1,1 @@
+- Python coverage preserves the number and order of calls to custom truth methods when an `and` or `or` expression returns an operand.

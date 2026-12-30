@@ -181,6 +181,7 @@ class _Inserter(ast.NodeTransformer):
         self.names = names
         self.inserted = 0
         self._values = getattr(probes, "value_decisions", set())
+        self._prefixes: set[int] = set()
         # Tests of `if` and `while` statements whose outcome their branches
         # record: the expression is left as the program wrote it.
         self.branch_tests: set[int] = set()
@@ -238,8 +239,7 @@ class _Inserter(ast.NodeTransformer):
             d, index, inverted = leaf
             if self.vectors and d in self.vectors:
                 return self._condition(node, d, index, inverted)
-            # A decision used as a value hands back its operands, so its
-            # probes return what they were given rather than its truth.
+            # The caller of a value decision needs the winning operand.
             probe = "condition_value_probe" if d in self._values else "condition_probe"
             node = self._call(
                 probe,
@@ -247,7 +247,7 @@ class _Inserter(ast.NodeTransformer):
                 node,
             )
         d = self.probes.decisions.get(span)
-        if d is not None and not (self.vectors and d in self.vectors):
+        if d is not None and d not in self._prefixes and not (self.vectors and d in self.vectors):
             probe = "decision_value_probe" if d in self._values else "decision_probe"
             node = self._call(probe, [ast.Constant(value=d), node], node)
         slot = None if branch_test else self.probes.singles.get(span)
@@ -280,8 +280,14 @@ class _Inserter(ast.NodeTransformer):
         # A BoolOp inside a decision's tree is observed through its leaves;
         # one outside any decision reports its own short-circuits.
         g = self.probes.boolops.get(self._span(node))
+        if g and self._values:
+            first, penultimate = node.values[0], node.values[-2]
+            d = self.probes.decisions.get(
+                (first.lineno, first.col_offset, penultimate.end_lineno, penultimate.end_col_offset)
+            )
+            if d in self._values:
+                return self._value_boolop(node, d, g[0])
         node = self.generic_visit(node)  # type: ignore[assignment]
-        node = self._regroup(node)
         if g is None:
             return node
         # `a or b or c` as `a or (b or c)`, the same truths read once each: what
@@ -296,24 +302,21 @@ class _Inserter(ast.NodeTransformer):
             right = both
         return self._call("boolop_probe", [ast.Constant(value=g), right], node)
 
-    def _regroup(self, node: ast.BoolOp) -> ast.BoolOp:
-        """`a or b or c` whose `a or b` is a decision used as a value: the
-        same operands as `(a or b) or c`, which evaluates and returns exactly
-        what it did, so the left part has a node for its decision probe."""
-        if len(node.values) < 3:
-            return node
-        first, before_last = node.values[0], node.values[-2]
-        d = self.probes.decisions.get(
-            (first.lineno, first.col_offset, before_last.end_lineno, before_last.end_col_offset)
+    def _value_boolop(self, node: ast.BoolOp, d: int, slots: tuple) -> ast.Call:
+        """Observe the decision over all but the last operand in place.
+        Wrapping `a or b` in a call inside `a or b or c` changes the jumps
+        Python emits and can test the first operand twice. Keep the original chain and put
+        a false probe before c (true for and), so we finish the decision
+        even if c raises. A short circuit finishes it at the outer call."""
+        self._prefixes.add(d)
+        node = self.generic_visit(node)  # type: ignore[assignment]
+        short = isinstance(node.op, ast.Or)
+        last = node.values.pop()
+        node.values.append(self._call("decision_probe", [ast.Constant(d), ast.Constant(not short)], last))
+        node.values.append(self._call("operand_probe", [last], last))
+        return self._call(
+            "decision_value_probe", [ast.Constant(d), node, ast.Constant(short), ast.Constant(slots)], node
         )
-        if d is None:
-            return node
-        left = ast.BoolOp(op=node.op, values=node.values[:-1])
-        left.lineno, left.col_offset = first.lineno, first.col_offset
-        left.end_lineno, left.end_col_offset = before_last.end_lineno, before_last.end_col_offset
-        probe = "decision_value_probe" if d in self._values else "decision_probe"
-        node.values = [self._call(probe, [ast.Constant(value=d), left], left), node.values[-1]]
-        return node
 
     def _hit(self, k: int, line: int, column: int) -> ast.stmt:
         # `_at` would walk it: there is one of these for each statement.
@@ -1049,7 +1052,7 @@ def _bindings(names: dict[str, str]) -> str:
         "condition_probe": "lambda d, i, value, inverted: not not value",
         "decision_probe": "lambda d, value: not not value",
         "condition_value_probe": "lambda d, i, value, inverted: value",
-        "decision_value_probe": "lambda d, value: value",
+        "decision_value_probe": "lambda d, value, short=None, slots=None: value",
         "single_probe": "lambda k, value: not not value",
         "site_probe": "lambda file, line: None",
         "mutant_compare": "lambda site, op, a, b: getattr(__import__('operator'), op)(a, b)",

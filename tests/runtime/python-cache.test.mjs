@@ -427,13 +427,81 @@ assert types.FunctionType(marshal.loads(code), space)(1, 1) == 'yes'
 ''', root, env)
 `));
 
+test('value decisions keep identity, truth calls and errors for flat and nested operands', { skip }, () => run(fixture + `
+with tempfile.TemporaryDirectory() as temporary:
+    root = pathlib.Path(temporary)
+    files = {}
+    for name, expr, prefix in [
+        ('flat_or', 'a or b or c', 'a or b'),
+        ('flat_and', 'a and b and c', 'a and b'),
+        ('mixed', '(a and b) or c', 'a and b'),
+        ('nested', '(a or b) or c', 'a or b'),
+        ('negated', 'not (a and b)', 'not (a and b)'),
+        ('inverted', 'not a or b or c', 'not a or b'),
+    ]:
+        line = '    return ' + expr
+        (root / (name + '.py')).write_text('def choose(a, b, c):\\n' + line + '\\n')
+        def span(s):
+            start = line.index(s)
+            return [[2, start], [2, start + len(s)]]
+        plan = {'decisions': [{'id': name, 'span': span(prefix), 'value': True,
+                 'outcomeTrue': name + ':t', 'outcomeFalse': name + ':f',
+                 'conditions': [{'span': span('a'), 'not': int(name == 'inverted')}, {'span': span('b'), 'not': 0}]}]}
+        if prefix != expr:
+            plan['logical'] = [{'boolop': span(expr), 'operand': 1,
+                                'shortCircuit': name + ':s', 'evaluated': name + ':e'}]
+        files[name + '.py'] = plan
+    path = root / 'plan.json'
+    path.write_text(json.dumps({'version':1, 'root':str(root), 'files':files}))
+    plain = {k:v for k,v in os.environ.items() if not k.startswith('SUPERCOV_') and k != 'PYTHONPATH'}
+    env = dict(plain, PYTHONPATH=sys.argv[1], SUPERCOV_PYTHON_PLAN=str(path), SUPERCOV_RUN_ID='values', SUPERCOV_PYTHON_EVIDENCE_DIR=str(root / 'evidence'))
+    code = '''import flat_or, flat_and, mixed, nested, negated, inverted
+class Truth:
+    def __init__(self, label, value): self.label, self.value = label, value
+    def __bool__(self):
+        calls.append(self.label)
+        if self.value is None: raise ValueError(self.label)
+        self.value = not self.value
+        return not self.value
+class ByLength:
+    __init__ = Truth.__init__
+    __len__ = Truth.__bool__
+for module in (flat_or, flat_and, mixed, nested, negated, inverted):
+    for kind in (Truth, ByLength):
+        for a in (False, True, None):
+            for b in (False, True, None):
+                values = (kind("a", a), kind("b", b), kind("c", None))
+                calls = []
+                try:
+                    value = module.choose(*values)
+                    result = value if type(value) is bool else next(v.label for v in values if v is value)
+                except ValueError as exc:
+                    result = "raised " + str(exc)
+                print(module.__name__, kind.__name__, a, b, calls, result)
+'''
+    expected = child(code, root, plain)
+    observed = child(code, root, env)
+    assert observed == expected, (observed, expected)
+    # A cached copy compiled with probes must behave the same without them.
+    child('''import pathlib, marshal
+for file in pathlib.Path('.').glob('*.py'):
+    file.with_suffix('.pycdata').write_bytes(marshal.dumps(compile(file.read_text(), str(file.resolve()), 'exec')))
+''', root, env)
+    loader = '''import pathlib, marshal, sys, types
+for file in pathlib.Path('.').glob('*.pycdata'):
+    module = sys.modules[file.stem] = types.ModuleType(file.stem)
+    exec(marshal.loads(file.read_bytes()), vars(module))
+'''
+    assert child(loader + code, root, plain) == expected
+`));
+
 test('a value decision returns its operand in every planned file, not only the first', { skip }, () => run(fixture + `
 with tempfile.TemporaryDirectory() as temporary:
     root = pathlib.Path(temporary)
     (root / 'first.py').write_text(source)
     (root / 'pick.py').write_text('def pick(a, b, c):\\n    return a or b or c\\n')
-    # \`a or b or c\` is regrouped as \`(a or b) or c\`: \`a or b\` is a decision
-    # used as a value, the whole a short-circuiting group of two.
+    # The prefix supplies the decision vector. The last operand has
+    # separate hits for short-circuiting and evaluation.
     pick = {"decisions": [{"id": "pick:d", "kind": "value", "value": True, "span": [[2,11],[2,17]],
                            "outcomeTrue": "pick:t", "outcomeFalse": "pick:f",
                            "conditions": [{"span": [[2,11],[2,12]], "not": 0}, {"span": [[2,16],[2,17]], "not": 0}]}],
@@ -449,7 +517,15 @@ assert pick.pick(None, '', 'c') == 'c'
 assert pick.pick(0, None, None) is None
 \'\'\'
     child(code, root, plain)
-    child(code, root, env)
+    child(code + '''import supercov_runtime, supercov_probes
+rt = supercov_runtime.runtime()
+hits = rt.hits_var.get()
+start = rt.regions[1]
+# a=true, a=false/b=true, a=false/b=false. Ternary digits encode
+# skipped/false/true, then one low bit for the decision outcome.
+assert {i for i in range(18) if hits[start + i]} == {5, 15, 8}
+assert {rt.index.ids[i] for i in range(len(rt.index.ids)) if hits[supercov_probes.SLOT_HEADER + i]} >= {"pick:s", "pick:e"}
+''', root, env)
 `));
 
 test('a match without a catch-all preserves selected, missed and unmatched outcomes', { skip }, () => run(fixture + `
