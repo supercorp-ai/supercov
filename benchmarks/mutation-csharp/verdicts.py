@@ -73,6 +73,25 @@ def edited(source, place, code):
     return bom + (text[:start] + code + text[end:]).encode()
 
 
+def replay(command, output, expected):
+    """Distinguish a failing test from a failed build or a lost test host."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output.decode(errors="replace"))
+    if command != 0 and re.search(r"\berror CS\d+\b", text):
+        return "does not compile"
+    vstest = re.findall(r"(?m)^(?:Passed|Failed)!\s+- Failed:\s*(\d+), Passed:\s*(\d+), "
+                        r"Skipped:\s*(\d+), Total:\s*(\d+)", text)
+    mtp = re.findall(r"(?m)^Test run summary: (?:Passed|Failed)!\s+total:\s*(\d+)\s+failed:\s*(\d+)"
+                     r"\s+succeeded:\s*(\d+)\s+skipped:\s*(\d+)", text)
+    counts = [*vstest, *((f, p, s, t) for t, f, p, s in mtp)]
+    if len(counts) != 1:
+        raise ValueError(f"expected a single test summary, got {len(counts)}: {text[-400:]}")
+    failed, passed, skipped, total = map(int, counts[0])
+    if (failed + passed + skipped != total or failed + passed != expected["passed"]
+            or skipped != expected["skipped"] or bool(failed) != bool(command)):
+        raise ValueError(f"unexpected plain test result for exit {command}: {counts[0]}, expected {expected}")
+    return "killed" if failed else "survived"
+
+
 def test_counts(runs, report):
     """Test cases in Supercov and test IDs discovered by Stryker.NET need not be one-to-one."""
     first, again = runs

@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from verdicts import COMMENT, FOUND, compare, edited, stryker_rows, test_counts, verdicts
+from verdicts import COMMENT, FOUND, compare, edited, replay, stryker_rows, test_counts, verdicts
 
 STRYKER = "5.2.0"
 supercov, name, out = str(Path(sys.argv[1]).resolve()), sys.argv[2], Path(sys.argv[3]).resolve()
@@ -120,10 +120,11 @@ def with_stryker():
     return seconds, rows, report
 
 
-def by_hand(disagreements):
+def by_hand(disagreements, expected):
     at = clone("by-hand")
     leave_out(at)
-    if subprocess.run(test, cwd=at, stdout=subprocess.DEVNULL).returncode:
+    original = subprocess.run(test, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if replay(original.returncode, original.stdout, expected) != "survived":
         sys.exit(f"{name}: its tests fail as they are")
     for ((place, kind), _, (_, code, theirs)), rounds in disagreements.items():
         ours = next(iter(rounds.values()))
@@ -135,8 +136,7 @@ def by_hand(disagreements):
             ran = subprocess.run(test, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         finally:
             path.write_bytes(own)
-        broken = b"error CS" in ran.stdout
-        truth = "does not compile" if broken else "killed" if ran.returncode else "survived"
+        truth = replay(ran.returncode, ran.stdout, expected)
         print(f"{name}: by hand {truth}, Supercov {ours}, Stryker.NET {theirs}: {file}:{line}:{column} {kind}", flush=True)
         is_ours = truth == ("killed" if ours in FOUND else "survived")
         yield {"place": place, "operator": kind, "byHand": truth, "isSupercovs": is_ours, "supercov": ours, "stryker": theirs,
@@ -160,7 +160,7 @@ summary = {
     "stryker": Counter(row[3] for row in theirs),
     **first,
     "repeat": repeated,
-    "byHand": list(by_hand(differ)) if differ else [],
+    "byHand": list(by_hand(differ, outcomes[0])) if differ else [],
 }
 (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 summary["byHand"] = f"{sum(row['isSupercovs'] for row in summary['byHand'])} of {len(differ)} as Supercov said"

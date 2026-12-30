@@ -1537,6 +1537,15 @@ MoreLINQ 2,378 and 2,387, FluentValidation 843 and 895, Polly.Core 746
 and 825, and Serilog 780 and 780. The same filters do not establish
 that both tools ran every data row.
 
+We also tested eShopOnWeb on .NET 11 in the 30 December run. We left
+it out of the table. Supercov tried changes across the solution and
+Stryker.NET focused on the Web project. Both reported 87 tests.
+Of 687 shared changes, the tools agreed on 590 the first time and
+584 the second. Supercov switched between killed and survived on
+72 of its 2,114 changes, including 48 in Web. We found 21 disputes
+only on the second run. The workflow now replays disagreements from
+either run and checks the plain test summary before counting a kill.
+
 ### C and C++, against Mull 0.40.0
 
 Each project ran on one GitHub `ubuntu-26.04` runner with four CPUs.

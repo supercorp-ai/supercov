@@ -1,6 +1,6 @@
 import unittest
 
-from verdicts import COMMENT, compare, edited, stryker_rows, test_counts as counts_of_tests, verdicts
+from verdicts import COMMENT, compare, edited, replay, stryker_rows, test_counts as counts_of_tests, verdicts
 
 
 ID = "Foo.cs:1:4-1:9:BooleanLiteral:false"
@@ -57,3 +57,16 @@ class Verdicts(unittest.TestCase):
             counts_of_tests([dict(outcomes, failed=1)] * 2, files)
         with self.assertRaisesRegex(ValueError, "discovered no tests"):
             counts_of_tests([outcomes, outcomes], {"testFiles": {}})
+
+    def test_require_the_whole_suite_and_a_test_failure_for_a_kill(self):
+        expected = {"passed": 87, "skipped": 0}
+        good = b"Passed!  - Failed:     0, Passed:    87, Skipped:     0, Total:    87, Duration: 8 s"
+        bad = (b"\x1b[31mTest run summary: Failed!\n\x1b[m  total: 87\n  failed: 1\n"
+               b"\x1b[32m  succeeded: 86\n\x1b[m  skipped: 0\n")
+        self.assertEqual(replay(0, good, expected), "survived")
+        self.assertEqual(replay(2, bad, expected), "killed")
+        self.assertEqual(replay(1, b"x.cs: error CS1234: failed", expected), "does not compile")
+        for code, text in [(1, good), (0, bad), (2, b"host exited"), (0, good + b"\n" + good),
+                           (0, good.replace(b"87", b"86")), (2, bad.replace(b"86", b"84"))]:
+            with self.assertRaises(ValueError):
+                replay(code, text, expected)
