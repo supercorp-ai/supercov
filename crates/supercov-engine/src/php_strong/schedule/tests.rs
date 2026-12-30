@@ -261,8 +261,34 @@ fn the_order_of_tests() {
         [0, 1, 2, 3, 4].map(|test| round.step(test)),
         [5, 0, 3, 1, 0]
     );
-    assert_eq!(round.together(vec![1, 4, 3, 2, 0]), [1, 3, 4, 2, 0]);
+    assert_eq!(
+        round.together(vec![1, 4, 3, 2, 0], &wanted(0, &[])),
+        [1, 3, 4, 2, 0]
+    );
     assert_eq!(round.next(), Next::Done);
+}
+
+/// The first test of a long class can be the fastest of all. Charge
+/// only the tests in this job and keep the priority of direct hits.
+#[test]
+fn the_cost_of_the_selected_tests_of_a_class() {
+    let mut round = Round::new(listed(&[0, 1, 2, 0, 0]), Vec::new(), limits(1));
+    for (test, ms) in [(0, 1), (1, 3), (2, 5), (3, 600), (4, 600)] {
+        round.needs.insert(
+            test,
+            Needs {
+                time: ms * 1000,
+                ..Needs::default()
+            },
+        );
+    }
+    let mut mutant = wanted(0, &[0, 1, 2, 3, 4]);
+    mutant.others.insert(2);
+    assert_eq!(
+        round.together(vec![0, 1, 3, 4, 2], &mutant),
+        [1, 0, 3, 4, 2]
+    );
+    assert_eq!(round.together(vec![0, 1, 3, 2], &mutant), [0, 3, 1, 2]);
 }
 
 /// A loop that has no turns left did that for the mutant. A test that took
