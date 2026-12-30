@@ -48,6 +48,18 @@ a separate, untimed run.
 
 ### Check the answers
 
+When `before_ref` is set, the workflow compares the normalized exports
+after timing. It checks the first two repeat samples from each build. It
+also compares each test separately so that changes in one test cannot be
+hidden by variation in another.
+
+A difference that repeats in both samples excludes that case from the
+ranking. When only one sample per build is available, a difference in
+that pair also excludes the case. The summary distinguishes single
+matches and variation within a build. Inspect variation before claiming
+a speedup. Two samples can differ by chance, especially in randomized
+suites. Neither an exclusion nor a timing proves an accuracy regression.
+
 Download the project artifact as well. This example compares both repeat
 samples of Rainbow when `before_ref` was set.
 
