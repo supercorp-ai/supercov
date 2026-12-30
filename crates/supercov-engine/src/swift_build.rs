@@ -2554,7 +2554,7 @@ mod tests {
     fn an_edit_is_built_by_the_command_itself() {
         let work = Work::new(
             "edit",
-            "case \"$1\" in package) echo '{}'; exit;; esac\ncase \"$*\" in *--skip-build*) skips=' built';; esac\necho \"$1$skips\" >> \"$HERE/did\"\n[ \"$1\" = test ] || exec test ! -e \"$HERE/refused\"\n[ -z \"$skips\" ] || exit 4\n[ ! -e \"$HERE/spoiled\" ] || { at=$(cat \"$HERE/spoiled\"); rm -r \"$at\"; touch \"$at\"; }\n[ ! -e \"$HERE/runs\" ] || touch \"$(cat \"$HERE/runs\")/$$.hits\"\nexit $(cat \"$HERE/ends\")",
+            "case \"$1\" in package) echo '{}'; exit;; esac\ncase \"$*\" in 'build --target SupercovTests'*) echo observer >> \"$HERE/did\"; exit;; *--skip-build*) skips=' built';; esac\necho \"$1$skips\" >> \"$HERE/did\"\n[ \"$1\" = test ] || exec test ! -e \"$HERE/refused\"\n[ -z \"$skips\" ] || exit 4\n[ ! -e \"$HERE/spoiled\" ] || { at=$(cat \"$HERE/spoiled\"); rm -r \"$at\"; touch \"$at\"; }\n[ ! -e \"$HERE/runs\" ] || touch \"$(cat \"$HERE/runs\")/$$.hits\"\nexit $(cat \"$HERE/ends\")",
             "echo '{}'",
         );
         let here = &work.root;
@@ -2588,7 +2588,13 @@ mod tests {
         };
         // Never built, it is built first.
         assert_eq!(edited("Sources/a.swift", "0"), None);
-        assert_eq!(did(), "build\n");
+        // A cold Linux run builds the observer before the package.
+        let first = if cfg!(target_os = "linux") {
+            "observer\nbuild\n"
+        } else {
+            "build\n"
+        };
+        assert_eq!(did(), first);
         fs::write(here.join("runs"), evidence_in(&place).display().to_string()).unwrap();
         for ends in ["0", "3"] {
             let name = format!("Sources/b{ends}.swift");
@@ -2601,6 +2607,8 @@ mod tests {
         assert_eq!(edited("Sources/c.swift", "0"), Some(0));
         assert!(!built());
         assert_eq!(edited("Sources/d.swift", "0"), None);
+        // Even a full rebuild now has the rewriter cached.
+        assert_eq!(did(), "build\n");
         assert!(built());
         assert_eq!(edited("Sources/e.swift", "5"), Some(4));
         assert_eq!(did(), "test\nbuild\ntest built\n");
