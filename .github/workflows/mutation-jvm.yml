@@ -37,6 +37,7 @@ jobs:
                   102:("unsafe.putBoolean(accessibleObject, overrideFieldOffset, true);",";","LambdaTest#shouldResolveArgumentsFromArbitraryObjectMethodRefs"),
                   185:("TYPE_VARIABLE_CACHE.clear();",";","TypeResolverTest#shouldReifyGenericArrayTypeWithClass")}
           full=None
+          errors=[]
           selections={}
           def attempt(label,test=None):
               global full
@@ -44,21 +45,27 @@ jobs:
               if test:args.append('-Dtest='+test)
               with (out/(label+'.log')).open('wb') as log:
                   code=subprocess.call(args,stdout=log,stderr=log)
-              cases=[c for p in Path("target/surefire-reports").glob("TEST-*.xml") for c in ET.parse(p).iter("testcase")]
-              names=sorted(c.get("classname")+"#"+c.get("name") for c in cases)
-              failed=[(c.get('name'),e.get('type')) for c in cases for e in c if e.tag in ("error","failure")]
-              skipped=[c.get("name") for c in cases if c.find("skipped") is not None]
+              reports=Path("target/surefire-reports")
+              cases=[c for p in reports.glob("TEST-*.xml") for c in ET.parse(p).iter("testcase")]
+              xml=(reports/"testng-results.xml").read_bytes()
+              (out/(label+'.xml')).write_bytes(xml)
+              methods=[(c.get("name")+"#"+t.get("name"),t) for c in ET.fromstring(xml).iter("class")
+                       for t in c.findall("test-method") if t.get("is-config")!="true"]
+              names=sorted(name for name,t in methods)
+              failed=[(name,t.find("exception").get("class") if t.find("exception") is not None else "") for name,t in methods if t.get("status")=="FAIL"]
+              skipped=[name for name,t in methods if t.get("status")=="SKIP"]
+              if len(cases)!=len(names):errors.append((label,len(cases),len(names)))
               result=dict(label=label,code=code,tests=len(names),failed=failed,skipped=skipped)
               with (out/'trials.jsonl').open('a') as log:print(json.dumps(result),file=log)
               print(result,flush=True)
-              assert names and not skipped and bool(code)==bool(failed)
+              if not names or skipped or bool(code)!=bool(failed):errors.append(label)
               if test:
                   print(names,flush=True)
-                  assert all(test in name for name in names)
+                  if not all(test in name for name in names):errors.append((label,names))
                   if label.startswith("plain"):selections[test]=names
-                  else:assert names==selections[test]
+                  elif names!=selections[test]:errors.append((label,names))
               elif full is None:full=names
-              else:assert names==full
+              elif names!=full:errors.append((label,"whole"))
               if label.startswith("plain"):assert code==0
           attempt("plain")
           for test in sorted(set(t for _,_,t in checks.values())):attempt("plain-"+test,test)
@@ -70,6 +77,7 @@ jobs:
               for n in range(5 if number==185 else 1):
                   attempt(f"{number}-{n}-alone",test)
                   attempt(f"{number}-{n}-suite")
+          assert not errors,errors
           PY
       - uses: actions/upload-artifact@v4
         if: always()
