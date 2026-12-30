@@ -1203,7 +1203,10 @@ fn most_processes(first: usize, is_asked: bool) -> usize {
 
 /// For how many looks on end the machine was idle, with `cores` at work now.
 fn idle_looks(before: u32, cores: f64, first: usize) -> u32 {
-    if cores + 1.2 < first as f64 {
+    // A worker reports its CPU time with its answer. An interval with
+    // no reported work can mean every worker is still busy starting a
+    // test host. It cannot establish that the machine has spare capacity.
+    if cores > 0.0 && cores + 1.2 < first as f64 {
         before + 1
     } else {
         0
@@ -1287,7 +1290,10 @@ mod tests {
     #[test]
     fn an_idle_machine_has_more_processes() {
         assert_eq!([true, false].map(|asked| most_processes(4, asked)), [4, 12]);
-        assert_eq!([2.0, 3.5].map(|cores| idle_looks(1, cores, 4)), [2, 0]);
+        assert_eq!(
+            [0.0, 2.0, 3.5].map(|cores| idle_looks(1, cores, 4)),
+            [0, 2, 0]
+        );
         for (idle, running, most, waiting, expected) in [
             (2, 4, 12, 5, true),
             (1, 4, 12, 5, false),

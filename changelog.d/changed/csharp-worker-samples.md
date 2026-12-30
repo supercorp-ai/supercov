@@ -1,0 +1,1 @@
+- C# mutation testing waits for signs of spare CPU time before starting more test processes. A slow test host starting up can otherwise look idle.
