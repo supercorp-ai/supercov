@@ -144,7 +144,8 @@ def mull(project, source, work, log, whole=False):
     reports.mkdir()
     cache = work / "mull.sqlite"
     cache.unlink(missing_ok=True)
-    for index, (_, (program, *arguments), directory, given) in enumerate(programs(build)):
+    tests = list(programs(build))
+    for index, (_, (program, *arguments), directory, given) in enumerate(tests):
         runner = [
             "mull-runner", "--allow-surviving", "--no-output", "--include-not-covered", "--workers", JOBS,
             "--reporters", "SQLite", "--report-dir", reports, "--report-name", str(index),
@@ -161,6 +162,17 @@ def mull(project, source, work, log, whole=False):
             runner += ["--test-program", HERE / "apart.sh"]
         given = {**env, **given, **around}
         seconds += timed([*runner, program, *arguments], log, cwd=directory, env=given, may_fail=True)
+    found = mull_verdicts(source, reports, len(tests))
+    shutil.rmtree(build)
+    return seconds, found
+
+
+def mull_verdicts(source, reports, count):
+    # A missing program could turn a detected mutant into a survivor.
+    expected = {f"{i}.sqlite" for i in range(count)}
+    actual = {p.name for p in reports.glob("*.sqlite")}
+    if not expected or actual != expected:
+        raise ValueError(f"expected {count} Mull reports, mismatched files: {sorted(expected ^ actual)}")
     order = ["detected", "survived", "not reached"]
     found = {}
     for report in reports.glob("*.sqlite"):
@@ -168,12 +180,13 @@ def mull(project, source, work, log, whole=False):
             asked = "select mutator, line_number, column_number, execution_status, mutant_id from mutant"
             for mutator, line, column, status, identifier in rows.execute(asked):
                 if status not in STATUS:
-                    continue
+                    raise ValueError(f"unknown execution status {status} in {report.name} for {identifier}")
                 file = os.path.relpath(identifier.split(":")[1], source)
                 place = (file, line, column, mutator)
                 found[place] = min(found.get(place, "not reached"), STATUS[status], key=order.index)
-    shutil.rmtree(build)
-    return seconds, found
+    if not found:
+        raise ValueError("Mull reported no mutants")
+    return found
 
 
 def place(mutant, lines):
@@ -206,14 +219,39 @@ def supercov(project, source, compiler, log):
         mutants += page["mutants"]
         if not page["mutants"] or len(mutants) >= page["summary"]["mutants"]:
             break
+    if not mutants or len(mutants) != page["summary"]["mutants"]:
+        raise ValueError(f"incomplete Supercov mutant list ({len(mutants)} rows)")
     texts, found = {}, {}
     for mutant in mutants:
         file = mutant["file"]
         if file not in texts:
             texts[file] = (source / file).read_text(errors="replace").split("\n")
         status = (mutant.get("strong") or {}).get("status")
-        found[place(mutant, texts[file])] = OURS.get(status, str(status))
+        key = place(mutant, texts[file])
+        if key in found:
+            raise ValueError(f"ambiguous Supercov mutant at {key}")
+        found[key] = status
     return seconds, found
+
+
+def write_verdicts(path, found):
+    with path.open("w") as file:
+        for key, verdict in sorted(found.items()):
+            print(json.dumps([*key, verdict]), file=file)
+
+
+def reconcile(rounds):
+    # A changed result or a mutant missing from any repeat is not an
+    # agreement, even if the first round happened to match the other tool.
+    keys = set().union(*rounds)
+    result = {}
+    for key in keys:
+        observations = {run.get(key, "missing") for run in rounds}
+        if len(observations) > 1:
+            result[key] = "varies"
+        else:
+            result[key] = OURS.get(observations.pop(), "undecided")
+    return result
 
 
 def main():
@@ -242,21 +280,25 @@ def main():
         "clang": lambda log: supercov(project, source, "clang", log),
         "gcc": lambda log: supercov(project, source, "gcc", log),
     }
-    times, verdicts = collections.defaultdict(list), {}
+    times, runs = collections.defaultdict(list), collections.defaultdict(list)
     for turn in range(rounds):
         order = list(tools)
         for tool in order[turn % 3 :] + order[: turn % 3]:
             seconds, found = tools[tool](out / f"{tool}-{turn}.log")
             times[tool].append(round(seconds, 1))
-            verdicts.setdefault(tool, found)
+            write_verdicts(out / f"{tool}-{turn}.jsonl", found)
+            runs[tool].append(found)
             print(name, tool, times[tool][-1], len(found), flush=True)
     seconds, theirs = mull(project, source, work, out / "mull-whole.log", whole=True)
     print(name, "mull, every mutant in every program", round(seconds, 1), len(theirs), flush=True)
+    write_verdicts(out / "mull-whole.jsonl", theirs)
+    verdicts = {compiler: reconcile(runs[compiler]) for compiler in COMPILERS}
     verdicts["mull"] = theirs
     summary = {"project": name, "commit": project["commit"][:7], "seconds": times}
     summary["mutants"] = {tool: len(found) for tool, found in verdicts.items()}
     for compiler in COMPILERS:
         ours = verdicts[compiler]
+        summary[f"varies across repeats, {compiler}"] = sum(v == "varies" for v in ours.values())
         table, differ = collections.Counter(), []
         for at, verdict in sorted(theirs.items()):
             # Without coverage Mull does not know what no test reaches.

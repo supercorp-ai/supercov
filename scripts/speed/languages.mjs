@@ -9,6 +9,7 @@
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
 import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
+import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -776,7 +777,13 @@ function downloading(cwd, command, label) {
 }
 
 // Each binary measures its own clone, so one's cache never serves another.
-const rootOf = (label) => resolve(output, '..', `project-${label}`);
+// A path two characters longer can wrap a traceback in Rich, exercising
+// different branches in the same test. Pad the prefix, keeping labels distinct.
+const withNative = process.env.SPEED_NATIVE === '1' && project.native;
+const labels = ['plain', ...(withNative ? ['native'] : []), ...binaries.map(({ label }) => label)];
+assert.equal(new Set(labels).size, labels.length, 'each variant needs its own checkout');
+const width = Math.max(...labels.map((label) => label.length));
+const rootOf = (label) => resolve(output, '..', `project${'_'.repeat(width - label.length)}-${label}`);
 function clone(label) {
   const root = rootOf(label);
   const dir = join(root, project.directory ?? '');
@@ -825,7 +832,7 @@ function record(sample) {
 
 // SPEED_NATIVE=1 adds the language's own coverage tool (`native`), run as its
 // users run it, with branch coverage where it has it, in a clone of its own.
-const native = process.env.SPEED_NATIVE === '1' && project.native ? clone('native') : undefined;
+const native = withNative ? clone('native') : undefined;
 const plainDir = clone('plain');
 const dirs = Object.fromEntries(binaries.map(({ label }) => [label, clone(label)]));
 
@@ -843,7 +850,6 @@ const same = (from, to) => {
   const { status, stderr } = spawnSync('rsync', ['-a', '--delete', '--exclude=/caches/modules-2', `${from}/`, `${to}/`], { encoding: 'utf8' });
   assert.equal(status, 0, `rsync ${from} ${to}: ${stderr}`);
 };
-const labels = ['plain', ...(native ? ['native'] : []), ...binaries.map(({ label }) => label)];
 for (const place of [...labels.map(rootOf), ...userCaches]) same(place, join(kept, basename(place)));
 const before = new Set(temporary && readdirSync(temporary));
 
@@ -930,7 +936,7 @@ function measure(variant, round, kind) {
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
   // And what each test ran, which the workflow compares across binaries.
   shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
-  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery });
+  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery, checkout: basename(rootOf(variant)) });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
     // variation, against which the binaries are compared.
@@ -998,7 +1004,7 @@ if (diagnose) {
   const dir = dirs[diagnose.label];
   const diag = join(output, 'diag');
   mkdirSync(diag, { recursive: true });
-  const workspace = join(dir, '.supercov', 'workspaces', 'workspace', `project-${diagnose.label}`);
+  const workspace = join(dir, '.supercov', 'workspaces', 'workspace', basename(rootOf(diagnose.label)));
   if (name.startsWith('go-') && project.edit) {
     // Every step of the build after an edit, with its times, for each
     // variant; and each wait for the disk in an unchanged run.
@@ -1090,6 +1096,13 @@ if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
   if (goTestCount) row.goTestCount = goTestCount;
+  if (!row.reason && labels.includes('before')) {
+    const single = rounds === 1 || process.env.SPEED_FULL_ANSWERS === '1';
+    const comparison = compareSamples(join(output, 'answers'), single);
+    row.answers = comparison;
+    if (comparison === 'different') row.reason = 'coverage answers differ between builds in both samples';
+    if (comparison === 'single difference') row.reason = 'coverage answers differ in the only sample';
+  }
   writeFileSync(process.env.SPEED_SCORE, JSON.stringify(row));
   assert.ok(!row.reason, row.reason);
 }

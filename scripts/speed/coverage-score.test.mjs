@@ -1,13 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { compareSamples } from './compare-samples.mjs';
 import { failedCommands, goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
 const samples = [...kinds, 'second'].flatMap((kind) =>
   [1, 3].flatMap((seconds, round) =>
-    ['plain', 'native', 'supercov'].map((variant) => ({ kind, variant, round, seconds, status: 0 }))));
+    ['plain', 'native', 'supercov'].map((variant) => ({ kind, variant, round, seconds, status: 0, run: 'r1' }))));
 const swift = (n) => `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`;
-const evaluate = (runs, log = () => swift(7)) => score('swift-log', 'log.swift', runs, log);
+const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.stringify({
+  command: 'coverage.summary', ok: true, data: {
+    run: 'r1', valid: true, stale: false, testExitCode: 0,
+    measurement: { complete: true, evidenceCorruptions: 0, blocking: 0 },
+    testOutcomes: { passed: 7, failed: 0, flaky: 0, timedOut: 0, interrupted: 0, unknown: 0, unstarted: 0 },
+    coverage: { lines: { covered: 1 } }, ...changes,
+  },
+});
+const logs = (log) => (name) => name.endsWith('-first-query') ? summary() : log(name);
+const evaluate = (runs, log = () => swift(7)) => score('swift-log', 'log.swift', runs, logs(log));
 
 test('the target is separate for languages that share an adapter', () => {
   assert.equal(languageOf('jvm-project', 'Util.kt'), 'Kotlin');
@@ -91,7 +104,7 @@ test('Testify names retain pointer aliasing, arguments, outcomes and duplicates'
 });
 
 test('checking individual Go results separately does not imply totals in timed logs', () => {
-  const go = score('go-a', '', samples, () => 'ok a');
+  const go = score('go-a', '', samples, logs(() => 'ok a'));
   const output = report([{ ...go, goTestCount: 7 }]);
   assert.match(output, /Test totals checked in every timed run/);
   assert.match(output, /Go \| 1 .* \| 0\/1 \|/);
@@ -131,4 +144,85 @@ test('a later test failure is visible alongside a failed native tool, even on an
   assert.deepEqual(score('js-elysia', 'src/utils.ts', runs, assert.fail), exclusion);
   assert.match(report([exclusion]), /js-elysia .*second 0 supercov exited 1/);
   assert.match(evaluate([{ ...samples[0], status: null }]).reason, /plain did not exit normally/);
+});
+
+test('the run queried after each timed command must have valid evidence and finished tests', () => {
+  const check = (result) => score('swift-log', '', samples, (name) =>
+    name === 'second-1-supercov-first-query' ? result : logs(() => swift(7))(name));
+  assert.match(check('not JSON').reason, /malformed/);
+  for (const data of [{ run: 'other' }, { valid: false }, { stale: true }, { testExitCode: 1 }]) {
+    assert.match(check(summary(data)).reason, /invalid or stale/);
+  }
+  for (const data of [{ measurement: { evidenceCorruptions: 1 } }, { coverage: {} }]) {
+    assert.match(check(summary(data)).reason, /missing or corrupt/);
+  }
+  assert.match(check(summary({ testOutcomes: { passed: 1, failed: 1 } })).reason, /unfinished/);
+  const changed = samples.filter((r) => r.variant === 'supercov').map((r) => ({ ...r, variant: 'before', run: 'other' }));
+  assert.match(evaluate([...samples, ...changed]).reason, /before: invalid/);
+});
+
+test('measurement limits are visible and kept out of the count without limits', () => {
+  const limited = score('swift-log', '', samples, (name) => name === 'edited-1-supercov-first-query'
+    ? summary({ measurement: { complete: false, evidenceCorruptions: 0, blocking: 4 } }) : logs(() => swift(7))(name));
+  const other = { ...evaluate(samples), project: 'swift-other', warm: { plain: 1, supercov: 1, native: 2 } };
+  const page = report([limited, other]);
+  assert.match(page, /faster on repeat in 1 of 1 comparisons/);
+  assert.match(page, /swift-log \(4\)/);
+});
+
+test('one additional blocking limit fails a paired comparison even on a warm-up', () => {
+  const before = samples.filter((r) => r.variant === 'supercov').map((r) => ({ ...r, variant: 'before' }));
+  const limited = summary({ measurement: { complete: false, evidenceCorruptions: 0, blocking: 1 } });
+  const result = score('swift-log', '', [...before, ...samples], (name) =>
+    name === 'second-1-supercov-first-query' ? limited : logs(() => swift(7))(name));
+  assert.match(result.reason, /more blocking limits in second round 1/);
+});
+
+function samplesDirectory(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'coverage-samples-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('two samples separate stable coverage differences from variation in either build', (t) => {
+  const dir = samplesDirectory(t);
+  const write = (label, values, hits = ['one', 'two']) => {
+    const row = { evidence: { test: 'example', hits, values } };
+    writeFileSync(join(dir, label + '.json'), JSON.stringify(row));
+  };
+  write('before', [true, false]);
+  write('supercov', [true, false], ['two', 'one']);
+  assert.equal(compareSamples(dir, true), 'single match');
+  write('before-2', [true, false]);
+  write('supercov-2', [true, false]);
+  assert.equal(compareSamples(dir, false), 'identical');
+  write('supercov', [false, true]);
+  assert.equal(compareSamples(dir, true), 'single difference');
+  assert.equal(compareSamples(dir, false), 'variable');
+  write('supercov-2', [false, true]);
+  assert.equal(compareSamples(dir, false), 'different');
+  write('before-2', [false, true]);
+  assert.equal(compareSamples(dir, false), 'variable');
+});
+
+test('the summary names variable cases and distinguishes a single sample', () => {
+  const rows = ['variable', 'single match', 'identical'].map((answers, i) =>
+    ({ ...evaluate(samples), project: 'case-' + i, answers }));
+  const text = report(rows);
+  assert.match(text, /both builds matched after normalization in 1 of 3/);
+  assert.match(text, /varied within a build[^]*case-0/);
+  assert.match(text, /one matching sample per build was available for case-1/);
+});
+
+test('one variable test cannot hide a repeatable change to another', (t) => {
+  const dir = samplesDirectory(t);
+  for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+    const records = [
+      { test: 'variable', hits: [name] },
+      { test: 'stable', hits: name.startsWith('before') ? ['old'] : ['new'] },
+    ];
+    const evidence = { 'results/00000000/mcdc.json': records };
+    writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+  }
+  assert.equal(compareSamples(dir, false), 'different');
 });
