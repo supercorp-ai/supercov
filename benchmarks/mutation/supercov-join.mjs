@@ -84,6 +84,45 @@ function normalize(text) {
   return s;
 }
 
+/** Mutants of a mutation-testing-elements report, each with a join key. */
+export function readStrykerMutants(report) {
+  const mutants = [];
+  const testNames = new Map();
+  for (const [testFile, tf] of Object.entries(report.testFiles ?? {})) for (const t of tf.tests ?? []) testNames.set(t.id, `${testFile ? `${testFile} > ` : ''}${t.name}`);
+  for (const [path, entry] of Object.entries(report.files ?? {})) {
+    const filePath = path.replace(/\\/g, '/');
+    const source = entry.source ?? null;
+    for (const m of entry.mutants) {
+      const { start, end } = m.location;
+      const span = `${start.line}:${start.column}-${end.line}:${end.column}`;
+      const replacement = normalizeReplacement(m.replacement ?? '');
+      mutants.push({
+        file: filePath,
+        span,
+        mutator: m.mutatorName,
+        replacement,
+        rawReplacement: m.replacement ?? '',
+        original: originalCode(source, m.location),
+        status: m.status,
+        static: m.static ?? false,
+        killedBy: (m.killedBy ?? []).map((id) => testNames.get(id) ?? id),
+        coveredBy: m.coveredBy ?? [],
+        statusReason: m.statusReason,
+        key: `${filePath}|${span}|${m.mutatorName}|${replacement}`,
+        looseKey: `${filePath}|${span}|${replacement}`,
+      });
+    }
+  }
+  return mutants;
+}
+
+/** The cosmetic differences the mutator benchmark also ignores: outer parentheses, trailing block comments, whitespace. */
+function normalizeReplacement(text) {
+  let s = text.replace(/\/\*[\s\S]*?\*\/\s*$/g, '').replace(/\s+/g, '');
+  while (s.startsWith('(') && s.endsWith(')') && balanced(s.slice(1, -1))) s = s.slice(1, -1);
+  return s;
+}
+
 function balanced(s) {
   let depth = 0;
   for (const c of s) {

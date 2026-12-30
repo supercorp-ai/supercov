@@ -1,8 +1,8 @@
 name: Mutation testing, StrykerJS and Supercov
 
 # StrykerJS and a published Supercov release (or one built from a revision) on one project of
-# benchmarks/mutation/corpus.json, each in a job of its own on the same kind
-# of runner: StrykerJS's set-up, dry run and mutants against Supercov's
+# benchmarks/mutation/corpus.json, one after another on one runner.
+# Compare StrykerJS's set-up, dry run and mutants against Supercov's
 # measured run and strong pass (benchmarks/mutation/README.md). Run it from
 # the Actions tab, or from a fork, to check the numbers on supercov.com.
 
@@ -109,4 +109,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: out
-      - run: node benchmarks/mutation/versus.mjs out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node --test benchmarks/mutation/versus.test.mjs
+      - shell: bash
+        run: node benchmarks/mutation/versus.mjs out | tee -a "$GITHUB_STEP_SUMMARY"
