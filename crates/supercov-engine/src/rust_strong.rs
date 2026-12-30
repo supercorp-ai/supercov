@@ -621,6 +621,7 @@ fn pass(
         .map(|artifact| (artifact.source.clone(), artifact))
         .collect::<BTreeMap<_, _>>();
     let runner = TestRunner {
+        custom_args: crate::rust_test_runner::custom_arguments(&invocation),
         mutant_timeout,
         results: request.results.clone(),
         launcher: &built.launcher,
@@ -814,6 +815,7 @@ fn pass(
             }
             Ok(Ok(alone_build)) => {
                 let alone_runner = TestRunner {
+                    custom_args: crate::rust_test_runner::custom_arguments(&invocation),
                     mutant_timeout,
                     results: request.results.clone(),
                     launcher: &alone_build.launcher,
@@ -990,7 +992,10 @@ fn planned_jobs(
 /// Rust's.
 fn foreign_runner<'t>(job: &Job, tests: &'t [PlannedTest]) -> Option<&'t str> {
     let first = tests[*job.candidates.first()?].runner.as_str();
-    let foreign = !matches!(first, "rust-libtest" | "nextest" | "rustdoc");
+    let foreign = !matches!(
+        first,
+        "rust-libtest" | "rust-custom" | "nextest" | "rustdoc"
+    );
     (foreign
         && job
             .candidates
@@ -2045,6 +2050,7 @@ fn build_alone(
 
 /// How the pass runs a test of a build.
 struct TestRunner<'b> {
+    custom_args: Vec<String>,
     mutant_timeout: Duration,
     /// The pass's results, beside which a process stopped at the hit limit
     /// says so.
@@ -2425,8 +2431,13 @@ impl TestRunner<'_> {
             .launcher
             .command_with_guest_environment(&artifact.executable, &variables);
         command.env_remove(ACTIVE_MUTANT_ENV).envs(variables);
+        let custom = test.runner == "rust-custom";
+        if custom {
+            command.args(&self.custom_args);
+        } else {
+            command.args(["--exact", name]);
+        }
         command
-            .args(["--exact", name])
             .current_dir(&artifact.package_directory)
             .envs(crate::rust_test_runner::instrumented_stack_environment())
             .envs(crate::rust_test_runner::dynamic_library_environment(
@@ -2434,7 +2445,7 @@ impl TestRunner<'_> {
                 &artifact.executable,
             ));
         command.env(crate::strong_driver::STRONG_RESULTS, &self.results);
-        Some(timed(&mut command, limit, &self.stop).0)
+        Some(timed_case(&mut command, limit, &self.stop, custom).0)
     }
 
     /// Runs one attempt of [`attempts`], `members`: a libtest case, or a
@@ -2741,6 +2752,15 @@ fn stopping_signal(status: std::process::ExitStatus) -> bool {
 /// Runs a test's `command` for at most `limit`, or until the pass stops,
 /// and how it ended, with its standard output and error.
 fn timed(command: &mut Command, limit: Duration, stop: &Stop) -> (Ran, String, String) {
+    timed_case(command, limit, stop, false)
+}
+
+fn timed_case(
+    command: &mut Command,
+    limit: Duration,
+    stop: &Stop,
+    custom: bool,
+) -> (Ran, String, String) {
     let Ok(ended) = supervised(command, Some(limit), stop) else {
         return (
             Ran {
@@ -2760,7 +2780,9 @@ fn timed(command: &mut Command, limit: Duration, stop: &Stop) -> (Ran, String, S
         Some(_) if stderr.contains(TIMEOUT_MARKER) || stdout.contains(TIMEOUT_MARKER) => {
             Outcome::HitLimit
         }
-        Some(status) if status.success() && !libtest_ran_nothing(&stdout) => Outcome::Passed,
+        Some(status) if status.success() && (custom || !libtest_ran_nothing(&stdout)) => {
+            Outcome::Passed
+        }
         Some(_) => Outcome::Failed,
     };
     (

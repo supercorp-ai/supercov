@@ -104,7 +104,7 @@ fn runtime(runner: &str) -> &'static str {
         "go-test" => {
             "go test; t.Error, t.Fatal and a panic fail the test; a test past the -timeout (default 10 minutes) fails; subtests run inside their parent; a nil pointer dereference panics. A test catches a changed value only where one of its checks compares it, directly or through what it feeds: a byte, field or result that no check reads can change while the test still passes."
         }
-        "rust-libtest" | "rust-nextest" | "nextest" => {
+        "rust-libtest" | "rust-custom" | "rust-nextest" | "nextest" => {
             "Rust tests; a panic fails the test (a failed assert!, assert_eq!, unwrap or expect included) unless it is marked #[should_panic], which then fails when nothing panics; there is no timeout."
         }
         "rustdoc" => {
