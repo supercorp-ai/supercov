@@ -117,8 +117,10 @@ were at first. A mutant is tried twice at most:
 2. In a copy of its own, where it survives or not. A kill is made certain the
    same way, or by running the same tests in the same order without it.
 
-A test that fails without the mutant too finds nothing, and the mutant is
-tried again without that test.
+If a test also fails without the mutant in a process used for earlier
+mutants, a new process checks it again. A test that still fails without
+the mutant is set aside for that mutant only. The next one may run the
+tests in a different order.
 
 **Code that runs once.** A value kept in a static field is made by whichever
 test comes first, and any other may depend on it. So the tests are run twice

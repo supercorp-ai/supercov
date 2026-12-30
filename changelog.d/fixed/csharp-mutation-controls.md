@@ -1,0 +1,1 @@
+- C# mutation testing rechecks a failed control in a new process if the worker has tried other mutations. A test that fails without one mutation can still catch another.

@@ -666,9 +666,6 @@ struct Project<'t> {
     /// What each test's time is measured by: longer than it took at first
     /// where a busy machine turned out to need it.
     usual: Mutex<Vec<f64>>,
-    /// Those that fail without a mutant once every test runs, the quickest
-    /// first.
-    broken: Mutex<BTreeSet<String>>,
     /// The tests cannot be set up twice in one process.
     alone: AtomicBool,
     /// Which test found a mutant, by its file and line.
@@ -737,7 +734,6 @@ impl<'t> Project<'t> {
             turns: own.turns,
             groups: own.groups.into_iter().map(|(tests, _)| tests).collect(),
             cases: own.cases,
-            broken: Mutex::default(),
             alone: AtomicBool::new(false),
             killers: Mutex::default(),
         })
@@ -915,9 +911,6 @@ impl Project<'_> {
         let mut fresh = choice.all;
         let mut unsure = String::new();
         for _ in 0..TRIES {
-            if choice.all {
-                known.extend(held(&self.broken).iter().cloned());
-            }
             let is_alone = self.alone.load(Ordering::Relaxed);
             // One of its own is for a mutant that needs the code anew where
             // that cannot be had twice in a process.
@@ -966,6 +959,12 @@ impl Project<'_> {
             };
             load.add(answer.processor - running.processor);
             running.processor = answer.processor;
+            // An earlier edit can leave the process unable to run even the
+            // original tests. Check again before ruling out a test.
+            if running.is_used && answer.sure == "no" {
+                fresh = true;
+                continue;
+            }
             running.is_used = true;
             if !(is_alone && fresh) && answer.memory < LARGE {
                 *place = Some(running);
@@ -975,11 +974,8 @@ impl Project<'_> {
                 continue;
             }
             if answer.sure == "no" {
-                // A test that fails in this order without a mutant does for
-                // each mutant that needs every test.
-                if choice.all {
-                    held(&self.broken).extend(answer.failing.iter().cloned());
-                }
+                // Even two edits that require every test can run them in
+                // different orders. Keep these exclusions local to this edit.
                 unsure = answer.killer.unwrap_or_default();
                 known.insert(unsure.clone());
                 known.extend(answer.failing);
