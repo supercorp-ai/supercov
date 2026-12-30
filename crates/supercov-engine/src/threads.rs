@@ -195,10 +195,17 @@ pub(crate) fn parallel_map_up_to<'a, T: Sync, R: Send>(
     limit: usize,
     work: impl Fn(&'a T) -> R + Sync,
 ) -> Vec<R> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(items.len())
-        .min(limit);
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    parallel_map_with(items, limit.min(cores), work)
+}
+
+/// For child processes which can spend time waiting on a deadline.
+pub(crate) fn parallel_map_with<'a, T: Sync, R: Send>(
+    items: &'a [T],
+    limit: usize,
+    work: impl Fn(&'a T) -> R + Sync,
+) -> Vec<R> {
+    let threads = limit.min(items.len());
     if threads <= 1 || crate::fault::in_turn() {
         return items.iter().map(work).collect();
     }
