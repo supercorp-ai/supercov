@@ -1,114 +1,94 @@
-name: Go mutation validation
-
-# Gremlins 0.6.0, with every test per mutant, against `supercov mutants` on
-# public Go modules, the two in turns on one runner (three rounds, the order
-# swapped each time), then every mutant's verdicts joined, each disagreement applied by hand
-# and the suite run as written. See docs/design/go-mutation.md.
-
-on:
-  push:
-    branches: [release/mutation-go]
-    paths:
-      - .github/workflows/mutation-go.yml
-      - benchmarks/mutation-go/**
-  workflow_dispatch:
-
+name: Measure direct confirmation of Go comparison boundaries
+on: workflow_dispatch
 permissions:
   contents: read
-
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      matrix:
+        version: [before, after]
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.version == 'before' && 'ea69ceae7fe64810f0a7a8c51f144532260700d4' || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p supercov
+      - run: cargo build --profile measure -p supercov
       - uses: actions/upload-artifact@v4
         with:
-          name: supercov-bin
-          path: target/release/supercov
-
-  run:
+          name: ${{ matrix.version }}
+          path: target/measure/supercov
+  timings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs: build
-    name: ${{ matrix.project }} ${{ matrix.tool }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         project: [go-humanize, btree, golang-lru, uuid, cast]
-        tool: [both, probes]
+    name: ${{ matrix.project }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: stable
           cache: false
       - uses: actions/download-artifact@v4
         with:
-          name: supercov-bin
-          path: ${{ runner.temp }}/bin
-      - name: Module
-        run: bash benchmarks/mutation-go/corpus.sh clone ${{ matrix.project }} "$RUNNER_TEMP/module"
-      - name: Run
-        run: bash benchmarks/mutation-go/corpus.sh ${{ matrix.tool }} "$RUNNER_TEMP/module" "$RUNNER_TEMP/out" "$RUNNER_TEMP/bin/supercov" 3
+          path: ${{ runner.temp }}/bins
+      - run: |
+          set -euo pipefail
+          bash benchmarks/mutation-go/corpus.sh clone ${{ matrix.project }} "$RUNNER_TEMP/clean"
+          cd "$RUNNER_TEMP"
+          chmod +x bins/{before,after}/supercov
+          export GOCACHE="$RUNNER_TEMP/warm"
+          mkdir out
+          (cd clean && go test ./... && go test -cover -coverpkg ./... ./...) > out/untimed.txt
+          for i in {1..4}; do
+            versions='before after'
+            if (( i % 2 == 0 ));then versions='after before';fi
+            for v in $versions;do
+              n="$i-$v"
+              cp -R clean module
+              cp -R warm cache
+              cmd="$RUNNER_TEMP/bins/$v/supercov"
+              (
+                cd module
+                export GOCACHE="$RUNNER_TEMP/cache"
+                start=$(date +%s.%N)
+                "$cmd" mutants -- go test ./... > "../out/$n.log" 2>&1
+                echo "$(date +%s.%N) - $start" | bc > "../out/$n.seconds"
+                "$cmd" runs latest mutants --format jsonl > "../out/$n.jsonl"
+                "$cmd" runs latest --json | jq -e '.data | select(.valid and (.stale|not) and (.testExitCode==0) and (.measurement.evidenceCorruptions == 0 or .measurement.evidenceCorruptions == [])) | .testOutcomes | select(.passed>0 and .failed==0)' > "../out/$n.tests"
+                find .supercov/strong -name 'results.jsonl*' -exec grep '"summary":true' {} + |tail -1 > "../out/$n.profile" || true
+                test -s "../out/$n.jsonl"
+              )
+              echo "$n $(cat out/$n.seconds) seconds"
+              chmod -R u+w module cache
+              rm -rf module cache
+            done
+          done
+          python3 - <<'PY'
+          import json, pathlib, collections
+          rows=[]
+          for file in sorted(pathlib.Path("out").glob("*.jsonl")):
+              mutants=[json.loads(line) for line in file.open()]
+              answers={m["id"]:(m.get("strong") or m)["status"] for m in mutants}
+              assert len(answers)==len(mutants) and answers
+              tests=json.load(file.with_suffix(".tests").open())
+              if rows: assert rows[0][0]==tests and rows[0][1].keys()==answers.keys()
+              rows.append((tests,answers))
+              print(file, tests, collections.Counter(answers.values()))
+          assert len(rows)==8
+          print("Changes of verdict", [k for k in rows[0][1] if len({a[k] for _,a in rows})>1])
+          PY
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: always()
         with:
-          name: ${{ matrix.project }}-${{ matrix.tool }}
+          name: ${{ matrix.project }}
           path: ${{ runner.temp }}/out
-
-  compare:
-    needs: run
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/setup-go@v6
-        with:
-          go-version: stable
-          cache: false
-      - uses: actions/download-artifact@v4
-        with:
-          path: ${{ runner.temp }}/results
-      - name: Join
-        run: |
-          for project in go-humanize btree golang-lru uuid cast; do
-            bash benchmarks/mutation-go/corpus.sh clone $project "$RUNNER_TEMP/m/$project"
-            mkdir -p "$RUNNER_TEMP/m/$project/.supercov"
-            cp -R "$RUNNER_TEMP/results/$project-both/supercov/runs" "$RUNNER_TEMP/m/$project/.supercov/" || true
-            echo "== $project"
-            cat "$RUNNER_TEMP/results/$project-both"/*/times.txt || true
-            node benchmarks/mutation-go/gremlins-compare.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/results/$project-both/gremlins/report.json" | tee "$RUNNER_TEMP/compare-$project.txt" || true
-            node benchmarks/mutation-go/gremlins-compare.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/results/$project-both/gremlins/report.json" --json > "$RUNNER_TEMP/compare-$project.json" || true
-            node benchmarks/mutation-go/by-hand.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/compare-$project.json" 10 | tee "$RUNNER_TEMP/compare-$project-by-hand.jsonl" || true
-          done
-      - name: Flakes of the suites as written, four at a time
-        run: |
-          for project in go-humanize btree golang-lru uuid cast; do
-            for round in $(seq 1 8); do
-              for worker in 1 2 3 4; do
-                (cd "$RUNNER_TEMP/m/$project" && go test -count=1 ./... 2>&1 | grep -E -- "--- FAIL" ) &
-              done
-              wait
-            done > "$RUNNER_TEMP/compare-$project-flakes.txt" || true
-            echo "$project: $(sort "$RUNNER_TEMP/compare-$project-flakes.txt" | uniq -c | sed 's/ (.*//' | tr '\n' ';') of 32 runs"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: comparison
-          path: ${{ runner.temp }}/compare-*
