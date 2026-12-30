@@ -56,8 +56,10 @@ public final class Supercov {
   public static final int[] HITS = new int[PROBE_COUNT];
 
   private static int[] global = new int[0];
-  private static long[] evaluating = new long[0];
-  private static long[] truth = new long[0];
+  // A single test can evaluate the same expression on several worker
+  // threads. Only completed keys belong to the test. Keep each partial
+  // key with the thread evaluating its operands.
+  private static final ThreadLocal<long[]> evaluating = new ThreadLocal<>();
   private static int[] widths = new int[0];
   // The keys most recently recorded *for the running test*, so a decision
   // evaluated in a loop can answer "seen this already" without taking the
@@ -264,8 +266,6 @@ public final class Supercov {
     java.util.Arrays.fill(HITS, 0);
     global = new int[HITS.length];
     widths = conditions;
-    evaluating = new long[conditions.length];
-    truth = new long[conditions.length];
     recentFirst = new long[conditions.length];
     recentSecond = new long[conditions.length];
     seen = new ArrayList<>();
@@ -490,11 +490,9 @@ public final class Supercov {
       earlier.vectors = NOTHING;
     }
     current = -1;
-    // Condition state is read-modify-write, so concurrent evaluations lose
-    // updates and the vectors they produce describe an evaluation that never
-    // happened. Unlike the probe array — where every write stores the same
-    // constant and concurrency cannot change the result — these cannot be
-    // salvaged, so the run keeps statements and branches and drops MC/DC.
+    // Completed vectors and their recent-key cache are shared by the
+    // open tests. A test boundary can sweep another test's vectors, so
+    // retain only run-wide statements and branches on overlap.
     runWide = new ArrayList<>();
     for (int id = 0; id < widths.length; id++) {
       runWide.add(new long[0]);
@@ -502,7 +500,7 @@ public final class Supercov {
     System.err.println(
         "supercov: tests ran concurrently. Statement and branch coverage are still recorded"
             + " run-wide, but they cannot be attributed to individual tests, and condition"
-            + " coverage is dropped because concurrent evaluations corrupt it. For per-test and"
+            + " coverage is dropped when tests overlap. For per-test and"
             + " condition coverage, run the suite sequentially"
             + " (JUnit: junit.jupiter.execution.parallel.enabled=false).");
   }
@@ -579,6 +577,15 @@ public final class Supercov {
     return grown;
   }
 
+  private static long[] pending() {
+    long[] keys = evaluating.get();
+    if (keys == null || keys.length != widths.length) {
+      keys = new long[widths.length];
+      evaluating.set(keys);
+    }
+    return keys;
+  }
+
   /**
    * Observes one condition of a decision and returns it unchanged, so wrapping
    * an operand cannot change what the expression evaluates to. Java evaluates
@@ -586,19 +593,13 @@ public final class Supercov {
    * and {@code ||} short-circuiting through the wrapper.
    */
   public static boolean c(int id, int index, boolean value) {
-    if (id < 0 || id >= evaluating.length || index >= 64) {
+    if (id < 0 || id >= widths.length || index >= MAX_WIDTH) {
       return value;
     }
+    long[] keys = pending();
     long bit = 1L << index;
-    if (index == 0) {
-      evaluating[id] = bit;
-      truth[id] = 0L;
-    } else {
-      evaluating[id] |= bit;
-    }
-    if (value) {
-      truth[id] |= bit;
-    }
+    long observation = value ? bit | (bit << VALUE_SHIFT) : bit;
+    keys[id] = index == 0 ? observation : keys[id] | observation;
     return value;
   }
 
@@ -627,14 +628,15 @@ public final class Supercov {
     if (probe >= 0 && probe < HITS.length) {
       HITS[probe] = 2;
     }
-    if (id < 0 || id >= evaluating.length) {
+    if (id < 0 || id >= widths.length) {
       return value;
     }
-    long key = evaluating[id] | (truth[id] << VALUE_SHIFT);
+    long[] keys = pending();
+    long key = keys[id];
+    keys[id] = 0L;
     if (value) {
       key |= 1L << OUTCOME_SHIFT;
     }
-    evaluating[id] = 0L;
     long mask = key & ((1L << VALUE_SHIFT) - 1);
     if (mask == 0L || widths[id] > MAX_WIDTH) {
       return value;
