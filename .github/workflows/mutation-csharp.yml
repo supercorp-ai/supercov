@@ -1,4 +1,4 @@
-name: Check the verdicts for the eShop confirmation page
+name: Check eShop test isolation with an in-memory database
 on: workflow_dispatch
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [ordinary, isolated]
+        mode: [store, database, isolated]
     steps:
       - uses: actions/setup-dotnet@v5
         with:
@@ -56,8 +56,8 @@ jobs:
             export TRIAL_LOG="$RUNNER_TEMP/out/$i"
             mkdir -p "$TRIAL_LOG"
             SUPERCOV_MUTANTS=1 "$cmd" -- dotnet test --project tests/FunctionalTests/FunctionalTests.csproj -f net11.0 > "$TRIAL_LOG/test.log" 2>&1
-            "$cmd" runs latest mutants test --file "$file"
-            "$cmd" runs latest mutants --format jsonl | jq -c --arg file "$file" 'select(.file==$file)' > "$TRIAL_LOG/verdicts.jsonl"
+            "$cmd" runs latest mutants test --file "$file" --file src/Web/Areas/Identity/Pages/Account/Login.cshtml.cs
+            "$cmd" runs latest mutants --format jsonl | tee "$TRIAL_LOG/all.jsonl" | jq -c --arg file "$file" 'select(.file==$file)' > "$TRIAL_LOG/verdicts.jsonl"
             jq -r '[.id,.strong.status,.strong.tests]|@tsv' "$TRIAL_LOG/verdicts.jsonl"
           done
       - uses: actions/upload-artifact@v4

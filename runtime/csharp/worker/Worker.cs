@@ -303,6 +303,10 @@ static class Own
         var directory = System.IO.Path.GetDirectoryName(tests)!;
         var uses = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         var own = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (Environment.GetEnvironmentVariable("TRIAL_COPY") == "store")
+            own.Add("Microsoft.EntityFrameworkCore.InMemory");
+        if (Environment.GetEnvironmentVariable("TRIAL_COPY") == "database")
+            own.Add("Microsoft.EntityFrameworkCore");
         static bool IsXunit(string name) => name.StartsWith("xunit", StringComparison.OrdinalIgnoreCase);
         foreach (var file in Directory.GetFiles(directory, "*.dll"))
         {
