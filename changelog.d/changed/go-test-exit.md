@@ -1,0 +1,1 @@
+- Go mutation testing on Linux starts the next edit as soon as the test process exits, saving up to 5 ms per process.

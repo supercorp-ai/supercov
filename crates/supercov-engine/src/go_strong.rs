@@ -756,6 +756,7 @@ fn wait_for(
     started: Instant,
     limit: Duration,
 ) -> (Option<std::process::ExitStatus>, bool) {
+    let wait = crate::child_signal_guard::exit_wait(child);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return (Some(status), false);
@@ -764,7 +765,7 @@ fn wait_for(
             kill_tree(child);
             return (child.wait().ok(), true);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        wait();
     }
 }
 

@@ -2598,16 +2598,7 @@ fn supervised(
         // fault-site: rust-strong.supervised
         .launch()?;
     let _registered = crate::child_signal_guard::register_group(&child);
-    // A native test often exits in less than a millisecond. Wake as
-    // soon as this child exits, independently of any descendants holding
-    // its output pipes open. Only try_wait decides its status. An older
-    // kernel or a sandbox can deny pidfd_open, leaving a timed wait.
-    #[cfg(target_os = "linux")]
-    let exit = rustix::process::pidfd_open(
-        rustix::process::Pid::from_child(&child),
-        rustix::process::PidfdFlags::empty(),
-    )
-    .ok();
+    let wait = crate::child_signal_guard::exit_wait(&child);
     let out = Drained::start(child.stdout.take().expect("piped"));
     let err = Drained::start(child.stderr.take().expect("piped"));
     // The stop is a file: looked for every 50 ms, not at every poll.
@@ -2628,18 +2619,7 @@ fn supervised(
             let _ = child.wait();
             break None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::event::{PollFd, PollFlags, Timespec, poll};
-            let mut descriptor = exit.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN));
-            let wait = Timespec {
-                tv_sec: 0,
-                tv_nsec: 5_000_000,
-            };
-            let _ = poll(descriptor.as_mut_slice(), Some(&wait));
-        }
-        #[cfg(not(target_os = "linux"))]
-        std::thread::sleep(Duration::from_millis(5));
+        wait();
     };
     let duration = started.elapsed();
     // A process ended by a signal that stops a pass, which reached it before

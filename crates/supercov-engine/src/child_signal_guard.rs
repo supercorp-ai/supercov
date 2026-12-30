@@ -26,6 +26,31 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// Make a wait of up to 5 ms between checks on one test process. Many tests
+/// end sooner. On Linux wake as soon as the process exits, even if a child
+/// still has its pipes open. Only the caller's `try_wait` decides the status.
+#[cfg(target_os = "linux")]
+pub(crate) fn exit_wait(child: &Child) -> impl Fn() + use<> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    // An older kernel or a sandbox can deny pidfd_open. Polling no file
+    // descriptors then waits the same interval as on other systems.
+    let exit = pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok();
+    move || {
+        let mut descriptor = exit.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN));
+        let wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: 5_000_000,
+        };
+        let _ = poll(descriptor.as_mut_slice(), Some(&wait));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn exit_wait(_child: &Child) -> impl Fn() + use<> {
+    || std::thread::sleep(Duration::from_millis(5))
+}
+
 /// How many children can be registered at once. The runner runs at most one
 /// child per worker thread, and machines with more cores than this are rare;
 /// a child that finds no free slot is simply not tracked.
