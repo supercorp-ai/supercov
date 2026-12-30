@@ -1374,6 +1374,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_failures_leave_nothing_to_recheck() {
+        assert_eq!(apart(&[], |_, _| unreachable!()), Said::Survived);
+    }
+
+    #[test]
     fn unrelated_failures_cannot_hide_a_consistent_kill() {
         let killed = |test| Said::Killed {
             by: Some(test),
