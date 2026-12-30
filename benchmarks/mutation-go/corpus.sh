@@ -44,7 +44,7 @@ case $command in
       --integration --coverpkg ./... --timeout-coefficient 10 \
       --invert-assignments --invert-logical --invert-loopctrl --remove-self-assignments \
       --invert-bitwise --invert-bwassign \
-      -o "$out/report.json" . > "$out/log.txt" 2>&1) || true
+      -o "$out/report.json" . > "$out/log.txt" 2>&1)
     echo "gremlins $(echo "$(date +%s.%N) - $start" | bc)" > "$out/time.txt"
     ;;
   supercov)
@@ -52,8 +52,9 @@ case $command in
     mkdir -p "$out"
     chmod +x "$binary"
     start=$(date +%s.%N)
-    (cd "$dir" && "$binary" mutants -- go test ./... > "$out/log.txt" 2>&1) || true
+    (cd "$dir" && "$binary" mutants -- go test ./... > "$out/log.txt" 2>&1)
     echo "supercov $(echo "$(date +%s.%N) - $start" | bc)" > "$out/time.txt"
+    (cd "$dir" && "$binary" runs latest --json > "$out/summary.json")
     cp -R "$dir/.supercov/runs" "$out/runs"
     find "$dir/.supercov/strong" -name 'results.jsonl*' -exec cp {} "$out/" \; || true
     ;;
@@ -68,15 +69,18 @@ case $command in
     mkdir -p "$out/gremlins"
     GOBIN="$out/gremlins/bin" go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0
     export GOCACHE="$work/warm"
-    (cd "$dir" && go test ./... && go test -cover -coverpkg ./... ./...) > /dev/null 2>&1 || true
+    (cd "$dir" && go test ./... && go test -cover -coverpkg ./... ./...) > "$out/warm-up.txt" 2>&1
+    for tool in gremlins supercov; do
+      mkdir -p "$out/$tool"
+      : > "$out/$tool/times.txt"
+    done
     for round in $(seq "$rounds"); do
       tools="gremlins supercov"
       [ $((round % 2)) = 0 ] && tools="supercov gremlins"
       for tool in $tools; do
         cp -R "$dir" "$work/module"
         cp -R "$work/warm" "$work/cache"
-        # The last round's results are the ones joined.
-        mkdir -p "$out/$tool"
+        # Keep the last checkout as before, and the reports of every pair.
         find "$out/$tool" -mindepth 1 -maxdepth 1 ! -name bin ! -name times.txt -exec rm -rf {} +
         GOCACHE="$work/cache" bash "$self" "$tool" "$work/module" "$out/$tool" "$binary"
         sed "s/$/ round $round/" "$out/$tool/time.txt" >> "$out/$tool/times.txt"
@@ -84,6 +88,11 @@ case $command in
         chmod -R u+w "$work/module" "$work/cache"
         rm -rf "${work:?}/module" "${work:?}/cache"
       done
+      pair="$out/rounds/$round"
+      mkdir -p "$pair"
+      cp "$out/gremlins/report.json" "$pair/gremlins.json"
+      cp "$out/supercov/summary.json" "$pair/summary.json"
+      cp "$out/supercov/runs/"*/strong-mutation.json "$pair/supercov.json"
     done
     rm -rf "$out/gremlins/bin"
     cat "$out"/*/times.txt
@@ -111,9 +120,9 @@ case $command in
           [ "$mode" = probes-edited ] && printf '\n// edited %s\n' "$round" >> "$dir/$edited"
           start=$(clock)
           if [ "$mode" != plain ]; then
-            (cd "$dir" && SUPERCOV_MUTANTS=1 "$binary" -- go test ./... > /dev/null 2>&1) || true
+            (cd "$dir" && SUPERCOV_MUTANTS=1 "$binary" -- go test ./... > /dev/null 2>&1)
           else
-            (cd "$dir" && "$binary" -- go test ./... > /dev/null 2>&1) || true
+            (cd "$dir" && "$binary" -- go test ./... > /dev/null 2>&1)
           fi
           end=$(clock)
           plan=$(cd "$dir" && "$binary" runs latest mutants test --plan --json 2>/dev/null || echo '{}')
@@ -121,7 +130,7 @@ case $command in
           echo "{\"round\": $round, \"mode\": \"$mode\", \"seconds\": $(python3 -c "print($end - $start)"), \"plan\": $(echo "$plan" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d.get("summary", d.get("data", {}).get("summary"))))'), \"weak\": $(echo "$weak" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps((d.get("data") or {}).get("summary")))')}"
         done
         start=$(clock)
-        (cd "$dir" && go test -count=1 ./... > /dev/null 2>&1) || true
+        (cd "$dir" && go test -count=1 ./... > /dev/null 2>&1)
         echo "{\"round\": $round, \"mode\": \"go test\", \"seconds\": $(python3 -c "print($(clock) - $start)")}"
       done
     } > "$out/probes.jsonl"
