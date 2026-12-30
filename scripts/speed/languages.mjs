@@ -825,7 +825,6 @@ function runTimings(dir, run) {
 
 const samples = join(output, 'samples.jsonl');
 function record(sample) {
-  sample.checkout = basename(rootOf(sample.variant));
   appendFileSync(samples, `${JSON.stringify(sample)}\n`);
   console.log(JSON.stringify(sample));
 }
@@ -936,7 +935,7 @@ function measure(variant, round, kind) {
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
   // And what each test ran, which the workflow compares across binaries.
   shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
-  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery });
+  record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery, checkout: basename(rootOf(variant)) });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
     // variation, against which the binaries are compared.
