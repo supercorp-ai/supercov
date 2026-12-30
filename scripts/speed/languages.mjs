@@ -903,7 +903,8 @@ function measure(variant, round, kind) {
 
 const inTurn = (round) => (round % 2 === 0 ? labels : [...labels].reverse());
 // First runs, reported apart: each has everything to build, as in CI.
-for (let round = 0; round < Number(process.env.SPEED_FIRST_ROUNDS ?? 3); round += 1) {
+const firstRounds = Number(process.env.SPEED_FIRST_ROUNDS ?? 3);
+for (let round = 0; round < firstRounds; round += 1) {
   for (const variant of inTurn(round)) {
     asSetUp(variant);
     measure(variant, round, 'cold');
@@ -1029,7 +1030,7 @@ if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMM
 // a pair of arbitrary local binaries need not have the same variants.
 if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
-  const row = score(name, project.edit, all, log);
+  const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
   writeFileSync(process.env.SPEED_SCORE, JSON.stringify(row));
   assert.ok(!row.reason, row.reason);
 }

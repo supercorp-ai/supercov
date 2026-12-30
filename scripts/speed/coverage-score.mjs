@@ -73,7 +73,7 @@ export const median = (values) => {
 
 // Use unrounded seconds from a complete job. Never pool timings across
 // machines or let one missing sample change the mix of rounds for a tool.
-export function score(project, edit, samples, readLog) {
+export function score(project, edit, samples, readLog, expected = {}) {
   const language = languageOf(project, edit);
   const row = { project, language, countsChecked: true };
   const omit = (reason) => ({ project, language, reason });
@@ -82,7 +82,8 @@ export function score(project, edit, samples, readLog) {
   if (samples.some(({ variant }) => variant === 'before')) variants.push('before');
   const failed = samples.find((run) => variants.includes(run.variant) && run.status !== 0);
   if (failed) return omit(`${failed.kind} ${failed.round} ${failed.variant} exited ${failed.status}`);
-  for (const kind of kinds) {
+  // The warm-up for the repeat median still has to run the same tests.
+  for (const kind of [...kinds, 'second']) {
     const runs = samples.filter((run) => run.kind === kind);
     const rounds = new Map();
     for (const { variant, seconds, round } of runs) {
@@ -94,6 +95,9 @@ export function score(project, edit, samples, readLog) {
       set.set(variant, seconds);
     }
     if (!rounds.size) return omit(`missing ${kind} runs`);
+    if (expected[kind] !== undefined && rounds.size !== expected[kind]) {
+      return omit(`expected ${expected[kind]} ${kind} rounds, found ${rounds.size}`);
+    }
     for (const [round, set] of rounds) {
       if (set.size !== variants.length) return omit(`incomplete ${kind} round ${round}`);
       const counts = variants.map((variant) => testCounts(project, readLog(`${kind}-${round}-${variant}`)));
@@ -104,6 +108,7 @@ export function score(project, edit, samples, readLog) {
         return omit(`check test counts in ${kind} round ${round} (${results})`);
       }
     }
+    if (kind === 'second') continue;
     row[kind] = Object.fromEntries(variants.map((variant) =>
       [variant, median([...rounds.values()].map((set) => set.get(variant)))]));
   }

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
-const samples = kinds.flatMap((kind) =>
+const samples = [...kinds, 'second'].flatMap((kind) =>
   [1, 3].flatMap((seconds, round) =>
     ['plain', 'native', 'supercov'].map((variant) => ({ kind, variant, round, seconds, status: 0 }))));
 const swift = (n) => `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`;
@@ -46,6 +46,8 @@ test('no speed from a failed, partial or duplicated comparison', () => {
   assert.match(evaluate(samples.slice(1)).reason, /incomplete/);
   assert.match(evaluate([...samples, samples[0]]).reason, /duplicate/);
   assert.match(evaluate([...samples, { ...samples[0], variant: 'before' }]).reason, /incomplete/);
+  assert.match(evaluate(samples, (id) => swift(id === 'second-0-native' ? 1 : 7)).reason, /counts/);
+  assert.match(score('swift-log', '', samples, () => swift(7), { cold: 3 }).reason, /expected 3 cold/);
   assert.equal(evaluate(samples, () => '').countsChecked, false);
 });
 
