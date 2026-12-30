@@ -586,20 +586,25 @@ public final class Supercov {
     return keys;
   }
 
+  /** The part of this evaluation that precedes the next operand. */
+  public static long prefix(int id) {
+    return id >= 0 && id < widths.length ? pending()[id] : 0L;
+  }
+
   /**
    * Observes one condition of a decision and returns it unchanged, so wrapping
    * an operand cannot change what the expression evaluates to. Java evaluates
    * an argument only when the call is reached, which is what keeps {@code &&}
    * and {@code ||} short-circuiting through the wrapper.
    */
-  public static boolean c(int id, int index, boolean value) {
+  public static boolean c(int id, int index, long prefix, boolean value) {
     if (id < 0 || id >= widths.length || index >= MAX_WIDTH) {
       return value;
     }
     long[] keys = pending();
     long bit = 1L << index;
     long observation = value ? bit | (bit << VALUE_SHIFT) : bit;
-    keys[id] = index == 0 ? observation : keys[id] | observation;
+    keys[id] = prefix | observation;
     return value;
   }
 

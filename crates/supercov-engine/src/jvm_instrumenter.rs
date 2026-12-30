@@ -423,7 +423,18 @@ impl Collector<'_> {
                 // reached, so a wrapped right-hand operand runs exactly when the
                 // unwrapped one would have.
                 let call = self.recorder("c", kotlin_conditions::CONDITION);
-                self.wrap(*leaf, 20, &format!("{call}({index}, {position}, "));
+                // Keep the earlier operands on the caller's stack. The
+                // operand itself can enter this same decision recursively.
+                let prefix = if position == 0 {
+                    "0L".into()
+                } else {
+                    format!("{RUNTIME_CLASS}.prefix({index})")
+                };
+                self.wrap(
+                    *leaf,
+                    20,
+                    &format!("{call}({index}, {position}, {prefix}, "),
+                );
             });
         self.decisions.push(DecisionMeta {
             id,
@@ -2470,7 +2481,7 @@ class Outer {
     }
 
     /// Stands in for the runtime: every probe passes its value through.
-    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static boolean c(int id, int index, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int end) { return (end & 1) != 0; }\n  public static int path(String operator, int end) { return end; }\n}\n";
+    const STUB_RUNTIME: &str = "package com.supercorp.supercov;\npublic final class Supercov {\n  public static int[] HITS = new int[256];\n  public static long prefix(int id) { return 0L; }\n  public static boolean c(int id, int index, long prefix, boolean value) { return value; }\n  public static boolean b(int whenTrue, int whenFalse, boolean value) { return value; }\n  public static boolean bd(int whenTrue, int whenFalse, int id, boolean value) { return value; }\n  public static boolean bk(int end) { return (end & 1) != 0; }\n  public static int path(String operator, int end) { return end; }\n}\n";
 
     /// What class `X`, compiled with the stub runtime, prints.
     fn java_prints(root: &std::path::Path, source: &str) -> String {
@@ -2920,8 +2931,12 @@ class Outer {
             "fun f(x: String?): Int {\n    if (x == \"a\" || x?.length == 2) return x.length\n    return 0\n}\n",
         );
         assert!(obligations.manifest.limitations.is_empty());
-        for index in 0..2 {
-            let call = format!("{}(0, {index}, x, \"\", ", kotlin_conditions::CONDITION);
+        let prefixes = ["0L".into(), format!("{RUNTIME_CLASS}.prefix(0)")];
+        for (index, prefix) in prefixes.iter().enumerate() {
+            let call = format!(
+                "{}(0, {index}, {prefix}, x, \"\", ",
+                kotlin_conditions::CONDITION
+            );
             assert!(out.contains(&call), "{out}");
         }
     }

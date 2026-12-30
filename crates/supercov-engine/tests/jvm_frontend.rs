@@ -46,8 +46,32 @@ const SOURCE: &str = r#"public class Classify {
         if (a == 0) return "zero";
         return "small";
     }
+
+    public static boolean recursive(int n) {
+        if ((n > 0 && recursive(n - 1)) || n == 0) return true;
+        return false;
+    }
 }
 "#;
+
+// Inside recursive(0) the middle operand is skipped. When that call
+// returns, the outer evaluation still has its first operand and skips
+// the last. Each invocation must report its own complete vector.
+fn check_recursive(vectors: &[supercov_engine::owned_evidence::PackedVector]) {
+    let mut keys = vectors
+        .iter()
+        .filter(|v| v.decision == 1)
+        .map(|v| {
+            (
+                v.key & 0xFF_FFFF,
+                (v.key >> 24) & 0xFF_FFFF,
+                (v.key >> 48) & 1,
+            )
+        })
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, [(0b011, 0b011, 1), (0b101, 0b100, 1)]);
+}
 
 #[test]
 fn instrumented_java_compiles_and_reports_what_actually_ran() {
@@ -102,6 +126,7 @@ public class Harness {{
         Supercov.exitTest();
         Supercov.enterTest("testBig");
         Classify.classify(20, true);
+        if (!Classify.recursive(1)) throw new AssertionError();
         Supercov.exitTest();
         Supercov.write("evidence.bin");
     }}
@@ -148,12 +173,19 @@ public class Harness {{
         .expect("decode");
     read_ends(&mut evidence, &obligations.probes);
     assert_eq!(evidence.tests.len(), 2);
-    assert_eq!(evidence.widths, [2]);
+    assert_eq!(evidence.widths, [2, 3]);
+    let big = evidence.tests.iter().find(|t| t.name == "testBig").unwrap();
+    check_recursive(&big.vectors);
 
     let vectors = evidence
         .tests
         .iter()
-        .flat_map(|test| test.vectors.iter().map(|vector| vector.key))
+        .flat_map(|test| {
+            test.vectors
+                .iter()
+                .filter(|v| v.decision == 0)
+                .map(|vector| vector.key)
+        })
         .collect::<Vec<_>>();
     let unpack = |key: u64| {
         (
@@ -202,6 +234,11 @@ const KOTLIN_SOURCE: &str = r#"object Classify {
         }
         if (a == 0) return "zero"
         return "small"
+    }
+
+    fun recursive(n: Int): Boolean {
+        if ((n > 0 && recursive(n - 1)) || n == 0) return true
+        return false
     }
 }
 "#;
@@ -283,6 +320,7 @@ fun main() {{
     Supercov.exitTest()
     Supercov.enterTest("testBig")
     Classify.classify(20, true)
+    check(Classify.recursive(1))
     Classify.size("text")
     Supercov.exitTest()
     Supercov.write("evidence.bin")
@@ -326,11 +364,18 @@ fun main() {{
     let mut evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
         .expect("decode");
     read_ends(&mut evidence, &obligations.probes);
-    assert_eq!(evidence.widths, [2]);
+    assert_eq!(evidence.widths, [2, 3]);
+    let big = evidence.tests.iter().find(|t| t.name == "testBig").unwrap();
+    check_recursive(&big.vectors);
     let seen = evidence
         .tests
         .iter()
-        .flat_map(|test| test.vectors.iter().map(|vector| vector.key))
+        .flat_map(|test| {
+            test.vectors
+                .iter()
+                .filter(|v| v.decision == 0)
+                .map(|vector| vector.key)
+        })
         .map(|key| {
             (
                 key & 0xFF_FFFF,
@@ -760,18 +805,18 @@ public class Driver {
         for (String name : new String[] {"first", "second", "third"}) {
             Supercov.enterTest(name);
             // `a && b` with both operands true: one vector, the same each time.
-            Supercov.bd(1, 2, 0, Supercov.c(0, 0, true) && Supercov.c(0, 1, true));
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, true) && Supercov.c(0, 1, Supercov.prefix(0), true));
             Supercov.wlt(3, -1.0, 0.0);
             Supercov.exitTest();
         }
         // One test, two evaluations of the same expression. Finish the
         // short-circuit in between the operands of the other evaluation.
         Supercov.enterTest("workers");
-        boolean first = Supercov.c(0, 0, true);
-        Thread other = new Thread(() -> Supercov.bd(1, 2, 0, Supercov.c(0, 0, false)));
+        boolean first = Supercov.c(0, 0, 0L, true);
+        Thread other = new Thread(() -> Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, false)));
         other.start();
         other.join();
-        Supercov.bd(1, 2, 0, first && Supercov.c(0, 1, true));
+        Supercov.bd(1, 2, 0, first && Supercov.c(0, 1, Supercov.prefix(0), true));
         // Each worker observes a different relation at the same sites.
         // One lost bit can hide the only value that tells a mutant apart.
         Thread[] workers = new Thread[4];
@@ -885,7 +930,7 @@ public class Driver {
         Supercov.enterSetup("Suite", "junit-platform");
         for (int test = 0; test < 10000; test++) {
             Supercov.HITS[29000 + test % 3] = test % 2 == 0 ? 2 : 4;
-            Supercov.bd(1, 2, 0, Supercov.c(0, 0, test % 2 == 0) && Supercov.c(0, 1, true));
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, test % 2 == 0) && Supercov.c(0, 1, Supercov.prefix(0), true));
             Supercov.enterTest("test " + test);
             int from = Math.min(test, 5000);
             for (int probe = 0; probe < 1000; probe++) {
@@ -997,7 +1042,7 @@ public class Driver {
         CountDownLatch bothStarted = new CountDownLatch(2);
         Runnable body = () -> {
             Supercov.enterTest(Thread.currentThread().getName());
-            Supercov.bd(1, 2, 0, Supercov.c(0, 0, true) && Supercov.c(0, 1, true));
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, true) && Supercov.c(0, 1, Supercov.prefix(0), true));
             bothStarted.countDown();
             try {
                 bothStarted.await();
