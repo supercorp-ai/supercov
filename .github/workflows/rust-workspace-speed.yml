@@ -101,6 +101,9 @@ jobs:
         env:
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_OUTPUT: ${{ runner.temp }}/results
+          # The runs are read back below, and each further first run starts by
+          # putting the project back as it was before the one before it.
+          SPEED_FIRST_ROUNDS: "1"
           SUPERCOV_BINARIES: base=${{ runner.temp }}/binaries/base/supercov,candidate=${{ runner.temp }}/binaries/candidate/supercov
         run: |
           chmod +x "$RUNNER_TEMP"/binaries/*/supercov
