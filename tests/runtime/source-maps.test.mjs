@@ -241,6 +241,26 @@ const at = text.lastIndexOf(",") + 1;
   assert.equal(run(["main.js"]).out, "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE\n");
 });
 
+test("Node receives the copy's UTF-16 line lengths without running its code twice", { skip }, t => {
+  for (const tail of ["// 🌍\r\n\n// end", "// 🌍\u2028// a\u2029// end"]) {
+    const pieces = [HEAD, 'console.log("once");\n', tail];
+    const { run } = project(t, {
+      "src/lib.js": pieces,
+      "main.js": `import "./src/lib.js";
+import Module from "node:module";
+const map = Module.findSourceMap(new URL('./src/lib.js', import.meta.url).href);
+console.log(JSON.stringify(map.lineLengths));`,
+    });
+    const result = run(["main.js"]);
+    assert.equal(result.status, 0, result.error);
+    const lengths = pieces.flat().join("").split(/[\n\u2028\u2029]/).map(line => line.length);
+    const [once, actual, ...rest] = result.out.trim().split("\n");
+    assert.equal(once, "once");
+    assert.deepEqual(rest, []);
+    assert.deepEqual(JSON.parse(actual).slice(0, lengths.length), lengths);
+  }
+});
+
 test("a map is given to whoever asks Node for one", { skip }, t => {
   const files = { "src/lib.js": LIB, "src/shelf.cjs": SHELF };
   const program = (body) => `import { outer } from "./src/lib.js"; import shelf from "./src/shelf.cjs"; import Module, { createRequire } from "node:module";${STATE}

@@ -37,11 +37,21 @@ function give(url, text) {
     Reflect.apply(compile, module, [text, url, "commonjs"]);
     return module;
 }
+// Node measures line lengths in UTF-16 code units, including a CR before
+// a newline. Usually a space per code unit and just the LFs suffice.
+function blankCode(code) {
+    if (/[\u2028\u2029]/.test(code))
+        return code.replace(/[^\n\u2028\u2029]/g, " ");
+    const blank = Buffer.alloc(code.length, 32);
+    for (let i = code.indexOf("\n"); i !== -1; i = code.indexOf("\n", i + 1))
+        blank[i] = 10;
+    return blank.toString("latin1");
+}
 /** Gives Node the map of a file that is held, as if it had read it there. */
 function giveFile(name, file) {
     // A map Node hands out says how long the file's lines are: the code is
     // there for that, blank, and nothing of it runs.
-    file.given ||= give(name.startsWith("file:") ? name : pathToFileURL(name).href, file.code.replace(/[^\n\u2028\u2029]/g, " ") + file.map);
+    file.given ||= give(name.startsWith("file:") ? name : pathToFileURL(name).href, blankCode(file.code) + file.map);
 }
 function giveNode(name) {
     const file = heldFile(name);
