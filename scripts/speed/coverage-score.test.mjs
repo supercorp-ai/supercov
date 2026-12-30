@@ -20,9 +20,10 @@ test('the target is separate for languages that share an adapter', () => {
 });
 
 test('both Swift runners count, including multiple test bundles', () => {
-  const xctest = 'Executed 2 tests, with 0 failures\nExecuted 129 tests, with 0 failures';
-  assert.deepEqual(testCounts('swift-a', xctest + '\n' + swift(0)), [129, 0, 0]);
-  assert.deepEqual(testCounts('swift-a', swift(177) + '\n' + swift(10)), [0, 0, 187]);
+  const xctest = "Executed 2 tests, with 0 failures\nTest Suite 'All tests' passed at 09:00\n  Executed 129 tests, with 0 failures";
+  assert.deepEqual(testCounts('swift-a', xctest + '\n' + swift(0)), [129, 0, 0, 0]);
+  assert.deepEqual(testCounts('swift-a', xctest + '\n' + xctest + '\n' + swift(6)), [258, 0, 0, 6]);
+  assert.deepEqual(testCounts('swift-a', swift(177) + '\n' + swift(10)), [0, 0, 0, 187]);
   assert.match(evaluate(samples, (id) => swift(id === 'edited-1-supercov' ? 0 : 7)).reason, /counts/);
   assert.match(evaluate(samples, () => swift(0)).reason, /counts/);
 });
