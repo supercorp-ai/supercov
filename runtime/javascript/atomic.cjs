@@ -110,7 +110,7 @@ function atomicWriteFileSync(path, data, options) {
 }
 /**
  * Write a file a process may read while another writes it: whole or not at
- * all, never torn. Not made durable: it is worked out again when it is gone.
+ * all, never torn. Use atomicWriteFileSync when each write must reach disk.
  */
 function writeFileWhole(path, data) {
     makeDirectory(dirname(path));
