@@ -198,12 +198,15 @@ struct Process {
 impl Process {
     fn read(hits: &Path) -> std::io::Result<Self> {
         let mut file = std::fs::File::open(hits)?;
+        let mut header = Vec::new();
+        file.by_ref().take(16).read_to_end(&mut header)?;
         // Its process was killed between creating it and giving it a size.
-        if file.metadata()?.len() == 0 {
+        if header.is_empty() {
             return Ok(Self::default());
         }
-        let mut header = [0; 16];
-        file.read_exact(&mut header)?;
+        if header.len() < 16 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         let word = |at: usize| {
             u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
         };
@@ -656,6 +659,7 @@ mod tests {
         std::fs::write(&hits, &bytes[..66]).unwrap();
         assert!(Process::read(&hits).is_err());
         assert!(Process::read(&place.join("none")).is_err());
+        assert!(Process::read(&place).is_err(), "a directory");
         // What is no such file is refused.
         bytes[0] ^= 1;
         std::fs::write(&hits, &bytes).unwrap();
