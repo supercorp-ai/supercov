@@ -1136,6 +1136,18 @@ package.targets += [
         let _ = write(&self.place.join(UNDONE), &undone);
     }
 
+    /// On Linux the test observer imports XCTest. Let SwiftPM compile it
+    /// while swiftc builds the rewriter. No project target needs to build
+    /// yet. The ordinary build below gets the final slot count and rebuilds
+    /// the runtime if its headers changed. It also reports any build error.
+    fn start_tests(&mut self) -> Result<(), String> {
+        self.furnish()?;
+        let mut words = vec!["build", "--target", "SupercovTests"];
+        words.extend(self.launch.options.iter().map(String::as_str));
+        let _ = self.toolchain.run("swift", &words, Some(self.from));
+        Ok(())
+    }
+
     /// Readies the package and builds it: whether it was built already, and
     /// what the build said. What the package is made of is known before it is
     /// built, and so are the edits the compiler refuses.
@@ -1144,9 +1156,20 @@ package.targets += [
         // The first run with a Swift has the rewriter to build, which takes
         // longer than all that is asked of the package before it is needed.
         let (toolchain, home) = (self.toolchain, self.home);
+        let start = cfg!(target_os = "linux")
+            && self.launch.tests
+            && self.package.built.is_empty()
+            && !toolchain.rewriter_directory(home).is_dir();
         let (rewriter, asked) = crate::threads::both(
             || toolchain.rewriter(home),
-            || self.describe().and_then(|()| self.ask()),
+            || -> Result<(), String> {
+                self.describe()?;
+                self.ask()?;
+                if start {
+                    self.start_tests()?;
+                }
+                Ok(())
+            },
         );
         asked?;
         let rewriter = rewriter?;
@@ -2148,6 +2171,32 @@ mod tests {
             declares: false,
             of: String::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_early_test_build_never_sets_the_final_number_of_probes() {
+        let mut work = Work::new("early", r#"echo "$@" > arguments; exit 1"#, "");
+        work.launch.options = vec!["--configuration".into(), "release".into()];
+        let mut build = work.build(Package::default());
+        let manifest = build.directory.join("Package.swift");
+        let original = b"let package = Package(name: \"Shop\")\n";
+        write(&manifest, original).unwrap();
+        build.start_tests().unwrap();
+        assert_eq!(
+            fs::read_to_string(work.root.join("arguments")).unwrap(),
+            "build --target SupercovTests --configuration release\n"
+        );
+        let before = fs::read(&manifest).unwrap();
+        let header = build.directory.join(OURS).join("Runtime/sc_config.h");
+        let initial = fs::read(&header).unwrap();
+        build.package.next = 5000;
+        build.furnish().unwrap();
+        let final_header = fs::read_to_string(&header).unwrap();
+        assert_ne!(initial, final_header.as_bytes());
+        assert!(final_header.contains("#define SC_SLOTS 5120\n"));
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(build.bytes("package/Package.swift").unwrap(), original);
     }
 
     /// A package that says nothing of itself has nothing to rewrite or to
