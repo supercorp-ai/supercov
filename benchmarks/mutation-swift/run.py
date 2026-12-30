@@ -354,8 +354,26 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    path = "Sources/Vapor/Utilities/FileIO.swift"
+    SPEC["mutate"] = ["Sources/Vapor/Utilities"]
+    files = lambda: [path]
+    try:
+        supercov(0)
+    finally:
+        if os.path.exists("/tmp/range-observations.jsonl"):
+            shutil.copyfile("/tmp/range-observations.jsonl", os.path.join(OUT, "selection.jsonl"))
+    text = open(os.path.join(SRC,path)).read()
+    assert text.count("offset..<(offset + Int64(byteCount))") == 1
+    for changed in [False, True]:
+        if changed:
+            open(os.path.join(SRC,path),"w").write(text.replace("offset..<(offset + Int64(byteCount))","offset...(offset + Int64(byteCount))"))
+        swift = ["swift","test"]
+        if run(f"compile-{changed}", ["swift","build","--build-tests"]) != 0:
+            raise SystemExit(1)
+        for group, filters in enumerate([["testByteRangeServesExactlyTheRequestedBytes", "testInvalidRangeHeaderDoesNotCrash"],["testByteRangeServesExactlyTheRequestedBytes"], ["testInvalidRangeHeaderDoesNotCrash"]]):
+            for trial in range(10):
+                flags = [value for test in filters for value in ["--filter", test]]
+                run(f"direct-{int(changed)}-{group}-{trial}", swift + ["--skip-build"] + flags, timeout=90)
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))

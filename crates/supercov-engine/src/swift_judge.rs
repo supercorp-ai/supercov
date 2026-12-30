@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -388,6 +388,45 @@ fn run(
         hosts: crate::xcode_judge::settled(&built, crate::xcode_judge::hosts_of(&built.place)),
         built: &built,
     };
+    for item in judged.iter().filter(|item| {
+        item.id
+            .contains("Utilities/FileIO.swift:186:35-186:38:SwapRangeOperator")
+    }) {
+        let mut log = std::fs::File::create("/tmp/range-observations.jsonl").unwrap();
+        let names = |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|&i| trial.tests[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        let involved = trial
+            .tests
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                (t.name.contains("testByteRangeServesExactly")
+                    || t.name.contains("testInvalidRangeHeaderDoesNotCrash"))
+                .then_some(i)
+            })
+            .collect::<Vec<_>>();
+        writeln!(log, "{}", json!({"selected": names(&item.tests), "direct": names(&involved), "outside": item.outside})).unwrap();
+        let mut groups = vec![item.tests.clone(), involved.clone()];
+        groups.extend(involved.iter().map(|&i| vec![i]));
+        for (index, group) in groups.iter().enumerate() {
+            for start in trial.starts_of(group, false) {
+                for round in 0..12 {
+                    let mut settings = [NONE, item.number];
+                    if round % 2 != 0 {
+                        settings.reverse();
+                    }
+                    for setting in settings {
+                        let outcome = trial.one(&start, setting);
+                        writeln!(log, "{}", json!({"round": round, "group": index, "changed": setting == item.number, "outcome": format!("{outcome:?}")})).unwrap();
+                    }
+                }
+            }
+        }
+    }
     let judging = Instant::now();
     let doubts = trial.judge_all(&judged, workers);
     results.line(&json!({
