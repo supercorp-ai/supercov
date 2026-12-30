@@ -1,8 +1,6 @@
 name: Dart and Flutter mutation testing
 
 on:
-  push:
-    branches: [scratch/dart-paired-trial-1230]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +12,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+      - run: python3 benchmarks/mutation-dart/test_report.py
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -45,12 +44,14 @@ jobs:
         with:
           version: "3.50.4"
       - name: Measure both tools
+        shell: bash
         run: |
           export SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov"
           chmod +x "$SUPERCOV_BIN"
           export PATH="$HOME/.pub-cache/bin:$PATH"
           { nproc; grep -m1 'model name' /proc/cpuinfo; flutter --version; dart --version; "$SUPERCOV_BIN" --version; } 2>&1 | tee machine.txt
           python3 benchmarks/mutation-dart/run.py "$PROJECT" "$RUNNER_TEMP/work" out
+          python3 benchmarks/mutation-dart/report.py out | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
