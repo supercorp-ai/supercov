@@ -16,7 +16,7 @@ each is timed (default 3), WORK where the packages go.
 """
 import json, os, re, shutil, signal, statistics, subprocess, sys, time
 
-from verdicts import Source, compare_round, original, verify_tests
+from verdicts import Source, compare_round, original, repeated, snapshot, verify_tests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -308,6 +308,7 @@ def mutants():
     shutil.copytree(SRC, ready, symlinks=True, ignore=lambda _, names: [name for name in names if name.startswith(".build") or name == ".supercov"])
     added, chosen = prepare(ready, refused)
     disputes = {}
+    samples = []
     rounds = SUMMARY["rounds"] = []
     for at in range(ROUNDS):
         if at % 2:
@@ -317,8 +318,10 @@ def mutants():
             report = muter(at, ready, chosen)
             measured = supercov(at)
         result = compare_round(at, report, measured, added, disputes)
+        samples.append(snapshot(report, measured, added))
         rounds.append(result)
         print(json.dumps(result), flush=True)
+    SUMMARY["changed on repeat"] = repeated(samples)
     SUMMARY["mutants seconds"] = {"muter": median("muter-mutants"), "supercov": median("supercov-mutants")}
     SUMMARY["differ"] = by_hand(list(disputes.values()))
 
