@@ -226,3 +226,17 @@ test('one variable test cannot hide a repeatable change to another', (t) => {
   }
   assert.equal(compareSamples(dir, false), 'different');
 });
+
+test('rust-url includes each web-platform test and result outside the libtest totals', () => {
+  const ordinary = 'test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n';
+  const lines = ['<a> ... ✅', '<b> ... ✅ (expected fail)'];
+  for (const project of ['rust-url', 'rust-url-tarpaulin']) {
+    const run = (ours, other = lines) => score(project, 'url/src/parser.rs', samples,
+      logs((name) => ordinary + (name.endsWith('supercov') ? ours : other).join('\n')));
+    assert.equal(run([...lines].reverse()).reason, undefined);
+    for (const cases of [[], [lines[0]], [lines[0], lines[0]], ['<a> ... ❌', lines[1]]]) {
+      assert.match(run(cases).reason, /web-platform/);
+    }
+    assert.match(run([], []).reason, /web-platform/);
+  }
+});
