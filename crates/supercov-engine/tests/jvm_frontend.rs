@@ -705,7 +705,7 @@ fn every_test_records_a_vector_it_produces() {
         "com/supercorp/supercov/Supercov.java",
         &std::fs::read_to_string(runtime)
             .expect("runtime")
-            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 4;"),
+            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 65539;"),
     );
     write(
         &root,
@@ -719,6 +719,7 @@ public class Driver {
             Supercov.enterTest(name);
             // `a && b` with both operands true: one vector, the same each time.
             Supercov.bd(1, 2, 0, Supercov.c(0, 0, true) && Supercov.c(0, 1, true));
+            Supercov.wlt(3, -1.0, 0.0);
             Supercov.exitTest();
         }
         // One test, two evaluations of the same expression. Finish the
@@ -729,6 +730,24 @@ public class Driver {
         other.start();
         other.join();
         Supercov.bd(1, 2, 0, first && Supercov.c(0, 1, true));
+        // Each worker observes a different relation at the same sites.
+        // One lost bit can hide the only value that tells a mutant apart.
+        Thread[] workers = new Thread[4];
+        java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(4);
+        int n = 0;
+        for (double input : new double[] {-1.0, 0.0, 1.0, Double.NaN}) {
+            Thread worker = new Thread(() -> {
+                try {
+                    for (int slot = 3; slot < Supercov.HITS.length; slot++) {
+                        if (slot % 256 == 3) start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                        Supercov.wlt(slot, input, 0.0);
+                    }
+                } catch (Exception e) { throw new AssertionError(e); }
+            });
+            workers[n++] = worker;
+            worker.start();
+        }
+        for (Thread worker : workers) worker.join();
         Supercov.exitTest();
         Supercov.write(args[0]);
     }
@@ -778,6 +797,16 @@ public class Driver {
     let workers = &evidence.tests[3].vectors;
     assert_eq!(workers[0].key, 1, "false && _");
     assert_eq!(workers[1], evidence.tests[0].vectors[0], "true && true");
+    for test in &evidence.tests[..3] {
+        assert!(test.probes.contains(&(3, 1)));
+    }
+    let values = &evidence.tests[3].probes;
+    assert_eq!(values.len(), 65538);
+    for &(slot, bits) in values.iter() {
+        if slot >= 3 {
+            assert_eq!(bits, 15, "missing a worker's comparison at {slot}");
+        }
+    }
     std::fs::remove_dir_all(root).ok();
 }
 
