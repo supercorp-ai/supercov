@@ -1,4 +1,4 @@
-name: Measure Rust test stack reservations
+name: Measure Rust libtest startup
 on: workflow_dispatch
 permissions:
   contents: read
@@ -11,9 +11,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: bytes
-            repo: tokio-rs/bytes
-            ref: v1.7.2
+          - name: indexmap
+            repo: indexmap-rs/indexmap
+            ref: 2.7.0
+          - name: semver
+            repo: dtolnay/semver
+            ref: 1.0.23
           - name: serde-json
             repo: serde-rs/json
             ref: v1.0.128
@@ -28,7 +31,7 @@ jobs:
           run-id: 52832169662
           name: before
           path: ${{ runner.temp }}/bin
-      - name: Repeat with each test process stack setting
+      - name: Repeat with the same worker count supplied to each child
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -49,19 +52,20 @@ jobs:
               return run['testOutcomes']
           reference=read()
           print('control',reference)
-          groups=['plain','plain-16','auto','4','8','cache']
+          threads=str(len(os.sched_getaffinity(0)))
+          groups=['plain','auto','flag','env']
           totals=collections.defaultdict(list)
           errors=[]
           with (out/'trials.jsonl').open('w') as stream:
-              for i in range(8):
-                  order=groups[i%6:]+groups[:i%6]
+              for i in range(20):
+                  order=groups[i%4:]+groups[:i%4]
                   if i%2:order.reverse()
                   for k in order:
                       env=os.environ.copy()
-                      if k in ['4','8','plain-16']:env['RUST_MIN_STACK']=str(1024*1024*(16 if k=='plain-16' else int(k)))
-                      if k=='cache':env['GLIBC_TUNABLES']='glibc.pthread.stack_cache_size=167772160'
+                      if k=='env':env['RUST_TEST_THREADS']=threads
                       covered=not k.startswith('plain')
                       cmd=(['../bin/supercov','--'] if covered else [])+['cargo','test','--tests']
+                      if k=='flag':cmd+=['--','--test-threads='+threads]
                       with (out/f'{i}-{k}.log').open('wb') as log:
                           start=time.monotonic()
                           code=subprocess.call(cmd,env=env,stdout=log,stderr=log)
@@ -78,6 +82,10 @@ jobs:
           print(errors,{k:round(statistics.median(v),4) for k,v in totals.items()})
           assert not errors
           PY
+          if command -v strace > /dev/null; then
+            strace -f -c -o ../results/auto.summary ../bin/supercov -- cargo test --tests > ../results/auto.log 2>&1
+            strace -f -c -o ../results/flag.summary ../bin/supercov -- cargo test --tests -- --test-threads="$(nproc)" > ../results/flag.log 2>&1
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
