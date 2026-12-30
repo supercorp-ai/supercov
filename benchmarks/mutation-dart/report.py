@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 import math
+import re
 from pathlib import Path
 import sys
 
@@ -32,8 +33,16 @@ def replacement(row):
 def matches(reference, candidate):
     if (reference["file"] != candidate["file"]
             or OPERATORS.get(reference["operator"]) != candidate["mutator"]
-            or replacement(reference) != candidate["id"].rsplit(":", 1)[-1]):
+            or reference["original"] != candidate["original"]):
         return False
+    expected = replacement(reference)
+    actual = candidate["id"].rsplit(":", 1)[-1]
+    if expected != actual:
+        # mutant prints small hexadecimal integer replacements in decimal.
+        if (reference["operator"] != "number-literal"
+                or not re.fullmatch(r"0[xX][a-fA-F0-9]{1,8}", actual)
+                or str(int(actual, 16)) != expected):
+            return False
     # mutant points at a binary operator. Supercov names the expression
     # containing it. Demand the same original text and a position inside it.
     start, end = candidate["span"]["start"], candidate["span"]["end"]
@@ -43,7 +52,7 @@ def matches(reference, candidate):
             return False
     elif point != start:
         return False
-    return reference["original"] == candidate["original"]
+    return True
 
 
 def decision(status):
@@ -100,7 +109,10 @@ def read_stage(out, stage, times):
     counts = Counter(pair["verdict"] for pair in compared["pairs"])
     if not counts["agree"] + counts["different"]:
         raise ValueError("no common decisions")
-    other_status = sum(p["verdict"] == "agree" and p["mutant"] != p["supercov"] for p in compared["pairs"])
+    # Keep both raw spellings in the saved pairs.
+    names = {"noCoverage": "no-coverage"}
+    other_status = sum(p["verdict"] == "agree" and names.get(p["mutant"], p["mutant"]) != p["supercov"]
+                       for p in compared["pairs"])
     (out / f"{stage}-comparison.json").write_text(json.dumps(compared, indent=2) + "\n")
     return (f"| {stage} | {a['seconds']:.2f} s | {b['seconds']:.2f} s | {a['seconds']/b['seconds']:.2f}× "
             f"| {len(reference)} | {len(candidate)} | {counts['agree'] - other_status} | {other_status} | {counts['different']} | {counts['undecided']} "
@@ -117,7 +129,7 @@ def report(out):
     lines = [read_stage(out, stage, times) for stage in ("clean", "edit")]
     print(f"### {times[0]['project']} at {times[0]['commit']}\n")
     print("Elapsed time includes each tool’s own mutants and Supercov’s measured test run. Speed is mutant time divided by Supercov time. "
-          "The edit reruns one source file. Kills and timeouts both count as detected. The table separates exact matches from different statuses with the same detection result. Invalid and unviable pairs are undecided. "
+          "The edit reruns one source file. Kills and timeouts both count as detected. The table treats noCoverage and no-coverage as the same status. Other statuses with the same detection result are separate. Invalid and unviable pairs are undecided. "
           "The comparison JSON files include all unmatched changes and each paired verdict.\n")
     print("| Run | mutant | Supercov | Speed | mutant count | Supercov count | Same status | Same result, other status | Differ | Undecided | Unmatched (mutant / Supercov) |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")

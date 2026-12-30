@@ -18,6 +18,13 @@ class ReportTest(unittest.TestCase):
             result = compare([dict(REFERENCE, status=status)], [CANDIDATE])
             self.assertEqual(result["pairs"][0]["verdict"], verdict)
 
+    def test_hex_integer_keeps_its_spelling_in_the_original(self):
+        ref = dict(REFERENCE, column=25, original="0x80", operator="number-literal", description="128 → 129")
+        candidate = dict(CANDIDATE, original="0x80", mutator="NumberLiteral", id="a:0x81")
+        self.assertEqual(len(compare([ref], [candidate])["pairs"]), 1)
+        for changes in [dict(original="128"), dict(id="a:0x82"), dict(id="a:129.0")]:
+            self.assertFalse(compare([ref], [dict(candidate, **changes)])["pairs"])
+
     def test_unrelated_or_ambiguous_pairs_are_unmatched(self):
         for changes in [dict(file="other"), dict(column=42), dict(description="== → !="),
                         dict(operator="logical"), dict(original="a != null")]:
