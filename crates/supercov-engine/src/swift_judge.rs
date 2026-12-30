@@ -639,7 +639,9 @@ impl Trial<'_> {
         // the machine was, are looked at with nothing else running.
         let alone = Mutex::new(Vec::new());
         let killed = Mutex::new(Vec::new());
-        crate::threads::parallel_map_up_to(judged, workers, |mutant| {
+        let parallel = workers.min(8).min(judged.len());
+        eprintln!("[supercov] testing Swift mutations in {parallel} slots");
+        crate::threads::parallel_map_with(judged, parallel, |mutant| {
             if self.results.stopped() {
                 return;
             }
