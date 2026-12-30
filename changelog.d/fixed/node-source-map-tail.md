@@ -1,0 +1,1 @@
+- JavaScript stack traces follow the running Node version when a source map ends with an unmapped column.

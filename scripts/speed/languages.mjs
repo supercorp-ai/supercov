@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
 import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 
@@ -406,8 +406,7 @@ const projects = {
     // projects: those of other runtimes, which need a build.
     native: 'npx vitest --run --project main --coverage.reporter=text',
     repo: 'https://github.com/honojs/hono', ref: 'v4.12.10',
-    // One test of its logger waits a second and reads 999 ms now and then.
-    setup: 'rm src/middleware/logger/index.test.ts && npx --yes bun@1.2.20 install --frozen-lockfile',
+    setup: 'npx --yes bun@1.2.20 install --frozen-lockfile',
     test: 'npx vitest --run --project main --coverage.enabled=false',
   },
   'js-vue': {
@@ -1031,11 +1030,22 @@ if (diagnose) {
     record({ project: name, variant: 'diag-go-x', round: 0, kind: 'diag', seconds });
   }
   if (name.startsWith('ruby-')) {
-    process.env.SUPERCOV_STACKPROF = diag;
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test}`, 'diag-ruby-stackprof', true);
-    delete process.env.SUPERCOV_STACKPROF;
-    record({ project: name, variant: 'diag-stackprof', round: 0, kind: 'diag', seconds });
-    shell(dir, `stackprof --text --limit 60 ${diag}/*.dump > ${diag}/stackprof.txt 2>&1; stackprof --text --limit 60 --method 'Supercov::Runtime#probe_decision' ${diag}/*.dump > ${diag}/stackprof-decision.txt 2>&1 || true`, 'diag-ruby-report', true);
+    // Install outside the checkout and all measured rounds. The suite can
+    // use Bundler without adding the profiler to its own dependencies.
+    const gems = mkdtempSync(join(tmpdir(), 'speed-ruby-'));
+    const hook = join(import.meta.dirname, 'ruby-profile.rb');
+    try {
+      shell(dir, `gem install stackprof --version 0.2.28 --install-dir "${gems}" --no-document`, 'diag-ruby-install');
+      for (const [label, cwd, command] of [['plain', plainDir, project.test], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]]) {
+        const prefix = `ruby-${label}`;
+        const env = `SUPERCOV_PROFILE_GEMS="${gems}" SUPERCOV_PROFILE_OUT="${join(diag, prefix)}" RUBYOPT="-r${hook} $RUBYOPT"`;
+        const { seconds, status } = shell(cwd, `${env} ${command}`, `diag-${prefix}`);
+        assert.ok(globSync(`${prefix}-*.txt`, { cwd: diag }).length, `no Ruby CPU samples from ${label}`);
+        record({ project: name, variant: `diag-${prefix}`, round: 0, kind: 'diag', seconds, status });
+      }
+    } finally {
+      rmSync(gems, { recursive: true, force: true });
+    }
   }
   if (process.env.SPEED_PERF && (name.startsWith('python-') || name.startsWith('ruby-') || name.startsWith('go-') || name.startsWith('rust-'))) {
     // Supercov's own process: where its evidence and publication time goes.

@@ -601,9 +601,27 @@ mod tests {
 
     use super::*;
 
-    /// The deadline and the signal handlers are the process's, and a test that
-    /// starts a deadline kills whatever another test runs meanwhile: each test
-    /// here holds this while it runs.
+    /// A signal or deadline here reaches every registered child in the
+    /// process, even those started by unrelated tests in other modules.
+    /// Run just this test with a registry of its own.
+    fn ran_separately(test: impl Fn()) -> bool {
+        let (_, name) = std::any::type_name_of_val(&test).split_once("::").unwrap();
+        if std::env::args().skip(1).eq(["--exact", name]) {
+            return false;
+        }
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("1 passed;"),
+            "{name}: {result:?}"
+        );
+        true
+    }
+
+    /// The tests that change signal handlers must take turns.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -619,7 +637,9 @@ mod tests {
     fn a_registered_group_is_signalled_whole() {
         use std::io::BufRead;
         use std::os::unix::process::CommandExt;
-        let _serial = serial();
+        if ran_separately(a_registered_group_is_signalled_whole) {
+            return;
+        }
         let mut child = Command::new("sh")
             .args(["-c", "sleep 60 & echo $!; wait"])
             .stdout(Stdio::piped())
@@ -708,7 +728,9 @@ mod tests {
     /// grace runs out, and no other command starts until the next deadline.
     #[test]
     fn a_deadline_kills_what_ignores_it_and_starts_nothing_after() {
-        let _serial = serial();
+        if ran_separately(a_deadline_kills_what_ignores_it_and_starts_nothing_after) {
+            return;
+        }
         let started = Instant::now();
         let mut command = Command::new("sleep");
         process_group(command.arg("30"));
@@ -810,7 +832,9 @@ mod tests {
 
     #[test]
     fn a_registered_child_receives_the_signal_and_a_released_one_does_not() {
-        let _serial = serial();
+        if ran_separately(a_registered_child_receives_the_signal_and_a_released_one_does_not) {
+            return;
+        }
         let _guard = ChildSignalGuard::install();
         let mut tracked = sleeper();
         let mut released = sleeper();

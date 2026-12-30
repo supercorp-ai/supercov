@@ -162,6 +162,19 @@ console.log("maps", process.sourceMapsEnabled);
   assert.deepEqual(stateOf(result), { ours: true, holding: true, needed: false, others: false, files: { "lib.js": false, "shelf.cjs": false } });
 });
 
+test("a final unmapped column has the same source as in this Node version", () => {
+  for (const mappings of ["AAAA,C", "AAAA,C;", "AAAA;C", "AAAA,C,CAAC"]) {
+    const map = { version: 3, sources: ["a.js"], names: [], mappings };
+    const node = new SourceMap(map);
+    const own = new sourceMaps.LineMap(map);
+    for (const [line, column] of [[2, 0], [1, 1], [0, 1], [0, 0]]) {
+      const { originalSource, originalLine, originalColumn } = node.findEntry(line, column);
+      assert.deepEqual(own.findEntry(line, column),
+        originalSource === undefined ? {} : { originalSource, originalLine, originalColumn }, mappings);
+    }
+  }
+});
+
 test("a map that is read line by line says what Node's own says", () => {
   // The same each time: maps of a few lines, with lines that have no place,
   // code of nobody's, names, more than one source, and columns far apart.

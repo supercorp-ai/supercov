@@ -14,14 +14,24 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 function fingerprints(path) {
   const value = normalized(path);
   const byTest = new Map();
+  const include = (identity, record) => {
+    const key = digest(identity);
+    if (!byTest.has(key)) byTest.set(key, []);
+    byTest.get(key).push(digest(record));
+  };
   for (const [file, records] of Object.entries(value.evidence ?? {})) {
-    if (!file.startsWith('results/') || !file.endsWith('/mcdc.json')) continue;
-    for (const record of records) {
-      // The numeric path can depend on which test finished first. Keep
-      // duplicate attempts and compare a test independently of its neighbours.
-      const key = digest([record.testFile, record.test, record.retry]);
-      if (!byTest.has(key)) byTest.set(key, []);
-      byTest.get(key).push(digest(record));
+    if (file.startsWith('server/attempts/') && file.endsWith('.jsonl')) {
+      // The first scope owns the journal, even where individual hits
+      // inherit it. Large journals have a header and a content hash.
+      const first = records[0];
+      const scope = first?.scope ?? first?.header?.scope;
+      if (scope?.testId) include(['journal', scope.testId, scope.retry], [file, records]);
+    } else if (file.endsWith('.mcdc.jsonl') || (file.startsWith('results/') && file.endsWith('/mcdc.json'))) {
+      // Numeric paths and worker names can depend on which test finished
+      // first. Compare duplicate attempts independently of their neighbours.
+      for (const record of records) {
+        include(['result', record.testFile, record.testId ?? record.test, record.retry], record);
+      }
     }
   }
   const tests = Object.fromEntries([...byTest].map(([key, rows]) => [key, digest(rows.sort())]));
