@@ -349,6 +349,7 @@ pub const STRONG_RUNNERS: &[&str] = &[
     // Rust's (`rust_strong`): libtest and nextest tests by name through
     // their binaries, doctests through `cargo test --doc`.
     "rust-libtest",
+    "rust-custom",
     "nextest",
     "rustdoc",
     // Go's: `go_strong.rs` builds each package's test binary once.
@@ -443,6 +444,7 @@ const JVM_RUNNERS: &[&str] = &["junit-platform", "testng", "ant-junit"];
 /// runs: the JavaScript driver runs every other one.
 const OTHER_LANGUAGES_RUNNERS: &[&str] = &[
     "rust-libtest",
+    "rust-custom",
     "nextest",
     "rustdoc",
     "go-test",
@@ -478,7 +480,10 @@ pub fn drives(language: &str, runner: &str) -> bool {
                 && !OTHER_LANGUAGES_RUNNERS.contains(&runner)
                 && !JVM_RUNNERS.contains(&runner)
         }
-        crate::mutant_list::RUST => matches!(runner, "rust-libtest" | "nextest" | "rustdoc"),
+        crate::mutant_list::RUST => matches!(
+            runner,
+            "rust-libtest" | "rust-custom" | "nextest" | "rustdoc"
+        ),
         crate::mutant_list::JVM => JVM_RUNNERS.contains(&runner),
         crate::go_mutants::GO => runner == "go-test",
         crate::csharp_mutants::CSHARP => matches!(runner, "xunit" | "nunit" | "mstest"),
