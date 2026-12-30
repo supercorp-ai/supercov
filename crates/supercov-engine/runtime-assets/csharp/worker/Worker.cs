@@ -313,6 +313,10 @@ static class Own
             }
             catch (BadImageFormatException) { }
         }
+        // A named in-memory database can hold rows of the previous copy's types.
+        // Its service provider is cached in EF Core itself. Reloading just the
+        // provider eventually fails with ManyServiceProvidersCreatedWarning.
+        if (uses.ContainsKey("Microsoft.EntityFrameworkCore.InMemory")) own.Add("Microsoft.EntityFrameworkCore");
         if (everything)
         {
             var shared = uses.Keys.Where(IsXunit).ToHashSet(StringComparer.OrdinalIgnoreCase);
