@@ -23,11 +23,12 @@ export function testCounts(project, log) {
   switch (project.split('-')[0]) {
     case 'jvm': return add(/^JUnit totals: (\d+) (\d+) (\d+) (\d+)$/gm);
     case 'swift': {
-      // XCTest prints each nested suite, then the total. Swift Testing has
-      // its own total, frequently zero even when XCTest ran hundreds.
-      const xctest = [...text.matchAll(/Executed (\d+) tests?, with (\d+) failures?/g)].at(-1);
+      // XCTest prints each nested suite, then one overall total per
+      // bundle. Swift Testing has its own total, frequently zero even
+      // when XCTest ran hundreds.
+      const xctest = add(/^Test Suite 'All tests' (?:passed|failed)[^\n]*\n\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?/gm);
       const swift = add(/Test run with (\d+) tests? (?:in .*? )?passed/g);
-      if (xctest || swift) return [Number(xctest?.[1] ?? 0), Number(xctest?.[2] ?? 0), swift?.[0] ?? 0];
+      if (xctest || swift) return [...(xctest ?? [0, 0, 0]), swift?.[0] ?? 0];
       return undefined;
     }
     case 'rust':
