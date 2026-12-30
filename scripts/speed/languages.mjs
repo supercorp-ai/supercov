@@ -8,9 +8,9 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
-import { median, score } from './coverage-score.mjs';
+import { goResults, junitCounts, median, score } from './coverage-score.mjs';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 
@@ -858,10 +858,28 @@ function asSetUp(variant) {
 const configured = (kind, dir, command) =>
   kind === 'cold' && command ? shell(dir, command, `cold-configure-${basename(dir)}`).seconds : 0;
 
+// Only the reports returned to the project count, never another copy in
+// Supercov's workspace. The runner must have written reports this time.
+function timed(directory, command, label, mayFail) {
+  const check = process.env.SPEED_SCORE && name.startsWith('jvm-');
+  const reports = () => globSync(['{,*/}target/surefire-reports/TEST-*.xml', '*/build/test-results/test/TEST-*.xml'], { cwd: directory })
+    .map((file) => join(directory, file));
+  const latest = (files) => Math.max(...files.map((file) => statSync(file).mtimeMs));
+  const last = check && latest(reports());
+  const run = shell(directory, command, label, mayFail);
+  if (check && run.status === 0) {
+    const files = reports();
+    assert.ok(latest(files) > last, `${label} wrote no fresh JUnit report`);
+    const counts = junitCounts(files.map((file) => readFileSync(file, 'utf8')));
+    appendFileSync(join(output, 'logs', `${label}.log`), `\nJUnit totals: ${counts.join(' ')}\n`);
+  }
+  return run;
+}
+
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const before = configured(kind, plainDir, project.configure);
-    const { seconds, status } = shell(plainDir, project.test, `${kind}-${round}-plain`);
+    const { seconds, status } = timed(plainDir, project.test, `${kind}-${round}-plain`);
     record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
@@ -870,7 +888,7 @@ function measure(variant, round, kind) {
     const file = report.file && join(native, project.nativeReport ?? report.file);
     if (file) rmSync(file, { force: true });
     const before = configured(kind, native, project.nativeConfigure);
-    const { seconds, status, text } = shell(native, project.native, `${kind}-${round}-native`, true);
+    const { seconds, status, text } = timed(native, project.native, `${kind}-${round}-native`, true);
     const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
     assert.match(written, project.covered ?? report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
     record({ project: name, variant, round, kind, seconds: before + seconds, status });
@@ -878,7 +896,7 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = shell(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
+  const { seconds, status } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
@@ -932,6 +950,19 @@ if (project.edit) {
     for (const variant of inTurn(round)) measure(variant, round, 'edited');
   }
   for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
+}
+
+if (process.env.SPEED_SCORE && name.startsWith('go-')) {
+  const outcomes = (directory, command, label) => {
+    const { text } = shell(directory, command.replace('go test', 'go test -json'), `verify-${label}`);
+    return goResults(text);
+  };
+  const expected = outcomes(plainDir, project.test, 'plain');
+  assert.ok(expected.length, 'go test -json reported no test results');
+  assert.deepEqual(outcomes(native, project.native, 'native'), expected, 'native Go tests differ from plain');
+  for (const { label, path, args } of binaries) {
+    assert.deepEqual(outcomes(dirs[label], `${path} ${args} -- ${project.test}`, label), expected, `${label} Go tests differ from plain`);
+  }
 }
 
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.

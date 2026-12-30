@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { kinds, languageOf, score, testCounts } from './coverage-score.mjs';
+import { goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
 const samples = [...kinds, 'second'].flatMap((kind) =>
@@ -59,4 +59,15 @@ test('geometric mean of ratios, one median per runner, no rounding before the ta
   assert.match(output, /Swift \| 2 \| 1.000× \| >1.050× \| 1.000× \| No \| 0\/2 \| 2\/2/);
   assert.match(output, /incomplete cold/);
   assert.match(output, /5260.0 ms/);
+});
+
+test('quiet runs use suite reports or a separate check of the Go tests', () => {
+  const xml = '<testsuite name="X" tests="9" failures="0" errors="0" skipped="2">';
+  assert.deepEqual(junitCounts([xml, xml]), [18, 4, 0, 0]);
+  assert.throws(() => junitCounts(['<testsuite tests="1">']), /missing skipped/);
+  assert.deepEqual(testCounts('jvm-a', 'JUnit totals: 18 4 0 0'), [18, 4, 0, 0]);
+  assert.deepEqual(goPackages('ok  b  1s\n? c [no test files]\nok  a  2s'), ['a', 'b']);
+  const results = goResults('diagnostic\n{"Action":"pass","Package":"a"}\n{"Action":"skip","Package":"a","Test":"TestA"}\n');
+  assert.deepEqual(results, [['a', 'TestA', 'skip']]);
+  assert.match(score('go-a', '', samples, (id) => id.endsWith('native') ? 'ok b' : 'ok a').reason, /Go packages/);
 });
