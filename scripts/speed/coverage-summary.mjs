@@ -18,7 +18,7 @@ export function report(rows) {
     '',
     `Supercov time divided by plain test time. The target is at most ${target}× in each language. Each column uses the geometric mean of the per-case ratios of median times. A case pairs one project and one coverage tool on one runner.`,
     '',
-    '| Language | Cases | First | Repeat | After an edit | Repeat ≤ 1.05× | Faster than tool on repeat | Counts checked |',
+    '| Language | Cases | First | Repeat | After an edit | Repeat ≤ 1.05× | Faster than tool on repeat | Test totals checked in every timed run |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   const languages = [...new Set(valid.map((row) => row.language))].sort();
@@ -29,12 +29,28 @@ export function report(rows) {
     const checks = group.filter((row) => row.countsChecked).length;
     lines.push(`| ${language} | ${group.length} | ${ratios.map(ratio).join(' | ')} | ${ratios[1] <= target ? 'Yes' : 'No'} | ${wins}/${group.length} | ${checks}/${group.length} |`);
   }
+  const go = valid.filter((row) => row.goTestCount);
+  if (go.length) {
+    lines.push('', 'Go checks the packages in every timed round. A separate untimed run compares test and subtest names and outcomes, including skips.', '',
+      go.map((row) => `${row.project} (${row.goTestCount})`).join(', '));
+  }
   if (unverified.length) {
     lines.push('', 'Provisional times included where the runners did not print comparable test totals in every round', '',
       unverified.map((row) => row.project).join(', '));
   }
   if (missing.length) {
     lines.push('', '### Excluded cases', '', ...missing.map(({ project, reason }) => `- ${project} — ${reason}`));
+  }
+  const pairs = missing.filter((row) => row.plainPair);
+  if (pairs.length) {
+    lines.push('', '### Plain tests and Supercov only', '',
+      'The other tool failed. These cases matched test totals in every plain and Supercov run. They stay out of the averages and rankings.', '',
+      '| Case | Plain repeat | Supercov repeat | First | Repeat | After an edit |',
+      '| --- | ---: | ---: | ---: | ---: | ---: |');
+    for (const { project, plainPair: pair } of pairs) {
+      const ratios = kinds.map((kind) => ratio(pair[kind].supercov / pair[kind].plain));
+      lines.push(`| ${project} | ${pair.warm.plain.toFixed(3)} s | ${pair.warm.supercov.toFixed(3)} s | ${ratios.join(' | ')} |`);
+    }
   }
   lines.push('', '### Time above the repeat target', '',
     'The last column shows how much time Supercov needs to save on each repeat to reach 1.05×. The project artifacts contain all rounds and the coverage answers.', '',
