@@ -579,3 +579,73 @@ with tempfile.TemporaryDirectory() as temporary:
     assert probes._text_of(str(path)) == path.read_bytes()
     assert probes._text_of(str(path) + '.none') is None
 `))
+
+test('a generator records each hit for the test that resumed it, including throw and close', { skip }, () => run(fixture + `
+import ast
+from supercov_instrument import _Inserter
+
+class Slot(dict):
+    @property
+    def seen(self):
+        return seen, self.mark, self
+
+def fresh():
+    slot = Slot()
+    slot.mark = object()
+    return slot
+
+def hits():
+    return slot
+
+def instrument(source):
+    tree = ast.parse(source)
+    plan = probes.FileProbes("file.py", {}, 0)
+    plan.statements = {(n.lineno, n.col_offset): n.lineno for n in ast.walk(tree) if isinstance(n, ast.stmt)}
+    _Inserter(plan, {"hits_get": "hits", "value_probe": "value"}, False).visit(tree)
+    return tree
+
+seen = [None] * 100
+slot = fresh()
+source = """def stream():
+    try:
+        for i in [3, 4, 5]:
+            x = i
+            y = x + 1
+            yield y
+            yield from [x]
+            z = y
+    except ValueError:
+        handled = True
+    finally:
+        closed = True
+"""
+tree = instrument(source)
+assert 'hits().seen' in ast.unparse(tree)
+exec(compile(tree, 'file.py', 'exec'))
+for action in ('throw', 'close', 'next'):
+    stream_in_use = stream()
+    slot = fresh()
+    assert next(stream_in_use) == 4 and set(slot) == {2, 3, 4, 5, 6}
+    assert not any(v is slot for v in stream_in_use.gi_frame.f_locals.values())
+    slot = fresh()
+    assert next(stream_in_use) == 3 and set(slot) == {7}
+    slot = fresh()
+    if action == 'next':
+        assert next(stream_in_use) == 5 and set(slot) == {8, 4, 5, 6}
+        stream_in_use.close()
+    if action == 'throw':
+        try:
+            stream_in_use.throw(ValueError)
+        except StopIteration:
+            pass
+        assert set(slot) == {10, 12}
+    if action == 'close':
+        stream_in_use.close()
+        assert set(slot) == {12}
+
+# A yield inside a larger expression cannot be wrapped on its own.
+for expression in ['result = yield y', 'yield (yield y)']:
+    tree = instrument(source.replace('yield y', expression))
+    assert 'hits().seen' not in ast.unparse(tree)
+    compile(tree, 'file.py', 'exec')
+`));

@@ -437,6 +437,8 @@ class _Inserter(ast.NodeTransformer):
     def visit_Expr(self, node: ast.Expr) -> ast.AST:
         if isinstance(node.value, (ast.Yield, ast.YieldFrom)):
             node._scv_suspends = node.value._scv_statement = True
+            # Reserve the block for the finally that refreshes the slot.
+            return self._in_block(self.generic_visit, node)
         return self.generic_visit(node)
 
     def visit_Yield(self, node: ast.AST) -> ast.AST:
@@ -716,7 +718,9 @@ class _Inserter(ast.NodeTransformer):
         # resuming context before running any more of the generator.
         for statements, index in reversed(suspends):
             statement = statements[index]
-            release = ast.Assign(targets=[name(of, ast.Store()) for of in names], value=ast.Constant(value=None))
+            release = ast.Assign(
+                targets=[name(of, ast.Store()) for of in names], value=ast.Constant(value=None)
+            )
             resume = _at(copy.deepcopy(fetch), statement.lineno, statement.col_offset)
             around = ast.Try(body=[statement], handlers=[], orelse=[], finalbody=[resume])
             statements[index:index + 1] = [
