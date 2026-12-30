@@ -1,55 +1,16 @@
-name: Go mutation validation
-
-# Gremlins 0.6.0, with every test per mutant, against `supercov mutants` on
-# public Go modules, the two in turns on one runner (three rounds, the order
-# swapped each time), then every mutant's verdicts joined, each disagreement applied by hand
-# and the suite run as written. See docs/design/go-mutation.md.
-
-on:
-  push:
-    branches: [release/mutation-go]
-    paths:
-      - .github/workflows/mutation-go.yml
-      - benchmarks/mutation-go/**
-  workflow_dispatch:
-
+name: Replay the UUID clock check alone and with the package
+on: workflow_dispatch
 permissions:
   contents: read
-
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
         with:
-          name: supercov-bin
-          path: target/release/supercov
-
-  run:
-    needs: build
-    name: ${{ matrix.project }} ${{ matrix.tool }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [go-humanize, btree, golang-lru, uuid, cast]
-        tool: [both, probes]
-    steps:
-      - uses: actions/checkout@v6
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: stable
@@ -57,61 +18,60 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
+          run-id: 52817898290
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bin
-      - name: Module
-        run: bash benchmarks/mutation-go/corpus.sh clone ${{ matrix.project }} "$RUNNER_TEMP/module"
-      - name: Run
-        run: bash benchmarks/mutation-go/corpus.sh ${{ matrix.tool }} "$RUNNER_TEMP/module" "$RUNNER_TEMP/out" "$RUNNER_TEMP/bin/supercov" 3
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: ${{ matrix.project }}-${{ matrix.tool }}
-          path: ${{ runner.temp }}/out
-
-  compare:
-    needs: run
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/setup-go@v6
-        with:
-          go-version: stable
-          cache: false
-      - uses: actions/download-artifact@v4
-        with:
-          path: ${{ runner.temp }}/results
-      - run: node --test benchmarks/mutation-go/rounds.test.mjs
-      - name: Join
-        shell: bash
+      - name: Replay
         run: |
           set -euo pipefail
-          for project in go-humanize btree golang-lru uuid cast; do
-            bash benchmarks/mutation-go/corpus.sh clone $project "$RUNNER_TEMP/m/$project"
-            echo "== $project"
-            pair="$RUNNER_TEMP/results/$project-both"
-            cat "$pair"/*/times.txt
-            node benchmarks/mutation-go/rounds.mjs "$RUNNER_TEMP/m/$project" "$pair/rounds" 3 > "$RUNNER_TEMP/compare-$project.json"
-            jq '{rounds: [.rounds[] | {round, matched, counts, disagreements}], changed}' "$RUNNER_TEMP/compare-$project.json" | tee "$RUNNER_TEMP/compare-$project.txt"
-            node benchmarks/mutation-go/by-hand.mjs "$RUNNER_TEMP/m/$project" "$RUNNER_TEMP/compare-$project.json" 10 | tee "$RUNNER_TEMP/compare-$project-by-hand.jsonl"
+          bash benchmarks/mutation-go/corpus.sh clone uuid "$RUNNER_TEMP/unchanged"
+          cd "$RUNNER_TEMP"
+          mkdir out
+          go version | tee out/machine
+          grep -m1 'model name' /proc/cpuinfo >> out/machine
+          chmod +x bin/supercov
+          cp -R unchanged edited
+          sed -i 's/if now <= lastV7time/if now < lastV7time/' edited/version7.go
+          grep -F 'if now < lastV7time' edited/version7.go
+          for variant in unchanged edited; do
+            (cd "$variant" && go test -c -o "$RUNNER_TEMP/$variant.test")
           done
-      - name: Flakes of the suites as written, four at a time
-        run: |
-          for project in go-humanize btree golang-lru uuid cast; do
-            for round in $(seq 1 8); do
-              for worker in 1 2 3 4; do
-                (cd "$RUNNER_TEMP/m/$project" && go test -count=1 ./... 2>&1 | grep -E -- "--- FAIL" ) &
+          for group in full both live fixed; do
+            case "$group" in
+              full) filter='.' ;;
+              both) filter='^TestVersion7Monotonicity' ;;
+              live) filter='^TestVersion7Monotonicity$' ;;
+              fixed) filter='^TestVersion7MonotonicityStrict$' ;;
+            esac
+            for i in {1..30}; do
+              for variant in unchanged edited; do
+                log="out/$variant-$group-$i.log"
+                code=0
+                (cd "$variant" && timeout 15 "../$variant.test" -test.v -test.run "$filter") > "$log" 2>&1 || code=$?
+                if [ "$code" != 0 ]; then
+                  test "$variant" = edited
+                  grep -q '^--- FAIL: Test' "$log"
+                fi
+                grep -q '^=== RUN' "$log"
+                echo "$variant $group $i $code $(grep '^--- FAIL' "$log" | cut -d' ' -f3 | xargs)" >> out/plain.txt
               done
-              wait
-            done > "$RUNNER_TEMP/compare-$project-flakes.txt" || true
-            echo "$project: $(sort "$RUNNER_TEMP/compare-$project-flakes.txt" | uniq -c | sed 's/ (.*//' | tr '\n' ';') of 32 runs"
+            done
           done
+          edit='version7.go:97:9-97:11:EqualityOperator:<'
+          cd unchanged
+          for group in full fixed; do
+            flags=()
+            if [ "$group" = fixed ]; then flags=(-run '^TestVersion7MonotonicityStrict$'); fi
+            for i in {1..8}; do
+              ../bin/supercov mutants --mutant "$edit" -- go test "${flags[@]}" ./... > "../out/$group-$i.log" 2>&1
+              ../bin/supercov runs latest mutants --format jsonl --output "../out/$group-$i.jsonl"
+              jq -ec --arg id "$edit" --arg group "$group" 'select(.id==$id)|[$group,.strong.status,.strong.killedBy,.strong.tests]' "../out/$group-$i.jsonl" >> ../out/answers.jsonl
+            done
+          done
+          awk '{$3=""; print}' ../out/plain.txt | sort | uniq -c
+          sort ../out/answers.jsonl | uniq -c
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: comparison
-          path: ${{ runner.temp }}/compare-*
+          name: uuid-control
+          path: ${{ runner.temp }}/out
