@@ -871,12 +871,14 @@ function timed(directory, command, label, mayFail) {
   const check = process.env.SPEED_SCORE && name.startsWith('jvm-');
   const reports = () => globSync(['{,*/}target/surefire-reports/TEST-*.xml', '*/build/test-results/test/TEST-*.xml'], { cwd: directory })
     .map((file) => join(directory, file));
-  const latest = (files) => Math.max(...files.map((file) => statSync(file).mtimeMs));
-  const last = check && latest(reports());
+  const last = check && new Map(reports().map((file) => [file, statSync(file).mtimeMs]));
   const run = shell(directory, command, label, mayFail);
   if (check && run.status === 0) {
     const files = reports();
-    assert.ok(latest(files) > last, `${label} wrote no fresh JUnit report`);
+    assert.ok(files.length, `${label} wrote no JUnit reports`);
+    for (const file of files) {
+      assert.ok(!last.has(file) || statSync(file).mtimeMs > last.get(file), `${label} left a stale report at ${file}`);
+    }
     const counts = junitCounts(files.map((file) => readFileSync(file, 'utf8')));
     appendFileSync(join(output, 'logs', `${label}.log`), `\nJUnit totals: ${counts.join(' ')}\n`);
   }
