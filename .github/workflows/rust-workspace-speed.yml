@@ -113,10 +113,10 @@ jobs:
           import { readFileSync } from 'node:fs';
           const samples = readFileSync(process.env.SPEED_OUTPUT + '/samples.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
           let reference;
-          for (const { variant, status, run, kind } of samples) {
+          for (const { variant, status, run, kind, checkout } of samples) {
             assert.equal(status, 0);
             if (variant === 'plain') continue;
-            const path = process.env.RUNNER_TEMP + '/project-' + variant + '/.supercov/runs/' + run + '/test-executions.json';
+            const path = process.env.RUNNER_TEMP + '/' + checkout + '/.supercov/runs/' + run + '/test-executions.json';
             const { tests } = JSON.parse(readFileSync(path));
             const cases = tests.map(t => [t.test.file, t.test.name, t.passed, !!t.skipped, t.attribution]);
             assert.ok(cases.length > 0);
