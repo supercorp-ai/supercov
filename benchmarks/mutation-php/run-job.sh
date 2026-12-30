@@ -78,7 +78,7 @@ seconds() {
   from=$(date +%s.%N)
   timeout 6300 bash -c '"$@"' _ "${@:5}" > "$log" 2>&1 || status=$?
   to=$(date +%s.%N)
-  jq -nc --arg tool "$tool" --argjson round "$round" --arg step "$step" --argjson exit "$status" \
+  jq -nc --arg tool "$tool" --arg round "$round" --arg step "$step" --argjson exit "$status" \
     --argjson seconds "$(echo "$to - $from" | bc)" '$ARGS.named' | tee -a "$out/times.jsonl"
 }
 
