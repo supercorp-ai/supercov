@@ -88,12 +88,23 @@ export function goPackages(text) {
   return [...text.matchAll(/^ok\s+(\S+)/gm)].map((match) => match[1]).sort();
 }
 
+// Testify formats Go values into subtest names. Preserve types, pointer
+// equality within the name, and the two identical time.Now() arguments.
+function goTestName(pkg, name) {
+  if (pkg !== 'github.com/stretchr/testify/assert') return name;
+  const seen = new Map();
+  return name.replace(/(\((?:\*[\w.]+|func\(\)(?:_[\w.]+)?)\))\((0x[\da-f]+)\)/g, (_, type, address) => {
+    if (!seen.has(address)) seen.set(address, seen.size);
+    return `${type}(@${seen.get(address)})`;
+  }).replace(/^(TestObjectsAreEqualValues\/ObjectsAreEqualValues\()(time\.Date\([^)]+,_time\.Local\)),_\2\)$/, '$1now,_now)');
+}
+
 export function goResults(text) {
   const results = [];
   for (const line of text.split('\n')) {
     if (!line.startsWith('{')) continue;
     const { Test, Package, Action } = JSON.parse(line);
-    if (Test && ['pass', 'fail', 'skip'].includes(Action)) results.push([Package, Test, Action]);
+    if (Test && ['pass', 'fail', 'skip'].includes(Action)) results.push([Package, goTestName(Package, Test), Action]);
   }
   return results.sort();
 }

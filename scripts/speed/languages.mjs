@@ -952,12 +952,14 @@ if (project.edit) {
   for (const [dir, text] of originals) writeFileSync(join(dir, file), text);
 }
 
+let goTestCount;
 if (process.env.SPEED_SCORE && name.startsWith('go-')) {
   const outcomes = (directory, command, label) => {
     const { text } = shell(directory, command.replace('go test', 'go test -json'), `verify-${label}`);
     return goResults(text);
   };
   const expected = outcomes(plainDir, project.test, 'plain');
+  goTestCount = expected.length;
   assert.ok(expected.length, 'go test -json reported no test results');
   assert.deepEqual(outcomes(native, project.native, 'native'), expected, 'native Go tests differ from plain');
   for (const { label, path, args } of binaries) {
@@ -1062,6 +1064,7 @@ if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMM
 if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
+  if (goTestCount) row.goTestCount = goTestCount;
   writeFileSync(process.env.SPEED_SCORE, JSON.stringify(row));
   assert.ok(!row.reason, row.reason);
 }

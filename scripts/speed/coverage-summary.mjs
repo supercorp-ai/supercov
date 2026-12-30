@@ -29,6 +29,11 @@ export function report(rows) {
     const checks = group.filter((row) => row.countsChecked).length;
     lines.push(`| ${language} | ${group.length} | ${ratios.map(ratio).join(' | ')} | ${ratios[1] <= target ? 'Yes' : 'No'} | ${wins}/${group.length} | ${checks}/${group.length} |`);
   }
+  const go = valid.filter((row) => row.goTestCount);
+  if (go.length) {
+    lines.push('', 'Go checks the packages in every timed round. A separate untimed run compares test and subtest names and outcomes, including skips.', '',
+      go.map((row) => `${row.project} (${row.goTestCount})`).join(', '));
+  }
   if (unverified.length) {
     lines.push('', 'Provisional times included where the runners did not print comparable test totals in every round', '',
       unverified.map((row) => row.project).join(', '));
