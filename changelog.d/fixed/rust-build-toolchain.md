@@ -1,0 +1,1 @@
+- When a Rust toolchain selected with `cargo +stable test` or another selector changes, Supercov now rebuilds its recorder with the new compiler.

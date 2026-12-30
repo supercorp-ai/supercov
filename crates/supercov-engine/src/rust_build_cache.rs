@@ -79,11 +79,27 @@ fn tool_version(program: &str, arguments: &[&str]) -> Option<String> {
 /// the first of its programs starts, and two that do so at once fail each
 /// other ("could not rename 'downloaded' file", 12 times of 12): the run
 /// ended there, and the next one worked.
-fn tools(ask: impl Fn(&str, &[&str]) -> Option<String> + Sync) -> (String, String) {
-    let rustc = || ask("rustc", &["-vV"]);
+fn tools(
+    root: &Path,
+    command: &[String],
+    ask: impl Fn(&str, &[&str]) -> Option<String> + Sync,
+) -> (String, String) {
+    // A name like +stable can select a different compiler on the next
+    // run without changing either the command or the default toolchain.
+    // Ask both proxies about the selection Cargo will actually use.
+    let invocation = crate::rust_test_runner::cargo_invocation(root, command).ok();
+    let selector = invocation
+        .as_ref()
+        .and_then(|cargo| cargo.arguments.first())
+        .filter(|argument| argument.starts_with('+'));
+    let version = |program: &str, flag: &str| match selector {
+        Some(selector) => ask(program, &[selector, flag]),
+        None => ask(program, &[flag]),
+    };
+    let rustc = || version("rustc", "-vV");
     // Its version and commit: `-Vv` asks the system for its name as well,
     // with programs of its own.
-    let cargo = || ask("cargo", &["-V"]);
+    let cargo = || version("cargo", "-V");
     let (first, second) = crate::threads::both(rustc, cargo);
     let answered = |answer: Option<String>, again: &dyn Fn() -> Option<String>| {
         answer.or_else(again).unwrap_or("unavailable".into())
@@ -92,8 +108,8 @@ fn tools(ask: impl Fn(&str, &[&str]) -> Option<String> + Sync) -> (String, Strin
 }
 
 /// What the compiler and Cargo say they are.
-pub(crate) fn tool_versions() -> (String, String) {
-    tools(tool_version)
+pub(crate) fn tool_versions(root: &Path, command: &[String]) -> (String, String) {
+    tools(root, command, tool_version)
 }
 
 /// What a run's build is known by.
@@ -701,7 +717,8 @@ mod tests {
             (&[], ("rustc!", "cargo!")),
         ] {
             let left = Mutex::new(failing.to_vec());
-            let (rustc, cargo) = tools(|program, _| {
+            let command = ["cargo".to_owned(), "test".to_owned()];
+            let (rustc, cargo) = tools(Path::new("."), &command, |program, _| {
                 let mut left = left.lock().unwrap();
                 let fails = left.iter().position(|failing| *failing == program);
                 match fails {
@@ -713,6 +730,26 @@ mod tests {
                 }
             });
             assert_eq!((&*rustc, &*cargo), wanted, "{failing:?}");
+        }
+    }
+
+    #[test]
+    fn version_checks_follow_the_toolchain_and_ignore_filters() {
+        for (command, prefix) in [
+            ("cargo +stable test", "+stable "),
+            ("cargo +nightly nextest run", "+nightly "),
+            ("cargo test +stable", ""),
+            ("cargo test -- --exact +nightly", ""),
+        ] {
+            let words = command
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let (rustc, cargo) = tools(Path::new("."), &words, |program, arguments| {
+                Some(format!("{program} {}", arguments.join(" ")))
+            });
+            assert_eq!(rustc, format!("rustc {prefix}-vV"));
+            assert_eq!(cargo, format!("cargo {prefix}-V"));
         }
     }
 
