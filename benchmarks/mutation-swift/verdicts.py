@@ -148,3 +148,40 @@ def verify_tests(rows):
         checked = row["label"].startswith("supercov-mutants-") or re.fullmatch(r"hand-[0-9]+-test-[0-9]+", row["label"])
         if checked and row["code"] == 0 and totals(row) != plain:
             raise ValueError(f'{row["label"]} reported {totals(row)} tests, expected {plain}')
+
+
+def snapshot(report, rows, added):
+    """Keep the original verdicts, including edits that only one tool made."""
+    muter, supercov = {}, {}
+    for name, file in report["files"].items():
+        for change in file["mutants"]:
+            if change["status"] == "Ignored":
+                continue
+            begin, end = (change["location"][part] for part in ("start", "end"))
+            inserted = added.get(name, [])
+            span = (original(inserted, begin["line"]), begin["column"], original(inserted, end["line"]), end["column"])
+            muter[(name, *span, change["mutatorName"], change["replacement"])] = change["status"]
+    for row in rows:
+        status = (row.get("strong") or {}).get("status")
+        if not status:
+            raise ValueError(f'missing Supercov verdict for {row["id"]}')
+        supercov[row["id"]] = status
+    return {"muter": muter, "supercov": supercov}
+
+
+def repeated(samples):
+    """A median needs the same work in every round. A verdict can still vary."""
+    changed = {}
+    for tool in ("muter", "supercov"):
+        runs = [sample[tool] for sample in samples]
+        for at, run in enumerate(runs[1:], 1):
+            delta = run.keys() ^ runs[0].keys()
+            if delta:
+                raise ValueError(f"{tool} edits changed in round {at}: {min(delta)}")
+        changes = []
+        for key in sorted(runs[0]):
+            statuses = [run[key] for run in runs]
+            if len(set(statuses)) > 1:
+                changes.append({"edit": key, "verdicts": statuses})
+        changed[tool] = changes
+    return changed
