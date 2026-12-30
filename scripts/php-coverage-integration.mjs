@@ -322,7 +322,7 @@ try {
   const loads = supercov(project, ['runs', 'latest', 'mutants', 'test']);
   assert.equal(loads.status, 0, loads.stderr);
   const { mutants: loading } = query(project, ['mutants', '--limit', '100']);
-  const hidden = loading.filter(({ id }) => /^src\/Loads\.php:18:.*:PublicVisibility:/u.test(id));
+  const hidden = loading.filter(({ mutator, original }) => mutator === 'PublicVisibility' && original.endsWith(' twice'));
   assert.deepEqual(hidden.map(({ strong }) => strong?.status), ['killed'], JSON.stringify(loading));
   rmSync(resolve(project, 'src/Loads.php'));
   rmSync(resolve(project, 'tests/unit/LoadsTest.php'));
