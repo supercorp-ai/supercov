@@ -1,6 +1,6 @@
 import unittest
 
-from verdicts import Source, compare_round
+from verdicts import Source, compare_round, verify_tests
 
 
 class SwiftVerdicts(unittest.TestCase):
@@ -79,3 +79,12 @@ class SwiftVerdicts(unittest.TestCase):
         self.assertEqual(source.column(1, 6), 8)
         with self.assertRaises(ValueError):
             source.column(1, 90)
+
+    def test_compare_plain_xctest_and_swift_testing_totals_separately(self):
+        plain = dict(label="hand-plain", code=0, xctest=2, testing=3)
+        timed = dict(plain, label="supercov-mutants-1")
+        verify_tests([dict(timed, code=1, testing=1), timed, plain])
+        with self.assertRaisesRegex(ValueError, "expected"):
+            verify_tests([dict(timed, testing=2, xctest=3), plain])
+        with self.assertRaisesRegex(ValueError, "no test totals"):
+            verify_tests([timed, dict(label="hand-plain", code=0)])

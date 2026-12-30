@@ -16,7 +16,7 @@ each is timed (default 3), WORK where the packages go.
 """
 import json, os, re, shutil, signal, statistics, subprocess, sys, time
 
-from verdicts import Source, compare_round, original
+from verdicts import Source, compare_round, original, verify_tests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -274,6 +274,7 @@ def by_hand(differ):
     test = ["swift", "test", *scratch, *TESTS]
     if run("hand-plain", test) != 0:
         raise SystemExit("swift test failed before applying any changes")
+    verify_tests(ROWS)
     limit = max(120.0, 5 * ROWS[-1]["seconds"])
     for number, one in enumerate(differ):
         row, path = one.pop("row"), os.path.join(SRC, one["at"][0])

@@ -133,3 +133,16 @@ def compare_round(at, report, rows, added, disputes):
         "supercov verdicts": dict(collections.Counter((row.get("strong") or {}).get("status") for row in rows)),
         "joined": joined,
     }
+
+
+def verify_tests(rows):
+    """The successful Supercov runs must include the same tests as the plain replay."""
+    def totals(row):
+        return row.get("xctest", 0), row.get("testing", 0)
+
+    plain, = [totals(row) for row in rows if row["label"] == "hand-plain" and row["code"] == 0]
+    if not any(plain):
+        raise ValueError("plain Swift run reported no test totals")
+    for row in rows:
+        if row["label"].startswith("supercov-mutants-") and row["code"] == 0 and totals(row) != plain:
+            raise ValueError(f'{row["label"]} reported {totals(row)} tests, expected {plain}')
