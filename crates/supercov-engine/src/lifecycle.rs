@@ -1032,11 +1032,14 @@ pub(crate) fn archive_entries(
     inputs: crate::source_manifest::InputManifest,
     archive_path: &Path,
 ) -> Result<(crate::evidence_archive::EvidenceArchiveMetadata, Archived), String> {
+    let lap_at = std::time::Instant::now();
     let entries = crate::source_capture::append_manifest(entries, &inputs);
     let entries = crate::evidence_archive::canonicalize_entries(entries)
         .map_err(|error| error.to_string())?;
+    eprintln!("LAP2 a1-canonical {:?}", lap_at.elapsed());
     let statement_exclusions = crate::source_manifest::archived_statement_exclusions(&entries);
-    let raw = crate::evidence_archive::write_canonical_archive(&entries, archive_path);
+    let raw = { let lap_at = std::time::Instant::now(); let lap_value = { crate::evidence_archive::write_canonical_archive(&entries, archive_path) }; eprintln!("LAP2 a2-write {:?}", lap_at.elapsed()); lap_value };
+    if let Ok(raw) = &raw { eprintln!("LAP2 a3-size-MB {:.3}ms", raw.compressed_bytes as f64 / 1e6); eprintln!("LAP2 a4-raw-MB {:.3}ms", raw.uncompressed_bytes as f64 / 1e6); }
     crate::threads::background(move || drop(entries));
     let raw = raw.map_err(|error| error.to_string())?;
     let archived = Archived {
@@ -1098,7 +1101,7 @@ impl Archived {
         }
         published?;
         // fault-site: lifecycle.publish-run-with-fault.sync-runs
-        sync_directory(&runs)?;
+        { let lap_at = std::time::Instant::now(); let lap_value = { sync_directory(&runs) }; eprintln!("LAP2 c1-sync-runs {:?}", lap_at.elapsed()); lap_value }?;
         Ok(destination)
     }
 
@@ -1120,7 +1123,7 @@ impl Archived {
         let evidence_copy = staging.join("evidence.raw.gz");
         // Closed as this returns: Windows moves no directory that holds an
         // open file.
-        let (copy_file, copied) = copy_unsynced(evidence_source, &evidence_copy)?;
+        let (copy_file, copied) = { let lap_at = std::time::Instant::now(); let lap_value = { copy_unsynced(evidence_source, &evidence_copy)? }; eprintln!("LAP2 b1-copy {:?}", lap_at.elapsed()); lap_value };
         let expected = metadata.raw_evidence.compressed_bytes;
         if copied != expected {
             return Err(LifecycleError::EvidenceLength {
@@ -1137,19 +1140,19 @@ impl Archived {
             || {
                 crate::threads::both(
                     // fault-site: lifecycle.publish-run-with-fault.sync-copy
-                    || fs::sync_all(&copy_file),
+                    || { let lap_at = std::time::Instant::now(); let lap_value = { fs::sync_all(&copy_file) }; eprintln!("LAP2 b2-sync-copy {:?}", lap_at.elapsed()); lap_value },
                     || {
                         crate::fault::or(
                             "published-copy-differs",
                             || Ok([0; 32]),
-                            || file_sha256(&evidence_copy),
+                            || { let lap_at = std::time::Instant::now(); let lap_value = { file_sha256(&evidence_copy) }; eprintln!("LAP2 b3-hash {:?}", lap_at.elapsed()); lap_value },
                         )
                     },
                 )
             },
             || {
                 crate::threads::both(
-                    || write_run_record(root, metadata, staging),
+                    || { let lap_at = std::time::Instant::now(); let lap_value = { write_run_record(root, metadata, staging) }; eprintln!("LAP2 b4-record {:?}", lap_at.elapsed()); lap_value },
                     || {
                         inputs
                             .map(|manifest| {
@@ -1187,7 +1190,7 @@ impl Archived {
             fs::rename(&parts, &kept).map_err(|source| io_error(&kept, source))?;
         }
         // fault-site: lifecycle.publish-run-with-fault.sync-staging
-        sync_directory(staging)
+        { let lap_at = std::time::Instant::now(); let lap_value = { sync_directory(staging) }; eprintln!("LAP2 b6-sync-staging {:?}", lap_at.elapsed()); lap_value }
     }
 }
 
@@ -1234,7 +1237,7 @@ fn write_run_record(
             // fault-site: lifecycle.publish-metadata.write
             fs::write_all(&mut file, &json)?;
             // fault-site: lifecycle.publish-metadata.sync
-            fs::sync_all(&file)
+            { let lap_at = std::time::Instant::now(); let lap_value = { fs::sync_all(&file) }; eprintln!("LAP2 b5-sync-record {:?}", lap_at.elapsed()); lap_value }
         })
         .map_err(|source| io_error(&path, source))
 }
@@ -1363,6 +1366,10 @@ fn published_run(root: &Path, id: &str) -> bool {
 #[track_caller]
 pub fn finalize_published_run(root: &Path, id: &str) -> Result<bool, LifecycleError> {
     checked_id(id)?;
+    let lap_at = std::time::Instant::now();
+    struct Said(std::time::Instant);
+    impl Drop for Said { fn drop(&mut self) { eprintln!("LAP2 d1-finalize {:?}", self.0.elapsed()); } }
+    let _said = Said(lap_at);
     if !published_run(root, id) {
         return Ok(false);
     }

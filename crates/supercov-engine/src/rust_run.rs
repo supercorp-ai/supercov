@@ -836,7 +836,7 @@ fn run_direct_rust_timed(
         let run_directory = archived
             .publish(&root, &metadata, &archive_path)
             .map_err(|error| error.to_string())?;
-        crate::source_manifest::write_test_times(&run_directory, &run.request.raw_results);
+        { let lap_at = std::time::Instant::now(); let lap_value = { crate::source_manifest::write_test_times(&run_directory, &run.request.raw_results) }; eprintln!("LAP2 c2-times {:?}", lap_at.elapsed()); lap_value };
         // fault-site: rust-run.finalize
         finalize_published_run(&root, &request.run_id).map_err(|error| error.to_string())?;
         Ok(RustRunOutcome::Run(Box::new(DirectRustRunResult {

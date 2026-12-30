@@ -4417,6 +4417,10 @@ fn finish_trash_sweep(root: &Path) {
         || TRASH_PATIENCE_AT_END,
     );
     let deadline = Instant::now() + patience;
+    let lap_at = Instant::now();
+    struct Said(Instant);
+    impl Drop for Said { fn drop(&mut self) { eprintln!("LAP2 e1-empty-trash {:?}", self.0.elapsed()); } }
+    let _said = Said(lap_at);
     supercov_engine::lifecycle::finish_background_sweep(patience);
     let start = START_SWEEP
         .lock()
