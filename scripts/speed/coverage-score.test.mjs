@@ -89,3 +89,12 @@ test('Testify names retain pointer aliasing, arguments, outcomes and duplicates'
   const line = JSON.stringify({ Package: 'p', Test: 'TestA', Action: 'pass' });
   assert.equal(goResults(line + '\n' + line).length, 2);
 });
+
+test('checking individual Go results separately does not imply totals in timed logs', () => {
+  const go = score('go-a', '', samples, () => 'ok a');
+  const output = report([{ ...go, goTestCount: 7 }]);
+  assert.match(output, /Test totals checked in every timed run/);
+  assert.match(output, /Go \| 1 .* \| 0\/1 \|/);
+  assert.match(output, /go-a \(7\)/);
+  assert.match(output, /Provisional times/);
+});

@@ -18,7 +18,7 @@ export function report(rows) {
     '',
     `Supercov time divided by plain test time. The target is at most ${target}× in each language. Each column uses the geometric mean of the per-case ratios of median times. A case pairs one project and one coverage tool on one runner.`,
     '',
-    '| Language | Cases | First | Repeat | After an edit | Repeat ≤ 1.05× | Faster than tool on repeat | Counts checked |',
+    '| Language | Cases | First | Repeat | After an edit | Repeat ≤ 1.05× | Faster than tool on repeat | Test totals checked in every timed run |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   const languages = [...new Set(valid.map((row) => row.language))].sort();
