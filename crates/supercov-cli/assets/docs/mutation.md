@@ -1615,7 +1615,8 @@ on 27 December originally compared Muter's first run with Supercov's warm-up.
 The table now compares the timed runs in pairs and uses the
 [30 December rerun of swift-log](https://github.com/supercorp-ai/supercov/actions/runs/52774865412).
 A timeout counts as killed.
-Joined counts only changes the tools have in common. A run that crashed
+For each shared change we checked that the two edits produced identical
+source, including spaces in strings and line breaks. A run that crashed
 before producing verdicts was repeated and excluded from the times.
 
 In swift-argument-parser the tools disagreed twice on the same change,

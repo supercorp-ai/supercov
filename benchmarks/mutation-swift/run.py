@@ -16,7 +16,7 @@ each is timed (default 3), WORK where the packages go.
 """
 import json, os, re, shutil, signal, statistics, subprocess, sys, time
 
-from verdicts import compare_round, original
+from verdicts import Source, compare_round, original
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -148,7 +148,8 @@ def supercov(at):
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
     found = [json.loads(line) for line in open(rows)]
-    return [row for row in found if row.get("file") in set(files())]
+    wanted = set(files())
+    return [row for row in found if row.get("file") in wanted]
 
 
 def commented(copy, pristine, wanted):
@@ -277,8 +278,9 @@ def by_hand(differ):
     for number, one in enumerate(differ):
         row, path = one.pop("row"), os.path.join(SRC, one["at"][0])
         source = open(path, "rb").read()
-        starts = [0] + [at + 1 for at, letter in enumerate(source) if letter == 10]
-        begin, end = (starts[line - 1] + column - 1 for line, column in (row["span"]["start"], row["span"]["end"]))
+        begin, end = Source(source).span(row["span"])
+        if source[begin:end].decode() != row["original"]:
+            raise ValueError(f'source differs from the report for {row["id"]}')
         one |= {"original": row["original"], "replacement": row["replacement"], "by hand": []}
         try:
             open(path, "wb").write(source[:begin] + row["replacement"].encode() + source[end:])
