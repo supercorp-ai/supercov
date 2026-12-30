@@ -4100,6 +4100,7 @@ end
             ("unless c\n return 1\nelse\n 2\nend", true),
             ("unless c\n return 1\nend", true),
             ("return 1 unless c", true),
+            ("return unless c", false),
             ("unless c\nelse\n return 1\nend", false),
             ("unless c\n return 1\nelse\nend", false),
             (

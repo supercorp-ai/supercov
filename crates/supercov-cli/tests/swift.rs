@@ -1475,6 +1475,59 @@ import Testing
     assert!(!mutants.contains("ShopTests/test"), "{mutants}");
 }
 
+/// The selection fails every time with the edit. The first failures are
+/// intermittent, and the same test fails in the control. A second test
+/// still proves the edit wrong by itself.
+#[test]
+fn a_swift_test_can_catch_an_edit_beside_an_unreliable_test() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-beside",
+        &[
+            (
+                "Package.swift",
+                "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n",
+            ),
+            (
+                "Sources/Shop/Price.swift",
+                "public func one(_ n: Int) -> Bool {\n    n == 1\n}\n",
+            ),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+final class ShopTests: XCTestCase {
+    func testA() throws {
+        _ = one(1)
+        let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
+        let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try (tries + "x").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertFalse([2, 5, 10].contains(tries.count))
+    }
+    func testB() {
+        XCTAssertTrue(one(1))
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let scratch = Project::empty("swift-beside-count");
+    let tries = scratch.root.join("tries");
+    let env = [("TRIES", tries.to_str().unwrap())];
+    project
+        .supercov_with(&["--", "swift", "test"], &env)
+        .succeeds();
+    let pass = project.supercov_with(&["runs", "latest", "mutants", "test"], &env);
+    pass.succeeds();
+    assert_eq!(fared(&project), ["2 RelationalOperatorReplacement: killed"]);
+    // The test fails twice in the selection and passes on both single
+    // retries, then passes in three selections and fails in their control.
+    assert_eq!(std::fs::read_to_string(tries).unwrap().len(), 11);
+}
+
 /// Tests that are late without a mutant too, with nothing beside them, say
 /// nothing of it; those that are late with it alone do.
 #[test]
