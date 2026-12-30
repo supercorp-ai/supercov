@@ -24,7 +24,7 @@ public class PriceTests
     static readonly Guid Owner = Guid.NewGuid();
 
     [Test]
-    public void Doubles()
+    public void MonthlyPriceForAYear()
     {
         using (var db = new Database())
         {
@@ -36,6 +36,6 @@ public class PriceTests
         }
         using var again = new Database();
         Assert.That(again.Set<Entry>().Single().Owner, Is.EqualTo(Owner));
-        Assert.That(Price.Double(3), Is.EqualTo(6));
+        Assert.That(Price.Annual(3), Is.EqualTo(36));
     }
 }
