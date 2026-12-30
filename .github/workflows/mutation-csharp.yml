@@ -1,56 +1,48 @@
-name: Check an isolated in-memory database throughout eShop
-on:
-  workflow_dispatch:
-    inputs:
-      isolation:
-        required: true
-        type: choice
-        options: [store, database]
+name: Check the lifetime of a named database during C# mutation testing
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
-
 jobs:
-  compare:
-    name: ${{ inputs.isolation }}
+  database:
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: 18
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: |
-            8.0.x
-            9.0.x
-            10.0.x
-            11.0.x
+          dotnet-version: 11.0.x
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
           run-id: 52803082719
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bin
-      - name: Record each attempt and each unmutated check
-        timeout-minutes: 110
+      - name: Compare ordinary and isolated stores
         env:
-          TRIAL_COPY: ${{ inputs.isolation }}
+          SUPERCOV_STRONG_WORKERS: 1
         run: |
           set -euo pipefail
           cmd="$RUNNER_TEMP/bin/supercov"
           chmod +x "$cmd"
-          git clone -q https://github.com/NimblePros/eShopOnWeb "$RUNNER_TEMP/eshop"
-          cd "$RUNNER_TEMP/eshop"
-          git checkout -q 8a1b25fbb6d1597debbff19489ba9cf2560c0416
-          file=src/Web/Areas/Identity/Pages/Account/ConfirmEmail.cshtml.cs
-          for i in 1; do
-            export TRIAL_LOG="$RUNNER_TEMP/out/$i"
+          for mode in ordinary store database isolated; do
+            export TRIAL_COPY="$mode" TRIAL_LOG="$RUNNER_TEMP/out/$mode"
             mkdir -p "$TRIAL_LOG"
-            SUPERCOV_MUTANTS=1 "$cmd" -- dotnet test --project tests/FunctionalTests/FunctionalTests.csproj -f net11.0 > "$TRIAL_LOG/test.log" 2>&1
-            "$cmd" runs latest mutants test
-            "$cmd" runs latest mutants --format jsonl | tee "$TRIAL_LOG/all.jsonl" | jq -c --arg file "$file" 'select(.file==$file)' > "$TRIAL_LOG/verdicts.jsonl"
+            cp -R "$GITHUB_WORKSPACE/benchmarks/mutation-csharp/store-sample" "$RUNNER_TEMP/$mode"
+            cd "$RUNNER_TEMP/$mode"
+            git init -q
+            printf 'bin/\nobj/\n.supercov/\n' > .gitignore
+            git add .
+            git -c user.name=test -c user.email=t@example.com commit -qm fixture
+            echo "$mode"
+            "$cmd" mutants -- dotnet test tests/Checks/Checks.csproj
+            "$cmd" runs latest mutants --format jsonl > "$TRIAL_LOG/verdicts.jsonl"
             jq -r '[.id,.strong.status,.strong.tests]|@tsv' "$TRIAL_LOG/verdicts.jsonl"
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ inputs.isolation }}
+          name: database
           path: ${{ runner.temp }}/out
