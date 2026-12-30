@@ -1,0 +1,1 @@
+- Go rechecks surviving comparison boundary changes with the literal edit in the file. Other mutation switches in that file could hide a failure in a test that reads the clock.

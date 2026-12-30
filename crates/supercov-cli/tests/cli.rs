@@ -42408,6 +42408,16 @@ fn go_mutants_are_killed_kept_or_found_not_to_compile() {
     assert_eq!(status("calc.go:3:17-3:18:ArithmeticOperator:-"), "killed");
     // At 5, `n > 5` and `n >= 5` both return 5: no test can tell them.
     assert_eq!(status("calc.go:6:7-6:8:EqualityOperator:>="), "survived");
+    let boundary = listed["data"]["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "calc.go:6:7-6:8:EqualityOperator:>=")
+        .unwrap();
+    assert_eq!(
+        boundary["strong"]["reason"],
+        "built alone (confirming a surviving comparison boundary)"
+    );
     assert_eq!(status("calc.go:6:7-6:8:EqualityOperator:<="), "killed");
     // `i--` never ends the loop.
     assert_eq!(status("calc.go:14:22-14:24:UpdateOperator:--"), "timeout");

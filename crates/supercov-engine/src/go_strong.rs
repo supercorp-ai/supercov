@@ -1375,6 +1375,24 @@ fn run_mutants(
             pass.profile.lock().expect("profile").retries += 1;
             verdict = run(mutant, false);
         }
+        // A boundary differs only at equality. Switches in the same file
+        // can slow a loop enough that two clock readings never coincide.
+        // Confirm a survivor with just the literal change in that file.
+        if verdict.status == "survived"
+            && verdict.tests > 0
+            && !solo.contains_key(&(mutant.file.clone(), mutant.index))
+            && changes_boundary(&files[&mutant.file], mutant.index)
+        {
+            verdict = run_solo(
+                pass,
+                plan,
+                mutant,
+                &files,
+                &packages,
+                "confirming a surviving comparison boundary",
+                false,
+            );
+        }
         pass.record(&mutant.id, &verdict);
     });
     phases.mark("runs");
@@ -1730,6 +1748,14 @@ fn run_mutant(
     verdict
 }
 
+fn changes_boundary(file: &FileMutants, index: usize) -> bool {
+    let ((start, end), _, replacement) = file.tokens[index];
+    matches!(
+        (&file.source[start..end], replacement),
+        ("<=", "<") | ("<", "<=") | (">=", ">") | (">", ">=")
+    )
+}
+
 /// A mutant with no switch: its own build of each package it needs, from
 /// the file with only it in place.
 fn run_solo(
@@ -1780,6 +1806,23 @@ fn first_line(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_change_at_equality_needs_a_boundary_check() {
+        let source = "package test\nfunc f(a, b int) bool { return a < b || a <= b || a > b || a >= b || a == b }".to_owned();
+        let file = FileMutants {
+            tokens: crate::go_mutants::listed_tokens(&source).unwrap(),
+            source,
+        };
+        let rechecked = file
+            .tokens
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| changes_boundary(&file, *index))
+            .map(|(_, (_, _, replacement))| *replacement)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(rechecked, BTreeSet::from(["<=", "<", ">", ">="]));
+    }
 
     #[test]
     fn test_flags_are_read_from_the_go_test_command() {
