@@ -561,6 +561,9 @@ struct Collector<'s> {
     used: BTreeSet<usize>,
     /// Whether the compiler may run the code being read by itself.
     guarded: bool,
+    /// In C, a call to the file's own recorder is safe in a static
+    /// function. An external inline function cannot refer to it.
+    static_c: bool,
     /// Whether it is in a function declared `constexpr`.
     constant: bool,
     switches: Vec<Switch>,
@@ -617,6 +620,7 @@ pub(crate) fn instrument(
         written: Vec::new(),
         used: BTreeSet::new(),
         guarded: false,
+        static_c: false,
         constant: false,
         switches: Vec::new(),
         out: CppFile::default(),
@@ -1151,8 +1155,10 @@ impl<'s> Collector<'s> {
         }
         let constant = self.is_constexpr(node);
         let guarded = constant || node.kind() == "lambda_expression";
+        let static_c = !self.cpp && self.has_word(node, &["static"]);
         let outer = (
             std::mem::replace(&mut self.guarded, guarded),
+            std::mem::replace(&mut self.static_c, static_c),
             std::mem::replace(&mut self.constant, constant),
             std::mem::take(&mut self.switches),
         );
@@ -1183,7 +1189,7 @@ impl<'s> Collector<'s> {
         let clauses = children(holder).into_iter();
         let clauses = clauses.filter(|clause| clause.kind() == "catch_clause");
         clauses.for_each(|clause| self.caught(clause));
-        (self.guarded, self.constant, self.switches) = outer;
+        (self.guarded, self.static_c, self.constant, self.switches) = outer;
         if outermost {
             self.natives = None;
         }
@@ -2174,7 +2180,7 @@ impl<'s> Collector<'s> {
                 edits,
             }],
             number: first,
-            guarded: self.guarded && self.cpp,
+            guarded: self.static_c || self.guarded && self.cpp,
             written_out: true,
         }));
         let numbers = [vec![first], vec![first + 1]];
@@ -2241,7 +2247,7 @@ impl<'s> Collector<'s> {
                 .collect(),
             flow,
             number: first,
-            guarded: self.guarded && self.cpp,
+            guarded: self.static_c || self.guarded && self.cpp,
             written_out: can && copied <= MOST_COPIED,
         }));
         let numbers = [true, false].map(|outcome| {
@@ -2985,6 +2991,17 @@ mod tests {
             let mutates = language.ends_with("mutants");
             (language.starts_with("C++"), mutates, source, expected)
         })
+    }
+
+    #[test]
+    fn only_a_static_c_function_calls_the_local_branch_recorder() {
+        let body = "int f(int a, int b) { if (a && b) return a; return b ? a : b; }";
+        let local = format!("static {body}");
+        let written = planned(false, false, &local);
+        assert_eq!(written.matches("__SCV_W(").count(), 2, "{written}");
+        assert!(!written.contains("__SCV_T("));
+        assert!(!planned(false, false, &format!("inline {body}")).contains("__SCV_W("));
+        assert!(!planned(true, false, &local).contains("__SCV_W("));
     }
 
     #[test]
