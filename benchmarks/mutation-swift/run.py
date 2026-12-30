@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import collections, json, os, re, shutil, signal, statistics, subprocess, sys, time
+import collections, glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
