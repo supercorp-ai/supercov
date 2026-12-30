@@ -1,5 +1,5 @@
 "use strict";
-const { askBuiltin, heldFile, maps, part, pathOf } = require("./processStart.cjs");
+const { askBuiltin, builtin, heldFile, maps, part, pathOf } = require("./processStart.cjs");
 // Node's test runner takes `child_process`'s functions as it loads, so those
 // are changed first, as they are when the program asks for `node:test`.
 askBuiltin("test");
@@ -228,6 +228,39 @@ globalThis.__SUPERCOV_BUFFER_FLUSHERS__.add(() => {
         if (givenUp())
             write();
 });
+// A failed t.assert.ok(value) needs the line of the call. Use Node's
+// assert to read that line on failure. Calling the context's own method
+// twice would count the assertion twice against t.plan().
+const checked = new WeakSet();
+function contextAssertions(assert) {
+    if (!maps.holding || checked.has(assert))
+        return assert;
+    checked.add(assert);
+    const ok = Object.getOwnPropertyDescriptor(assert, "ok");
+    if (ok?.writable && typeof ok.value === "function" && ok.value.name === "ok") {
+        assert.ok = new Proxy(ok.value, {
+            apply: function contextOk(target, receiver, args) {
+                try {
+                    return Reflect.apply(target, receiver, args);
+                }
+                catch (error) {
+                    if (args.length && !args[0] && args[1] == null && error?.generatedMessage) {
+                        const text = part("./sourceMaps.cjs").assertionText(builtin("node:assert"), args[0], contextOk);
+                        if (text !== undefined)
+                            error.message = text;
+                    }
+                    if (args[1] !== error && error?.code === "ERR_ASSERTION")
+                        Error.captureStackTrace(error, contextOk);
+                    throw error;
+                }
+            },
+        });
+    }
+    else
+        for (const file of maps.held.values())
+            part("./moduleHooks.cjs").beforeNodeAsserts(file);
+    return assert;
+}
 // What a test does through its context is seen on the class all contexts are
 // of: the one a test is given, its `this` and `getTestContext()` are one.
 // A context whose test has not started, as a beforeEach hook has it, is Node's.
@@ -245,10 +278,7 @@ function adaptContexts(context) {
         // These are Node's own, which a measured file may call.
         if (name === "assert" && get)
             adapted({ get() {
-                    if (maps.holding)
-                        for (const file of maps.held.values())
-                            part("./moduleHooks.cjs").beforeNodeAsserts(file);
-                    return Reflect.apply(get, this, []);
+                    return contextAssertions(Reflect.apply(get, this, []));
                 } });
         else if (typeof native !== "function" || ENDS_WITH_BODY.has(name))
             continue;

@@ -486,9 +486,37 @@ test("a failed assertion says its call, and only Node's own needs a map read for
   assert.deepEqual(says("assert.ok(value > 2 && value < 9)", ["../runner.cjs"], { env }), { ...held, files: { "checks.cjs": false } });
   // Any other program has Node's own.
   assert.deepEqual(says("assert.ok(value > 2 && value < 9)", ["requires.js"]), { ...read, files: { "checks.cjs": true } });
-  assert.deepEqual(says("t.assert.ok(value > 2 && value < 9)", ["context.test.js"], { env }), { ...read, files: { "context.js": true } });
+  assert.deepEqual(says("t.assert.ok(value > 2 && value < 9)", ["context.test.js"], { env }), { ...held, files: { "context.js": false } });
   // Where no measured file asserts, the text is as the file has it.
   assert.deepEqual(says("assert(1 > 2)", ["asserts.js"]), { ...held, files: { "lib.js": false } });
+});
+
+test("context ok counts once and reports the author's expression on failure", { skip }, t => {
+  const { run, plain } = project(t, {
+    "src/context.js": [HEAD, "export function exercise(t) {\n",
+      "  t.plan(6);\n",
+      "  const { ok } = t.assert;\n",
+      "  ok(true);\n",
+      "  const mine = Object.freeze(new Error('mine'));\n",
+      "  const report = (fn) => { try { fn(); } catch (e) {\n",
+      "    console.log('failure', JSON.stringify([e === mine, e.message, e.generatedMessage, e.code, e.actual, e.expected, e.operator]));\n",
+      "    if (e !== mine) console.log('place', e.stack.split('\\n').find(line => line.includes('context.js:'))?.trim());\n",
+      "  } };\n",
+      "  report(() => { ", PROBE, "t.assert.ok(1 > 2", [" && void __scR"], "); });\n",
+      "  report(() => { ", PROBE, "ok(false); });\n",
+      "  report(() => { ", PROBE, "ok(0, 'custom'); });\n",
+      "  report(() => { ", PROBE, "ok(); });\n",
+      "  report(() => { ", PROBE, "ok(null, mine); });\n",
+      "}\n"],
+    "context.test.js": 'import test from "node:test"; import { exercise } from "./src/context.js"; test("plan", exercise);\n',
+  });
+  const lines = result => {
+    assert.equal(result.status, 0, result.out + result.error);
+    return result.out.split("\n").filter(line => /^(place|failure) /.test(line));
+  };
+  const expected = lines(plain(["context.test.js"]));
+  assert.equal(expected.filter(line => line.startsWith("failure ")).length, 5);
+  assert.deepEqual(lines(run(["context.test.js"], { env: { SUPERCOV_CJS_INTERCEPT: "1" } })), expected);
 });
 
 test("a failed assertion in a project's file says what Node says without Supercov", t => {
