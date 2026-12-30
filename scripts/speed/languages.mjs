@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
 import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 
@@ -584,13 +584,13 @@ const projects = {
   },
   'ruby-i18n': {
     edit: 'lib/i18n/utils.rb',
-    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=1',
+    // Seed 50 runs the custom interpolation test first. It mutates the
+    // patterns array, which an earlier test can leave in use as a hash key.
+    native: 'RUBYOPT="-r$PWD/.simplecov-start.rb" bundle exec rake test TESTOPTS=--seed=50',
     nativeSetup: simplecov,
     repo: 'https://github.com/ruby-i18n/i18n', ref: 'v1.15.2',
-    // Its last test changes an array that is a hash's key, and fails in one
-    // plain run of 200.
-    setup: "sed -i '/^class I18nCustomInterpolationPatternTest/,$d' test/i18n/interpolate_test.rb && bundle config set --local path vendor/bundle && bundle install --quiet",
-    test: 'bundle exec rake test TESTOPTS=--seed=1',
+    setup: 'bundle config set --local path vendor/bundle && bundle install --quiet',
+    test: 'bundle exec rake test TESTOPTS=--seed=50',
   },
   'ruby-money': {
     edit: 'lib/money/currency/loader.rb',
@@ -1031,11 +1031,22 @@ if (diagnose) {
     record({ project: name, variant: 'diag-go-x', round: 0, kind: 'diag', seconds });
   }
   if (name.startsWith('ruby-')) {
-    process.env.SUPERCOV_STACKPROF = diag;
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test}`, 'diag-ruby-stackprof', true);
-    delete process.env.SUPERCOV_STACKPROF;
-    record({ project: name, variant: 'diag-stackprof', round: 0, kind: 'diag', seconds });
-    shell(dir, `stackprof --text --limit 60 ${diag}/*.dump > ${diag}/stackprof.txt 2>&1; stackprof --text --limit 60 --method 'Supercov::Runtime#probe_decision' ${diag}/*.dump > ${diag}/stackprof-decision.txt 2>&1 || true`, 'diag-ruby-report', true);
+    // Install outside the checkout and all measured rounds. The suite can
+    // use Bundler without adding the profiler to its own dependencies.
+    const gems = mkdtempSync(join(tmpdir(), 'speed-ruby-'));
+    const hook = join(import.meta.dirname, 'ruby-profile.rb');
+    try {
+      shell(dir, `gem install stackprof --version 0.2.28 --install-dir "${gems}" --no-document`, 'diag-ruby-install');
+      for (const [label, cwd, command] of [['plain', plainDir, project.test], [diagnose.label, dir, `${diagnose.path} -- ${project.test}`]]) {
+        const prefix = `ruby-${label}`;
+        const env = `SUPERCOV_PROFILE_GEMS="${gems}" SUPERCOV_PROFILE_OUT="${join(diag, prefix)}" RUBYOPT="-r${hook} $RUBYOPT"`;
+        const { seconds, status } = shell(cwd, `${env} ${command}`, `diag-${prefix}`);
+        assert.ok(globSync(`${prefix}-*.txt`, { cwd: diag }).length, `no Ruby CPU samples from ${label}`);
+        record({ project: name, variant: `diag-${prefix}`, round: 0, kind: 'diag', seconds, status });
+      }
+    } finally {
+      rmSync(gems, { recursive: true, force: true });
+    }
   }
   if (process.env.SPEED_PERF && (name.startsWith('python-') || name.startsWith('ruby-') || name.startsWith('go-') || name.startsWith('rust-'))) {
     // Supercov's own process: where its evidence and publication time goes.

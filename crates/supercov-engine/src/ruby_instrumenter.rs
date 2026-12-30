@@ -2506,6 +2506,33 @@ impl<'a> Collector<'a> {
     /// statement has no expression form to wrap (see
     /// [`Collector::jump_exposed`]).
     fn completion_probe(&mut self, last: Node<'_>, key: u64) -> bool {
+        // A final `return value if condition` has no expression to wrap on
+        // the other path. Observe the return value only after it is computed.
+        // If the condition skips the return, the statement evaluates to nil.
+        // An exception from either expression skips both probes.
+        let arm = last
+            .as_if_node()
+            .filter(|node| node.subsequent().is_none())
+            .and_then(|node| node.statements())
+            .or_else(|| {
+                last.as_unless_node()
+                    .filter(|node| node.else_clause().is_none())
+                    .and_then(|node| node.statements())
+            });
+        if let Some(jump) = arm.and_then(|body| body.body().iter().last())
+            && jump
+                .as_return_node()
+                .and_then(|node| node.arguments())
+                .is_some()
+        {
+            self.wrap_completion(&jump, key);
+            self.edit(
+                last.location().end_offset(),
+                EditRank::Closer,
+                format!("; {RUBY_PROBE_RECEIVER}.ok({key}, nil)"),
+            );
+            return true;
+        }
         let Some(targets) = self.probe_targets(last) else {
             return false;
         };
@@ -4051,18 +4078,21 @@ end
     }
 
     /// A body whose last statement can jump completes through one of that
-    /// statement's arms: each arm is probed, and where an arm is missing or
-    /// empty the body's completion cannot be observed and is declared so.
+    /// statement's arms. Each arm must have a probe, including any implicit
+    /// fall-through, or the body's completion is declared unmeasured.
     #[test]
     fn a_body_ending_in_a_jump_is_observed_through_every_arm_or_declared() {
         for (last, observed) in [
             ("if c\n return 1\nelsif d\n return 2\nelse\n 3\nend", true),
-            ("if c\n return 1\nend", false),
+            ("if c\n return 1\nend", true),
+            ("return 1 if c", true),
+            ("return if c", false),
             ("if c\nelse\n return 1\nend", false),
             ("if c\n return 1\nelse\nend", false),
             ("if c\n return 1\nelsif d\n return 2\nend", false),
             ("unless c\n return 1\nelse\n 2\nend", true),
-            ("unless c\n return 1\nend", false),
+            ("unless c\n return 1\nend", true),
+            ("return 1 unless c", true),
             ("unless c\nelse\n return 1\nend", false),
             ("unless c\n return 1\nelse\nend", false),
             (
@@ -4109,15 +4139,19 @@ end
             build_ruby_obligations("lib/e.rb", source.as_bytes(), &mut probe).unwrap();
         let transformed =
             String::from_utf8(apply_edits(source.as_bytes(), &obligations.plan.edits)).unwrap();
-        assert!(!transformed.contains("$__supercov.ok"), "{transformed}");
         assert!(
-            obligations
-                .manifest
-                .unmeasured
-                .iter()
-                .any(|id| id.ends_with(":success")),
-            "the begin's completion is declared instead"
+            !transformed.contains("$__supercov.ok(2, (if"),
+            "{transformed}"
         );
+        assert!(
+            transformed.contains("return $__supercov.ok("),
+            "{transformed}"
+        );
+        assert!(
+            transformed.contains("end; $__supercov.ok("),
+            "{transformed}"
+        );
+        assert!(obligations.manifest.unmeasured.is_empty());
         // With both arms present the arms carry the probe and nothing is lost.
         let both = "def m(a, d)\n  begin\n    if a\n      return d\n    else\n      d + 1\n    end\n  ensure\n    unlock\n  end\nend\n";
         let mut probe = 0;
@@ -4691,6 +4725,28 @@ end
             "{transformed}"
         );
         (obligations, transformed)
+    }
+
+    #[test]
+    fn a_conditional_return_completes_only_after_the_condition_and_value() {
+        for (guard, completed) in [
+            ("if", "[:value, nil, nil]"),
+            ("unless", "[nil, nil, :value]"),
+        ] {
+            let code = format!(
+                "def f(c, v)\n  begin\n    return v.call {guard} c.call\n  rescue ArgumentError\n    :raised\n  end\nend\n"
+            );
+            let cases = "bad = -> { raise ArgumentError }\n[-> { true }, -> { false }, bad].each do |c|\n  p f(c, -> { :value }), f(c, bad)\nend\n";
+            let (obligations, transformed) = runs_alike(&(code + cases));
+            assert!(obligations.manifest.unmeasured.is_empty(), "{transformed}");
+            // One return and two skipped returns completed. The other
+            // three calls raised while computing the guard or return value.
+            let record = "$completed = []\ndef $__supercov.ok(_key, value)\n  $completed << value\n  value\nend\n";
+            let printed = ruby_prints(&format!(
+                "{STUB_RUNTIME}{record}{transformed}p $completed\n"
+            ));
+            assert_eq!(printed.lines().last(), Some(completed), "{transformed}");
+        }
     }
 
     #[test]

@@ -82,7 +82,7 @@ def _sha256(data: bytes):
     _sha256 = sha256
     return sha256(data)
 
-PROBE_VERSION = 22
+PROBE_VERSION = 23
 # What a function's locals are called, after the name its slot is fetched by:
 # the slot, the list of which slot each byte was last stored into, and the
 # slot's mark there.
@@ -126,7 +126,7 @@ decision_value_probe: Callable[..., object] = lambda d, value, short=None, slots
 single_probe: Callable[[int, object], bool] = lambda k, value: bool(value)  # noqa: E731
 operand_probe: Callable[[int, int, object], object] = lambda g, i, value: value  # noqa: E731
 boolop_probe: Callable[[int, object], object] = lambda g, value: value  # noqa: E731
-iter_probe: Callable[[int, int, object], object] = lambda entered, zero, iterable: iterable  # noqa: E731
+iter_probe: Callable[..., object] = lambda entered, zero, iterable, deferred=False: iterable  # noqa: E731
 aiter_probe: Callable[[int, int, object], object] = lambda entered, zero, iterable: iterable  # noqa: E731
 site_probe: Callable[[str, int], None] = lambda file, line: None  # noqa: E731
 # Mutants' value probes (`supercov_instrument._MutantProbes`): each returns
