@@ -109,9 +109,10 @@ those that wait for a timer do, there are up to three times as many.
 
 The tests and the code they test are loaded into a context of their own
 (`AssemblyLoadContext`), so a second copy starts with static fields as they
-were at first. Each copy loads the EF Core in-memory provider too. Two contexts
-in the same test can open the same named database, while the next copy starts
-without rows of the previous copy's types.
+were at first. When the EF Core in-memory provider is present, each copy
+loads EF Core too. This keeps both the named databases and the cache of
+service providers with the copy. Two contexts in one test can open the same
+database. The next copy starts without rows of the previous copy's types.
 
 A mutant is tried twice at most:
 
