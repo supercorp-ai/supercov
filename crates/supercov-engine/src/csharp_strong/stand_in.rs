@@ -643,6 +643,29 @@ fn project(tests: &Tests, mutants: usize, choice: Choice) -> Project<'_> {
     }
 }
 
+/// A framework can rearrange a group. Tell the worker which of the
+/// selected tests found a nearby change, even if several did so twice.
+#[test]
+fn previous_failures_are_distinct_and_selected() {
+    let stage = stage(&["false"], &json!([]), &json!([mutant(1, &[0])]));
+    let pass = stage.pass();
+    let tests = stage.tests();
+    let mut project = project(
+        &tests,
+        1,
+        Choice {
+            all: false,
+            likely: vec![0, 1],
+        },
+    );
+    let mutant = &pass.plan.mutants[0];
+    assert_eq!(project.order(1, mutant).2, 0);
+    held(&project.killers).insert(mutant.file.clone(), vec![(mutant.line(), 1); 2]);
+    assert_eq!(project.order(1, mutant), (vec![1, 0], vec![], 1));
+    project.choices[1].likely = vec![0];
+    assert_eq!(project.order(1, mutant), (vec![0], vec![], 0));
+}
+
 /// What came of one mutant.
 #[derive(Debug)]
 struct Tried {

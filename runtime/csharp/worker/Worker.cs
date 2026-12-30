@@ -165,7 +165,7 @@ static class Program
     sealed class Trial(int mutant, Case[] chosen, int[] cuts, long turns, HashSet<string> known, bool brief)
     {
         /// <summary>Runs tests in order until one fails, or all of them where `failing` wants each that does.</summary>
-        public Outcome Attempt(Copy copy, bool active, Case[]? some = null, List<string>? failing = null)
+        public Outcome Attempt(Copy copy, bool active, Case[]? some = null, List<string>? failing = null, int first = 0)
         {
             var ran = 0;
             Failure? killer = null;
@@ -181,7 +181,11 @@ static class Program
             try
             {
                 var start = 0;
-                foreach (var to in some == null ? [.. cuts, tests.Length] : new[] { tests.Length })
+                int[] ends = some == null ? [.. cuts, tests.Length] : [tests.Length];
+                // A framework may choose its own order within each group. Give
+                // it nearby failures separately on the quick attempt only.
+                if (first > 0 && first < ends[0]) ends = [first, .. ends];
+                foreach (var to in ends)
                 {
                     if (killer != null && failing == null || copy.Spent) break;
                     copy.Run(tests[start..to], false, Each);
@@ -240,8 +244,11 @@ static class Program
         if (!asked.GetProperty("fresh").GetBoolean())
         {
             warm ??= new Copy(tests);
-            var quick = trial.Attempt(warm, true);
-            if (quick.Spent || quick is { Error: null, Killer: { } killer } && trial.IsCertain(() => warm!, killer))
+            var first = asked.GetProperty("brief").GetBoolean() ? asked.GetProperty("first").GetInt32() : 0;
+            var quick = trial.Attempt(warm, true, first: first);
+            // A loop stopped under a different grouping needs the usual attempt too.
+            if (first > 0 && quick.Spent) warm = null;
+            if (quick.Spent && first == 0 || quick is { Spent: false, Error: null, Killer: { } killer } && trial.IsCertain(() => warm!, killer))
             {
                 if (quick.Spent) warm = null;
                 Reply(quick, "yes");

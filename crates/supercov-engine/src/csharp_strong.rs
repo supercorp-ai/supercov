@@ -776,8 +776,9 @@ impl<'t> Project<'t> {
     /// The tests for a mutant in the order they are tried in, and where those
     /// are cut that run together: first the ones that found a mutant close
     /// by, then those that reached it, those that share something with them,
-    /// and every other, each time the quickest first.
-    fn order(&self, number: usize, mutant: &PlanMutant) -> (Vec<usize>, Vec<usize>) {
+    /// and every other, each time the quickest first. The last number
+    /// tells the worker how many tests have found nearby mutants.
+    fn order(&self, number: usize, mutant: &PlanMutant) -> (Vec<usize>, Vec<usize>, usize) {
         let choice = &self.choices[number];
         let line = mutant.line();
         let mut near = held(&self.killers)
@@ -794,6 +795,7 @@ impl<'t> Project<'t> {
                 order.push(test);
             }
         }
+        let first = order.len();
         let mut cuts = Vec::new();
         let mut add = |tests: &mut dyn Iterator<Item = usize>, order: &mut Vec<usize>| {
             let from = order.len();
@@ -814,7 +816,7 @@ impl<'t> Project<'t> {
         }
         cuts.dedup();
         cuts.retain(|cut| 0 < *cut && *cut < order.len());
-        (order, cuts)
+        (order, cuts, first)
     }
 
     /// A process that is ready for mutants, and what each test's time was
@@ -901,7 +903,7 @@ impl Project<'_> {
     ) -> Option<(Found, u64)> {
         let mutant = &pass.plan.mutants[number - 1];
         let choice = &self.choices[number];
-        let (order, cuts) = self.order(number, mutant);
+        let (order, cuts, first) = self.order(number, mutant);
         let turns = order.iter().map(|test| self.turns[*test]).max();
         let turns = turns.unwrap_or_default().saturating_mul(100);
         let seconds = order.iter().map(|test| self.seconds[*test]).sum::<f64>();
@@ -933,7 +935,7 @@ impl Project<'_> {
             }
             let is_alone = alone(separate);
             let work = json!({
-                "do": "run", "mutant": number, "cases": order, "cuts": cuts,
+                "do": "run", "mutant": number, "cases": order, "cuts": cuts, "first": first,
                 "turns": turns.saturating_add(1_000_000), "known": known, "fresh": fresh, "single": is_alone, "brief": running.is_used,
             });
             let said = running.worker.ask(&work, limit, &|| pass.stopped());
