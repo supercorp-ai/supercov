@@ -372,7 +372,7 @@ impl Toolchain {
 }
 
 /// Another number for each way [`lighter`] makes them.
-const LIGHTER: &str = "1";
+const LIGHTER: &str = "2";
 
 #[cfg(target_os = "macos")]
 const OWN_CACHE: &str = "Library/Caches";
@@ -411,12 +411,20 @@ fn interfaces_in(host: &Path) -> Vec<(OsString, OsString)> {
     interfaces.collect()
 }
 
-/// An interface that the compiler reads in two thirds of the time: it is not
-/// to optimize what it makes of it.
+/// The rewriter reads syntax trees. It never constructs nodes from their
+/// individual tokens. Omit those generated initializers and their default
+/// arguments only when they follow the cast from a syntax node. This leaves
+/// annotated overloads, and anything with an unfamiliar layout, intact.
+/// Ask the compiler to check the interface lazily and without optimization.
 fn lighter(interface: &str) -> String {
-    let lines = interface.split_inclusive('\n');
+    let mut after_cast = false;
+    let lines = interface.split_inclusive('\n').filter(|line| {
+        let unused = after_cast && line.starts_with("  public init(leadingTrivia:");
+        after_cast = line.starts_with("  public init?(_ node: __shared some SyntaxProtocol)");
+        !unused
+    });
     let lines = lines.map(|line| match line.starts_with("// swift-module-flags:") {
-        true => Cow::Owned(line.replace(" -O ", " -Onone ")),
+        true => Cow::Owned(line.replace(" -O ", " -Onone -experimental-lazy-typecheck ")),
         false => Cow::Borrowed(line),
     });
     lines.collect()
@@ -537,7 +545,20 @@ mod tests {
         let interface = "// a -O b\n// swift-module-flags: -target x -O -module-name A\npublic struct Call {\n}\n";
         assert_eq!(
             lighter(interface),
-            "// a -O b\n// swift-module-flags: -target x -Onone -module-name A\npublic struct Call {\n}\n"
+            "// a -O b\n// swift-module-flags: -target x -Onone -experimental-lazy-typecheck -module-name A\npublic struct Call {\n}\n"
+        );
+    }
+
+    #[test]
+    fn only_a_node_constructor_immediately_after_a_cast_is_omitted() {
+        let cast = "  public init?(_ node: __shared some SyntaxProtocol)\n";
+        let constructor = "  public init(leadingTrivia: Trivia? = nil, token: TokenSyntax)\n";
+        let annotation = "  @available(*, deprecated)\n";
+        let annotated = format!("{cast}{annotation}{constructor}");
+        let interface = format!("{constructor}{cast}{constructor}{annotated}");
+        assert_eq!(
+            lighter(&interface),
+            format!("{constructor}{cast}{annotated}")
         );
     }
 
