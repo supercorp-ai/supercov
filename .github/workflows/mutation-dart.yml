@@ -35,7 +35,6 @@ jobs:
         project: [bloc, flutter_bloc, shelf]
     env:
       PROJECT: ${{ matrix.project }}
-      SUPERCOV_BIN: ${{ runner.temp }}/bin/supercov
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
@@ -47,6 +46,7 @@ jobs:
           version: "3.50.4"
       - name: Measure both tools
         run: |
+          export SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov"
           chmod +x "$SUPERCOV_BIN"
           export PATH="$HOME/.pub-cache/bin:$PATH"
           { nproc; grep -m1 'model name' /proc/cpuinfo; flutter --version; dart --version; "$SUPERCOV_BIN" --version; } 2>&1 | tee machine.txt
