@@ -91,6 +91,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - run: node --test scripts/speed/coverage-score.test.mjs
       - id: plan
         env:
           ASKED: ${{ inputs.projects }}
@@ -183,6 +184,7 @@ jobs:
         env:
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_NATIVE: "1"
+          SPEED_SCORE: ${{ runner.temp }}/score-${{ matrix.project }}.json
           SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
           SPEED_DIAGNOSE: ${{ inputs.diagnose }}
           SUPERCOV_PHASE_TIMING: ${{ inputs.diagnose }}
@@ -199,3 +201,30 @@ jobs:
           name: ${{ matrix.project }}
           path: ${{ runner.temp }}/results
           retention-days: 7
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: score-${{ matrix.project }}
+          path: ${{ runner.temp }}/score-${{ matrix.project }}.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  summary:
+    needs: [plan, measure]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: score-*
+          merge-multiple: true
+          path: scores
+      - name: Compare each language with the 1.05x target
+        env:
+          PROJECTS: ${{ needs.plan.outputs.projects }}
+        run: node scripts/speed/coverage-summary.mjs scores >> "$GITHUB_STEP_SUMMARY"

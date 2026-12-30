@@ -1,0 +1,59 @@
+// The small score files from coverage-competitors.yml, one per public
+// project and tool. Never compare the seconds of two different runners.
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { kinds } from './coverage-score.mjs';
+
+const target = 1.05;
+const mean = (values) => Math.exp(values.reduce((sum, n) => sum + Math.log(n), 0) / values.length);
+const ratio = (value) => value > target && Number(value.toFixed(3)) === target ? '>1.050×' : `${value.toFixed(3)}×`;
+
+export function report(rows) {
+  const valid = rows.filter((row) => !row.reason);
+  const missing = rows.filter((row) => row.reason);
+  const unverified = valid.filter((row) => !row.countsChecked);
+  const lines = [
+    '## Coverage speed',
+    '',
+    `Supercov time divided by plain test time. The target is at most ${target}× in each language. Each column uses the geometric mean of the per-case ratios of median times. A case pairs one project and one coverage tool on one runner.`,
+    '',
+    '| Language | Cases | First | Repeat | After an edit | Repeat ≤ 1.05× | Faster than tool on repeat | Counts checked |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+  ];
+  const languages = [...new Set(valid.map((row) => row.language))].sort();
+  for (const language of languages) {
+    const group = valid.filter((row) => row.language === language);
+    const ratios = kinds.map((kind) => mean(group.map((row) => row[kind].supercov / row[kind].plain)));
+    const wins = group.filter(({ warm }) => warm.supercov < warm.native).length;
+    const checks = group.filter((row) => row.countsChecked).length;
+    lines.push(`| ${language} | ${group.length} | ${ratios.map(ratio).join(' | ')} | ${ratios[1] <= target ? 'Yes' : 'No'} | ${wins}/${group.length} | ${checks}/${group.length} |`);
+  }
+  if (unverified.length) {
+    lines.push('', 'Provisional times included where the runners did not print comparable test totals in every round', '',
+      unverified.map((row) => row.project).join(', '));
+  }
+  if (missing.length) {
+    lines.push('', '### Excluded cases', '', ...missing.map(({ project, reason }) => `- ${project} — ${reason}`));
+  }
+  lines.push('', '### Time above the repeat target', '',
+    'The last column shows how much time Supercov needs to save on each repeat to reach 1.05×. The project artifacts contain all rounds and the coverage answers.', '',
+    '| Case | Plain | Other tool | Supercov | Repeat | To save |',
+    '| --- | ---: | ---: | ---: | ---: | ---: |');
+  const excess = ({ warm }) => warm.supercov - target * warm.plain;
+  for (const row of valid.filter((row) => excess(row) > 0).sort((a, b) => excess(b) - excess(a))) {
+    const { plain, native, supercov } = row.warm;
+    const times = [plain, native, supercov].map((s) => `${s.toFixed(3)} s`).join(' | ');
+    lines.push(`| ${row.project} | ${times} | ${ratio(supercov / plain)} | ${(1000 * excess(row)).toFixed(1)} ms |`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const directory = process.argv[2];
+  const rows = JSON.parse(process.env.PROJECTS).map((project) => {
+    const file = join(directory, `score-${project}.json`);
+    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { project, reason: 'job did not produce a score' };
+  });
+  process.stdout.write(report(rows));
+}

@@ -8,6 +8,7 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
+import { median, score } from './coverage-score.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -909,7 +910,8 @@ function measure(variant, round, kind) {
 
 const inTurn = (round) => (round % 2 === 0 ? labels : [...labels].reverse());
 // First runs, reported apart: each has everything to build, as in CI.
-for (let round = 0; round < Number(process.env.SPEED_FIRST_ROUNDS ?? 3); round += 1) {
+const firstRounds = Number(process.env.SPEED_FIRST_ROUNDS ?? 3);
+for (let round = 0; round < firstRounds; round += 1) {
   for (const variant of inTurn(round)) {
     asSetUp(variant);
     measure(variant, round, 'cold');
@@ -1003,11 +1005,6 @@ if (diagnose) {
 // Summary: median warm seconds per variant, ratio against plain, and the
 // median of each Supercov phase.
 const all = readFileSync(samples, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((sample) => sample.project === name);
-const median = (values) => {
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-};
 const warm = (variant) => all.filter((sample) => sample.kind === 'warm' && sample.variant === variant);
 const middle = (variant, kind) => {
   const runs = all.filter((sample) => sample.kind === kind && sample.variant === variant);
@@ -1035,3 +1032,12 @@ lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
 writeFileSync(join(output, 'summary.md'), `${lines.join('\n')}\n`);
 console.log(lines.join('\n'));
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+
+// Only the competitor workflow requests a score. A diagnostic command or
+// a pair of arbitrary local binaries need not have the same variants.
+if (process.env.SPEED_SCORE) {
+  const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
+  const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
+  writeFileSync(process.env.SPEED_SCORE, JSON.stringify(row));
+  assert.ok(!row.reason, row.reason);
+}

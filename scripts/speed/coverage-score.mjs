@@ -1,0 +1,117 @@
+// One row per runner. Compare the test runner's summaries, not the number
+// of records in a coverage report (one CTest program can run many tests).
+import { stripVTControlCharacters } from 'node:util';
+
+export function languageOf(project, edit) {
+  const family = project.split('-')[0];
+  if (family === 'js') return edit?.endsWith('.ts') ? 'TypeScript' : 'JavaScript';
+  if (family === 'jvm') return edit?.endsWith('.kt') ? 'Kotlin' : 'Java';
+  if (family === 'cpp') return edit?.endsWith('.c') ? 'C' : 'C++';
+  if (project.startsWith('dart-flutter-')) return 'Flutter';
+  return { csharp: 'C#', dart: 'Dart', go: 'Go', php: 'PHP', python: 'Python', ruby: 'Ruby', rust: 'Rust', swift: 'Swift' }[family];
+}
+
+// Keep counts of skipped and failed tests as well where printed. A missing
+// summary is different from a suite that ran no tests.
+export function testCounts(project, log) {
+  const text = stripVTControlCharacters(log);
+  const add = (pattern) => {
+    const matches = [...text.matchAll(pattern)];
+    if (!matches.length) return undefined;
+    return matches.reduce((totals, match) => match.slice(1).map((count, i) => (totals[i] ?? 0) + Number(count ?? 0)), []);
+  };
+  switch (project.split('-')[0]) {
+    case 'swift': {
+      // XCTest prints each nested suite, then one overall total per
+      // bundle. Swift Testing has its own total, frequently zero even
+      // when XCTest ran hundreds.
+      const xctest = add(/^Test Suite 'All tests' (?:passed|failed)[^\n]*\n\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?/gm);
+      const swift = add(/Test run with (\d+) tests? (?:in .*? )?passed/g);
+      if (xctest || swift) return [...(xctest ?? [0, 0, 0]), swift?.[0] ?? 0];
+      return undefined;
+    }
+    case 'rust':
+      return add(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/gm);
+    case 'cpp':
+      return add(/^\d+% tests passed, (\d+) tests failed out of (\d+)/gm);
+    case 'csharp':
+      return add(/Failed:\s*(\d+), Passed:\s*(\d+), Skipped:\s*(\d+), Total:\s*(\d+)/g);
+    case 'ruby':
+      return add(/^(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?/gm)
+        ?? add(/^(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?/gm);
+    case 'php':
+      return add(/^OK \((\d+) tests?, (\d+) assertions?\)/gm)
+        ?? add(/^Tests: (\d+), Assertions: (\d+)(?:, Skipped: (\d+))?/gm);
+    case 'python':
+      return add(/^(\d+) passed(?:, (\d+) skipped)?(?:, (\d+) xfailed)?[^\n]* in [\d.]+s/gm)
+        ?? add(/^Ran (\d+) tests? in /gm);
+    case 'dart':
+      return add(/(\d+) tests? passed(?:, (\d+) skipped)?\./g);
+    case 'js':
+      // tap prints a plan for each file and a top-level one. Compare
+      // the actual assertions (including nested test points) as well.
+      if (project === 'js-semver') {
+        const points = text.match(/^ *ok \d+\b/gm);
+        if (points) return [points.length, (text.match(/^ok \d+\b/gm) ?? []).length];
+        return undefined;
+      }
+      return add(/^\s*Tests:?\s+(?:(\d+) skipped, )?(\d+) passed(?: \| (\d+) skipped)?/gm)
+        ?? add(/^\s*(\d+) passing \(/gm)
+        ?? add(/^\s*(\d+) tests? passed\s*$/gm)
+        ?? add(/^[ℹ#] pass (\d+)\n[ℹ#] fail (\d+)\n[ℹ#] cancelled (\d+)\n[ℹ#] skipped (\d+)\n[ℹ#] todo (\d+)/gm)
+        ?? add(/^ *(\d+) pass\n(?: *(\d+) skip\n)? *(\d+) fail$/gm);
+    default:
+      return undefined;
+  }
+}
+
+export const kinds = ['cold', 'warm', 'edited'];
+export const median = (values) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+// Use unrounded seconds from a complete job. Never pool timings across
+// machines or let one missing sample change the mix of rounds for a tool.
+export function score(project, edit, samples, readLog, expected = {}) {
+  const language = languageOf(project, edit);
+  const row = { project, language, countsChecked: true };
+  const omit = (reason) => ({ project, language, reason });
+  if (!language) return omit('unrecognized language');
+  const variants = ['plain', 'native', 'supercov'];
+  if (samples.some(({ variant }) => variant === 'before')) variants.push('before');
+  const failed = samples.find((run) => variants.includes(run.variant) && run.status !== 0);
+  if (failed) return omit(`${failed.kind} ${failed.round} ${failed.variant} exited ${failed.status}`);
+  // The warm-up for the repeat median still has to run the same tests.
+  for (const kind of [...kinds, 'second']) {
+    const runs = samples.filter((run) => run.kind === kind);
+    const rounds = new Map();
+    for (const { variant, seconds, round } of runs) {
+      if (!variants.includes(variant)) continue;
+      if (!(seconds > 0 && Number.isFinite(seconds))) return omit(`invalid time for ${variant}`);
+      if (!rounds.has(round)) rounds.set(round, new Map());
+      const set = rounds.get(round);
+      if (set.has(variant)) return omit(`duplicate ${kind} ${round} ${variant}`);
+      set.set(variant, seconds);
+    }
+    if (!rounds.size) return omit(`missing ${kind} runs`);
+    if (expected[kind] !== undefined && rounds.size !== expected[kind]) {
+      return omit(`expected ${expected[kind]} ${kind} rounds, found ${rounds.size}`);
+    }
+    for (const [round, set] of rounds) {
+      if (set.size !== variants.length) return omit(`incomplete ${kind} round ${round}`);
+      const counts = variants.map((variant) => testCounts(project, readLog(`${kind}-${round}-${variant}`)));
+      if (counts.some((value) => !value)) row.countsChecked = false;
+      const seen = new Set(counts.filter(Boolean).map(String));
+      if (seen.size > 1 || counts.some((value) => value?.every((n) => n === 0))) {
+        const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
+        return omit(`check test counts in ${kind} round ${round} (${results})`);
+      }
+    }
+    if (kind === 'second') continue;
+    row[kind] = Object.fromEntries(variants.map((variant) =>
+      [variant, median([...rounds.values()].map((set) => set.get(variant)))]));
+  }
+  return row;
+}
