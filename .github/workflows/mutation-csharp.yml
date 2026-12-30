@@ -1,43 +1,16 @@
-name: C# mutation validation
-
-# Stryker.NET 5.2.0 against `supercov mutants` on the public projects in
-# benchmarks/mutation-csharp/projects.json, one after the other on one runner,
-# then every mutant's verdicts joined, each disagreement written into the
-# source and the project's own tests run on it. See
-# docs/design/csharp-mutation.md.
-
-on:
-  push:
-    branches: [bench/mutation-csharp]
-    paths:
-      - .github/workflows/mutation-csharp.yml
-      - benchmarks/mutation-csharp/**
-  workflow_dispatch:
-    inputs:
-      suite:
-        type: choice
-        description: Projects to compare
-        default: all
-        options: [all, web, filtered, recheck]
-
+name: Require a C# CPU reading before increasing concurrency
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: mutation-csharp-${{ github.ref }}
-  cancel-in-progress: true
-
-# A cache whose download stalls is given up after three minutes a segment, and
-# the job goes on without it: a cache only saves time.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  actions: read
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p supercov
@@ -45,25 +18,21 @@ jobs:
         with:
           name: supercov-bin
           path: target/release/supercov
-
-  compare:
+  startup:
     needs: build
-    name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    # Leave ten minutes for the logs even when the comparison times out.
-    timeout-minutes: ${{ matrix.project == 'eshop' && 190 || 130 }}
+    timeout-minutes: 85
     strategy:
       fail-fast: false
       matrix:
-        project: >-
-          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
-              inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
-              inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
-              '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
+        include:
+          - name: startup
+            file: src/Web/Program.cs
+            count: 79
+          - name: data
+            file: src/Infrastructure/Data/CatalogContextSeed.cs
+            count: 68
     steps:
-      - uses: actions/checkout@v6
-      # Some of the projects' global.json names an SDK, or their tests a
-      # framework, older than the newest.
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: |
@@ -74,16 +43,101 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
-          path: ${{ runner.temp }}/bin
-      - run: python3 -m unittest discover -s benchmarks/mutation-csharp
-      - timeout-minutes: ${{ matrix.project == 'eshop' && 180 || 120 }}
-        run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+          run-id: 52850740797
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/before
+      - uses: actions/download-artifact@v4
         with:
-          name: ${{ matrix.project }}
-          path: |
-            ${{ runner.temp }}/out/summary.json
-            ${{ runner.temp }}/out/supercov*.jsonl
-            ${{ runner.temp }}/out/times.jsonl
-            ${{ runner.temp }}/out/stryker/**/mutation-report.json
+          name: supercov-bin
+          path: ${{ runner.temp }}/after
+      - name: Run both builds on clean copies
+        env:
+          FILE: ${{ matrix.file }}
+          COUNT: ${{ matrix.count }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP"/{before,after}/supercov
+          git clone -q https://github.com/NimblePros/eShopOnWeb clean
+          git -C clean checkout -q 8a1b25fbb6d1597debbff19489ba9cf2560c0416
+          mkdir out
+          nproc >out/processors
+          (cd clean && dotnet restore tests/FunctionalTests/FunctionalTests.csproj) >out/restore.log
+          for pair in 1-before 2-after 3-after 4-before; do
+            cmd="$RUNNER_TEMP/${pair#*-}/supercov"
+            cp -R clean "$pair"
+            (
+              cd "$pair"
+              out="$RUNNER_TEMP/out/$pair"
+              mkdir "$out"
+              SUPERCOV_MUTANTS=1 "$cmd" -- dotnet test --project tests/FunctionalTests/FunctionalTests.csproj -f net11.0 > "$out/test.log" 2>&1
+              "$cmd" runs latest --json | jq -e '.data | select(.valid and (.stale|not) and (.testExitCode==0) and (.measurement.evidenceCorruptions == 0 or .measurement.evidenceCorruptions == [])) | .testOutcomes | select(.passed==87 and .failed==0 and .flaky==0 and .interrupted==0 and .unknown==0 and .unstarted==0)' > "$out/tests"
+              /usr/bin/time -v -o "$out/time" "$cmd" runs latest mutants test --file "$FILE" > "$out/strong.log" 2>&1
+              cat "$out/time"
+              "$cmd" runs latest mutants --format jsonl | jq -c --arg file "$FILE" 'select(.file==$file)' > "$out/verdicts.jsonl"
+              jq -se --argjson count "$COUNT" 'length==$count and all(.[]; .strong.status!=null)' "$out/verdicts.jsonl"
+              jq -r '[.id,.weak.reach,.weak.infection,.strong.status]|@tsv' "$out/verdicts.jsonl" | sort > "$out/statuses"
+            )
+          done
+          for f in out/*/statuses;do diff -u out/1-before/statuses "$f";done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/out
+  timers:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov-bin
+          run-id: 52850740797
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/before
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov-bin
+          path: ${{ runner.temp }}/after
+      - name: Run both builds on clean copies
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP"/{before,after}/supercov
+          git clone -q https://github.com/App-vNext/Polly clean
+          git -C clean checkout -q 63b0c8b820679e060cfa7414ad91a85805643cb9
+          sed -i -E '/<_TestingPlatformCommandLineArguments.*--coverage|<TestResultsDirectory>/d' clean/eng/Test.targets
+          mkdir out
+          nproc >out/processors
+          (cd clean && dotnet restore test/Polly.Core.Tests/Polly.Core.Tests.csproj) >out/restore.log
+          for pair in 1-before 2-after 3-after 4-before; do
+            cmd="$RUNNER_TEMP/${pair#*-}/supercov"
+            cp -R clean "$pair"
+            (
+              cd "$pair"
+              out="$RUNNER_TEMP/out/$pair"
+              mkdir "$out"
+              SUPERCOV_MUTANTS=1 "$cmd" -- dotnet test --project test/Polly.Core.Tests/Polly.Core.Tests.csproj -f net10.0 > "$out/test.log" 2>&1
+              "$cmd" runs latest --json | jq -e '.data | select(.valid and (.stale|not) and (.testExitCode==0) and (.measurement.evidenceCorruptions == 0 or .measurement.evidenceCorruptions == [])) | .testOutcomes | select(.passed==825 and .failed==0 and .flaky==0 and .interrupted==0 and .unknown==0 and .unstarted==0)' > "$out/tests"
+              /usr/bin/time -v -o "$out/time" "$cmd" runs latest mutants test > "$out/strong.log" 2>&1
+              cat "$out/time"
+              "$cmd" runs latest mutants --format jsonl > "$out/verdicts.jsonl"
+              jq -se 'length==1051 and all(.[]; .strong.status!=null)' "$out/verdicts.jsonl"
+              jq -r '[.id,.weak.reach,.weak.infection,.strong.status]|@tsv' "$out/verdicts.jsonl" | sort > "$out/statuses"
+            )
+          done
+          for f in out/*/tests;do diff -u out/1-before/tests "$f";done
+          for f in out/*/statuses;do diff -u out/1-before/statuses "$f";done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: polly
+          path: ${{ runner.temp }}/out
