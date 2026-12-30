@@ -69,28 +69,51 @@ def timed(label, command, at, **env):
     code = subprocess.run(command, cwd=at, env={**os.environ, **env}).returncode
     seconds = round(time.monotonic() - begun, 1)
     print(f"{name}: {label}: {seconds} s, exit {code}", flush=True)
+    with (out / "times.jsonl").open("a") as log:
+        print(json.dumps({"command": label, "seconds": seconds, "exit": code}), file=log)
+    if code:
+        sys.exit(f"{name}: {label} failed, no speed comparison")
     return seconds
 
 
 target = ["--project", project["test"]] if project["platform"] == "mtp" else [project["test"]]
 test = ["dotnet", "test", *target, "-f", project["framework"]]
+# Pass the same selection to Supercov, Stryker and the independent replay.
+selection = project.get("filter")
+if selection:
+    test.extend(["--filter", selection])
 
 
 def with_supercov():
     at = clone("supercov")
     leave_out(at)
     seconds = []
-    for _ in ("first", "again"):
+    rounds = []
+    for suffix in ("-first", ""):
         measured = timed("Supercov measures", [supercov, "--", *test], at, SUPERCOV_MUTANTS="1")
         tried = timed("Supercov tries its mutants", [supercov, "runs", "latest", "mutants", "test"], at)
         seconds.append(round(measured + tried, 1))
-    listed = subprocess.run(
-        [supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at, stdout=subprocess.PIPE, check=True
-    ).stdout
-    (out / "supercov.jsonl").write_bytes(listed)
-    # The pass's verdict, or what the run's coverage decided before it.
-    mutants = map(json.loads, listed.splitlines())
-    return seconds, [(mutant["id"], (mutant.get("strong") or mutant)["status"]) for mutant in mutants]
+        listed = subprocess.run(
+            [supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at, stdout=subprocess.PIPE, check=True
+        ).stdout
+        (out / f"supercov{suffix}.jsonl").write_bytes(listed)
+        rounds.append(verdicts(listed))
+    first, again = rounds
+    if first.keys() != again.keys():
+        sys.exit(f"{name}: the mutants changed between rounds")
+    return seconds, list(first.items()), again
+
+
+def verdicts(listed):
+    rows = {}
+    for mutant in map(json.loads, listed.splitlines()):
+        key = mutant["id"]
+        if key in rows:
+            raise ValueError(f"duplicate mutant {key}")
+        rows[key] = (mutant.get("strong") or mutant)["status"]
+    if not rows:
+        raise ValueError("no mutants")
+    return rows
 
 
 def annotate(at):
@@ -114,7 +137,9 @@ def with_stryker():
         str(tools / "dotnet-stryker"),
         *("--project", Path(project["source"]).name, "--target-framework", project["framework"]),
         *("-r", "json", "--output", str(out / "stryker"), "--test-runner", settings["runner"]),
-        *("--concurrency", str(settings["concurrency"]), *settings["options"]),
+        *(["--concurrency", str(settings["concurrency"])] if "concurrency" in settings else []),
+        *(["--test-case-filter", selection] if selection else []),
+        *settings["options"],
     ]
     seconds = timed("Stryker.NET", command, (at / project["test"]).parent, **settings["environment"])
     report = json.loads(next((out / "stryker").rglob("mutation-report.json")).read_text())
@@ -188,14 +213,20 @@ def by_hand(disagreements):
         yield {"place": place, "operator": kind, "byHand": truth, "isSupercovs": is_ours, "supercov": ours, "stryker": theirs}
 
 
-times, ours = with_supercov()
+times, ours, again = with_supercov()
 stryker_time, theirs = with_stryker()
 # Room for the last clone, on a runner's small disk.
 shutil.rmtree(work / "stryker")
 pairs = [pair for pair in joined(ours, theirs) if {pair[2], pair[3][2]} <= FOUND | NOT_FOUND]
+if not pairs:
+    sys.exit(f"{name}: no shared verdicts")
 differ = [pair for pair in pairs if (pair[2] in FOUND) != (pair[3][2] in FOUND)]
 summary = {
     "project": name,
+    "filter": selection,
+    "changedOnRepeat": [
+        {"id": key, "first": status, "again": again[key]} for key, status in ours if status != again[key]
+    ],
     "seconds": {"supercov": times, "stryker": stryker_time},
     "supercov": Counter(status for _, status in ours),
     "stryker": Counter(row[3] for row in theirs),

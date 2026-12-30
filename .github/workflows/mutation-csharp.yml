@@ -13,6 +13,12 @@ on:
       - .github/workflows/mutation-csharp.yml
       - benchmarks/mutation-csharp/**
   workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        description: Projects to compare
+        default: all
+        options: [all, web, filtered, recheck]
 
 permissions:
   contents: read
@@ -48,7 +54,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [guardclauses, morelinq, fluentvalidation, polly, serilog]
+        project: >-
+          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
+              inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
+              inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
+              '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
     steps:
       - uses: actions/checkout@v6
       # Some of the projects' global.json names an SDK, or their tests a
@@ -71,5 +81,6 @@ jobs:
           name: ${{ matrix.project }}
           path: |
             ${{ runner.temp }}/out/summary.json
-            ${{ runner.temp }}/out/supercov.jsonl
+            ${{ runner.temp }}/out/supercov*.jsonl
+            ${{ runner.temp }}/out/times.jsonl
             ${{ runner.temp }}/out/stryker/**/mutation-report.json

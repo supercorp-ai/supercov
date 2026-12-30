@@ -9,13 +9,11 @@
     "stryker": {
       "runner": "vstest",
       "concurrency": 8,
-      "options": [
-        "--test-case-filter",
-        "FullyQualifiedName!~ReturnsExpectedValueWhenGivenValidSqlDateTime"
-      ],
+      "options": [],
       "environment": {},
       "annotate": false
-    }
+    },
+    "filter": "FullyQualifiedName!~ReturnsExpectedValueWhenGivenValidSqlDateTime"
   },
   "morelinq": {
     "repo": "https://github.com/morelinq/MoreLINQ",
@@ -68,7 +66,8 @@
       "options": [],
       "environment": {},
       "annotate": false
-    }
+    },
+    "filter": "FullyQualifiedName!~ILoggerDefaultMethodsShouldBeInSyncWithLogger"
   },
   "fluentvalidation": {
     "repo": "https://github.com/FluentValidation/FluentValidation",
@@ -83,6 +82,20 @@
       "options": [],
       "environment": {},
       "annotate": true
+    }
+  },
+  "eshop": {
+    "repo": "https://github.com/NimblePros/eShopOnWeb",
+    "sha": "8a1b25fbb6d1597debbff19489ba9cf2560c0416",
+    "test": "tests/FunctionalTests/FunctionalTests.csproj",
+    "source": "src/Web/Web.csproj",
+    "framework": "net11.0",
+    "platform": "mtp",
+    "stryker": {
+      "runner": "mtp",
+      "options": [],
+      "environment": {},
+      "annotate": false
     }
   }
 }
