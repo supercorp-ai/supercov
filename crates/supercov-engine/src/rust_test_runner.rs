@@ -145,25 +145,31 @@ fn rust_event_runs<'a>(
         }
         runs.decisions.push((&decision.id, keys));
     }
-    if !witnessed.is_empty() {
-        let mut previous = 0;
-        runs.data = if packing.is_some() {
+    let mut previous = 0;
+    let mut last_phase = None;
+    runs.data = match packing {
+        Some(_) if !witnessed.is_empty() => {
             References::Packed(crate::result_ids::PackedEvents::new(witnessed.len()))
-        } else {
-            References::Plain(Vec::with_capacity(4 * witnessed.len()))
-        };
-        for group in witnessed.chunk_by(|a, b| a.phase == b.phase) {
-            let at = runs.phases.len() as i64;
-            runs.phases.push(&phases[group[0].phase].id);
-            for (index, event) in group.iter().enumerate() {
-                let delta = event.sequence - previous;
-                previous = event.sequence;
-                match &mut runs.data {
-                    References::Plain(data) => data.extend([delta, at, 1, event.reference]),
-                    References::Packed(data) => data.push(delta, at, event.reference, index == 0),
-                }
-            }
         }
+        _ => References::Plain(Vec::with_capacity(4 * witnessed.len())),
+    };
+    for event in witnessed {
+        // Re-entering a phase starts another run, even when it was seen
+        // earlier. Keep events in observation order across threads.
+        let first = last_phase != Some(event.phase);
+        if first {
+            runs.phases.push(&phases[event.phase].id);
+            last_phase = Some(event.phase);
+        }
+        let at = runs.phases.len() as i64 - 1;
+        let delta = event.sequence - previous;
+        previous = event.sequence;
+        match &mut runs.data {
+            References::Plain(data) => data.extend([delta, at, 1, event.reference]),
+            References::Packed(data) => data.push(delta, at, event.reference, first),
+        }
+    }
+    if !witnessed.is_empty() {
         return Some(RustEventRuns {
             hits: RecordedHits::of(&snapshot.hits, packing),
             comparisons: &snapshot.comparisons,

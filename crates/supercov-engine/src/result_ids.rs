@@ -626,6 +626,10 @@ mod tests {
 
     #[test]
     fn event_references_preserve_every_sequence_jump_and_phase() {
+        assert_eq!(
+            unpacked(&[], &PackedEvents::new(0).0).as_deref(),
+            Some("[]")
+        );
         let mut events = PackedEvents::new(5);
         events.push(1, 0, 0, true);
         events.push(1, 0, -1, false);
