@@ -8,7 +8,7 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
-import { goResults, junitCounts, median, score } from './coverage-score.mjs';
+import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -754,8 +754,13 @@ function shell(cwd, command, label, mayFail = false) {
   });
   const seconds = Number(process.hrtime.bigint() - started) / 1e9;
   writeFileSync(join(output, 'logs', `${label}.log`), `$ ${command}\nexit ${result.status}\n${result.stdout}${result.stderr}`);
-  if (!mayFail) assert.equal(result.status, 0, `${label} failed (exit ${result.status}): see logs/${label}.log\n${(result.stdout + result.stderr).slice(-3000)}`);
-  return { seconds, status: result.status, text: result.stdout + result.stderr };
+  const run = { seconds, status: result.status, text: result.stdout + result.stderr };
+  if (!mayFail) checkExit(run, label);
+  return run;
+}
+
+function checkExit(run, label) {
+  assert.equal(run.status, 0, `${label} failed (exit ${run.status}): see logs/${label}.log\n${run.text.slice(-3000)}`);
 }
 
 // Setups download from registries that fail now and then (Maven
@@ -867,12 +872,23 @@ const configured = (kind, dir, command) =>
 
 // Only the reports returned to the project count, never another copy in
 // Supercov's workspace. The runner must have written reports this time.
-function timed(directory, command, label, mayFail) {
+const failures = [];
+function timed(directory, command, kind, round, variant) {
+  const label = `${kind}-${round}-${variant}`;
   const check = process.env.SPEED_SCORE && name.startsWith('jvm-');
   const reports = () => globSync(['{,*/}target/surefire-reports/TEST-*.xml', '*/build/test-results/test/TEST-*.xml'], { cwd: directory })
     .map((file) => join(directory, file));
   const last = check && new Map(reports().map((file) => [file, statSync(file).mtimeMs]));
-  const run = shell(directory, command, label, mayFail);
+  const run = shell(directory, command, label, true);
+  if (run.status !== 0) {
+    // A failed test can stop the job before the final score. Leave an
+    // exclusion in the summary even if a run or a report is missing.
+    if (process.env.SPEED_SCORE) {
+      failures.push({ variant, kind, round, status: run.status });
+      writeFileSync(process.env.SPEED_SCORE, JSON.stringify(failedCommands(name, project.edit, failures)));
+    }
+    if (variant !== 'native') checkExit(run, label);
+  }
   if (check && run.status === 0) {
     const files = reports();
     assert.ok(files.length, `${label} wrote no JUnit reports`);
@@ -888,7 +904,7 @@ function timed(directory, command, label, mayFail) {
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const before = configured(kind, plainDir, project.configure);
-    const { seconds, status } = timed(plainDir, project.test, `${kind}-${round}-plain`);
+    const { seconds, status } = timed(plainDir, project.test, kind, round, variant);
     record({ project: name, variant, round, kind, seconds: before + seconds, status });
     return;
   }
@@ -897,7 +913,7 @@ function measure(variant, round, kind) {
     const file = report.file && join(native, project.nativeReport ?? report.file);
     if (file) rmSync(file, { force: true });
     const before = configured(kind, native, project.nativeConfigure);
-    const { seconds, status, text } = timed(native, project.native, `${kind}-${round}-native`, true);
+    const { seconds, status, text } = timed(native, project.native, kind, round, variant);
     const written = file ? (existsSync(file) ? readFileSync(file, 'utf8') : '') : text;
     assert.match(written, project.covered ?? report.covered, `${kind}-${round}-native measured nothing: ${file ?? 'its output'} shows no covered code`);
     record({ project: name, variant, round, kind, seconds: before + seconds, status });
@@ -905,7 +921,7 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, `${kind}-${round}-${variant}`);
+  const { seconds, status } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, kind, round, variant);
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
