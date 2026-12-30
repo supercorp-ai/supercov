@@ -1179,7 +1179,14 @@ final class StockTests: XCTestCase {
     func testAFirst() { Self.isReady = true }
     func testBReady() { XCTAssertTrue(Self.isReady && ready()) }
     func testLast() { XCTAssertEqual(last([1, 2]), 2) }
-    func testLastOfOne() { XCTAssertEqual(last([1]), 1) }
+    // Give the other test of last a chance to fail first. Both
+    // selections also run a test that uses ready without checking it.
+    func testLastOfOne() {
+        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertEqual(last([1]), 1)
+        _ = ready()
+    }
+    func testRead() { _ = ready() }
     func testRare() {
         if ProcessInfo.processInfo.environment["PASS"] == "" { XCTAssertTrue(rare()) }
     }

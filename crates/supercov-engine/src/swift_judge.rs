@@ -728,6 +728,48 @@ fn apart(noticed: &[Said], mut ask: impl FnMut(usize, bool) -> Ended) -> Said {
     Said::Survived
 }
 
+/// A short first group is worth its process only where a long selection
+/// follows it. Keep the plan's order within the group. Charge a millisecond
+/// even to tests that finished within a tick of the clock.
+fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usize> {
+    let mut budget = 50;
+    let mut short = Vec::new();
+    let mut left = 0u64;
+    for &test in tests {
+        let cost = milliseconds(test).max(1);
+        if cost <= budget {
+            short.push(test);
+            budget -= cost;
+        } else {
+            left = left.saturating_add(cost);
+        }
+    }
+    if left < 500 {
+        short.clear();
+    }
+    short
+}
+
+/// A short group can establish a kill, never a survival. A missing
+/// bundle, an unnamed failure or a failed control leaves the full
+/// selection to decide.
+fn confirmed_failure(
+    group: &[usize],
+    launch: impl Fn(&[usize]) -> Option<Start>,
+    changed: impl Fn(&Start) -> Ended,
+    identify: impl Fn(&str, Option<&str>, &[usize]) -> Option<usize>,
+    passes: impl Fn(&Start) -> bool,
+) -> Option<Said> {
+    let start = launch(group)?;
+    let Ended::Failed(line, running) = changed(&start) else {
+        return None;
+    };
+    let by = identify(&line, running.as_deref(), &start.tests)?;
+    let test = launch(&[by])?;
+    (passes(&start) && passes(&test) && matches!(changed(&test), Ended::Failed(..)))
+        .then_some(Said::Killed { line, by: Some(by) })
+}
+
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
     fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize) -> usize {
@@ -746,7 +788,9 @@ impl Trial<'_> {
                 return;
             }
             let started = Instant::now();
-            let said = self.tried(mutant);
+            let early = self.short_failure(mutant);
+            let confirmed = early.is_some();
+            let said = early.unwrap_or_else(|| self.tried(mutant));
             let Said::Killed { line, by } = &said else {
                 if matches!(said, Said::Late(_)) && self.held_up(mutant, 2) {
                     alone
@@ -758,7 +802,7 @@ impl Trial<'_> {
                 }
                 return;
             };
-            if self.again(mutant, *by) {
+            if confirmed || self.again(mutant, *by) {
                 self.record(mutant, &said, started);
                 killed
                     .lock()
@@ -820,6 +864,28 @@ impl Trial<'_> {
             self.record(mutant, &self.compared(mutant, true), started);
         }
         doubts
+    }
+
+    /// XCTest decides the order of the test names it is given. Ask the
+    /// cheap tests first when otherwise they would wait behind long ones.
+    /// Only a named failure, reproduced on its own with both unmutated
+    /// controls passing, can end the search. Everything else, even a
+    /// timeout, goes to the ordinary full selection.
+    fn short_failure(&self, mutant: &Judged) -> Option<Said> {
+        if mutant.tests.len() < 2 || !mutant.tests.iter().all(|i| self.tests[*i].is_xctest) {
+            return None;
+        }
+        let short = first_group(&mutant.tests, |i| self.tests[i].milliseconds);
+        if short.is_empty() {
+            return None;
+        }
+        confirmed_failure(
+            &short,
+            |tests| self.starts_of(tests, false).into_iter().next(),
+            |start| self.one(start, mutant.number),
+            |line, running, tests| self.culprit(line, running, tests),
+            |start| self.passes(start),
+        )
     }
 
     /// Whether the tests of a mutant that is late take that `part` of their
@@ -1578,6 +1644,61 @@ mod tests {
         assert_eq!(once, passed);
         assert_eq!(with_room(&room, 3, 5, |_| None), out_of_memory(5));
         assert_eq!(with_room(&room, 3, 3, |_| None), out_of_memory(3));
+    }
+
+    #[test]
+    fn only_long_selections_get_a_short_first_group() {
+        let costs = [5, 800, 44, 0, 7];
+        let first = |order: &[usize]| first_group(order, |test| costs[test]);
+        assert_eq!(first(&[0, 1, 2, 3, 4]), [0, 2, 3]);
+        assert_eq!(first(&[4, 3, 0, 2, 1]), [4, 3, 0]);
+        assert!(first(&[2, 0, 4]).is_empty());
+        assert!(first(&[1]).is_empty());
+    }
+
+    #[test]
+    fn a_short_selection_needs_a_repeated_named_failure_and_both_controls() {
+        let failed = Ended::Failed("mismatch".into(), Some("testThird".into()));
+        let confirm = |missing, named, group: &Ended, alone: &Ended, unsound| {
+            confirmed_failure(
+                &[1, 3],
+                |tests| {
+                    (tests.len() != missing).then(|| Start {
+                        program: PathBuf::from("tests"),
+                        arguments: Vec::new(),
+                        tests: tests.to_vec(),
+                    })
+                },
+                |start| match start.tests.as_slice() {
+                    [1, 3] => group.clone(),
+                    [3] => alone.clone(),
+                    unexpected => panic!("unexpected selection {unexpected:?}"),
+                },
+                |line, running, tests| {
+                    assert_eq!((line, running), ("mismatch", Some("testThird")));
+                    assert_eq!(tests, [1, 3]);
+                    named
+                },
+                |start| start.tests.len() != unsound,
+            )
+        };
+        let by = Some(3);
+        assert_eq!(
+            confirm(0, by, &failed, &failed, 0),
+            Some(Said::Killed {
+                line: "mismatch".into(),
+                by
+            }),
+        );
+        assert_eq!(confirm(0, None, &failed, &failed, 0), None);
+        for size in [1, 2] {
+            assert_eq!(confirm(size, by, &failed, &failed, 0), None);
+            assert_eq!(confirm(0, by, &failed, &failed, size), None);
+        }
+        for other in [Ended::Passed, Ended::Short, Ended::Late("timeout".into())] {
+            assert_eq!(confirm(0, by, &other, &failed, 0), None);
+            assert_eq!(confirm(0, by, &failed, &other, 0), None);
+        }
     }
 
     #[test]
