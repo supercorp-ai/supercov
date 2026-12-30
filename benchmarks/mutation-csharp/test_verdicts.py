@@ -1,6 +1,6 @@
 import unittest
 
-from verdicts import compare, verdicts
+from verdicts import COMMENT, compare, edited, stryker_rows, verdicts
 
 
 ID = "Foo.cs:1:4-1:9:BooleanLiteral:false"
@@ -26,3 +26,23 @@ class Verdicts(unittest.TestCase):
         for again, theirs in (({}, OTHER), (one, OTHER * 2), ({ID: "unviable"}, OTHER)):
             with self.assertRaises(ValueError):
                 compare(one, again, theirs)
+
+    def test_locations_skip_only_added_comments(self):
+        at = {"start": {"line": 5, "column": 4}, "end": {"line": 6, "column": 10}}
+        mutant = dict(location=at, mutatorName="Statement", replacement=";", status="Killed")
+        entry = dict(source=f"  {COMMENT}\n[A]\n\t{COMMENT}\r\n[B]\nx\ny", mutants=[mutant])
+        mapped, = stryker_rows("a.cs", entry, True)
+        self.assertEqual(mapped[0], ("a.cs", 3, 4, 4, 10))
+        unchanged, = stryker_rows("a.cs", entry, False)
+        self.assertEqual(unchanged[0], ("a.cs", 5, 4, 6, 10))
+        at["start"]["line"] = 3
+        with self.assertRaisesRegex(ValueError, "benchmark comment"):
+            list(stryker_rows("a.cs", entry, True))
+
+    def test_replay_preserves_bom_and_crlf_and_uses_utf16_columns(self):
+        data = '\ufeff// C#\r\n"🌱" == x;\r\n'.encode()
+        self.assertEqual(edited(data, ("a.cs", 2, 6, 2, 8), "!="), data.replace(b"==", b"!="))
+        self.assertEqual(edited(b"a\nb", ("a.cs", 1, 1, 2, 2), "c"), b"c")
+        for place in [(0, 1, 1, 1), (2, 6, 2, 6), (2, 3, 2, 7), (2, 1, 2, 99)]:
+            with self.assertRaises(ValueError):
+                edited(data, ("a.cs", *place), "!=")

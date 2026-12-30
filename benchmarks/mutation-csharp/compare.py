@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from verdicts import FOUND, compare, verdicts
+from verdicts import COMMENT, FOUND, compare, edited, stryker_rows, verdicts
 
 STRYKER = "5.2.0"
 supercov, name, out = str(Path(sys.argv[1]).resolve()), sys.argv[2], Path(sys.argv[3]).resolve()
@@ -82,7 +82,9 @@ def annotate(at):
     copies: its own switches do not compile in the copy."""
     for source in (at / project["source"]).parent.rglob("*.cs"):
         text = source.read_text(encoding="utf-8-sig")
-        mark = r"\1// Stryker disable once all : copied by a source generator\n\1\2"
+        if COMMENT in text:
+            raise ValueError(f"benchmark comment already present in {source}")
+        mark = rf"\1{COMMENT}\n\1\2"
         marked = re.sub(r"(?m)^([ \t]*)(\[Zomp\.SyncMethodGenerator)", mark, text)
         if marked != text:
             source.write_text(marked, encoding="utf-8")
@@ -108,10 +110,7 @@ def with_stryker():
     for file, entry in report["files"].items():
         # A path of the clone, whole or from its root on.
         file = os.path.relpath(file, at) if os.path.isabs(file) else file
-        for mutant in entry["mutants"]:
-            start, end = mutant["location"]["start"], mutant["location"]["end"]
-            place = (file, start["line"], start["column"], end["line"], end["column"])
-            rows.append((place, mutant["mutatorName"], mutant["replacement"], mutant["status"]))
+        rows.extend(stryker_rows(file, entry, settings["annotate"]))
     return seconds, rows
 
 
@@ -125,12 +124,11 @@ def by_hand(disagreements):
         file, line, column, end_line, end_column = place
         path = at / file
         own = path.read_bytes()
-        text = own.decode("utf-8-sig")
-        starts = [0, *(match.end() for match in re.finditer("\n", text))]
-        start, end = starts[line - 1] + column - 1, starts[end_line - 1] + end_column - 1
-        path.write_text(text[:start] + code + text[end:], encoding="utf-8", newline="")
-        ran = subprocess.run(test, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        path.write_bytes(own)
+        try:
+            path.write_bytes(edited(own, place, code))
+            ran = subprocess.run(test, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        finally:
+            path.write_bytes(own)
         broken = b"error CS" in ran.stdout
         truth = "does not compile" if broken else "killed" if ran.returncode else "survived"
         print(f"{name}: by hand {truth}, Supercov {ours}, Stryker.NET {theirs}: {file}:{line}:{column} {kind}", flush=True)

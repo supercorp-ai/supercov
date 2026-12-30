@@ -30,6 +30,49 @@ OPERATORS = [
     ("Pre", "UpdateOperator"),
 ]
 
+COMMENT = "// Stryker disable once all : copied by a source generator"
+
+
+def stryker_rows(file, entry, annotated):
+    """Stryker.NET reports lines in the copy with our extra comments."""
+    added = set()
+    if annotated:
+        added = {n for n, line in enumerate(entry["source"].split("\n"), 1) if line.strip() == COMMENT}
+
+    def position(where):
+        line = where["line"]
+        if line in added:
+            raise ValueError(f"mutation on a benchmark comment at {file}:{line}")
+        return line - sum(mark < line for mark in added), where["column"]
+
+    for mutant in entry["mutants"]:
+        at = mutant["location"]
+        place = (file, *position(at["start"]), *position(at["end"]))
+        yield place, mutant["mutatorName"], mutant["replacement"], mutant["status"]
+
+
+def edited(source, place, code):
+    """Roslyn's columns count UTF-16 code units. Keep the original BOM and line endings."""
+    bom = b"\xef\xbb\xbf" if source.startswith(b"\xef\xbb\xbf") else b""
+    text = source[len(bom):].decode()
+    lines = text.split("\n")
+
+    def index(line, column):
+        if not 1 <= line <= len(lines) or column < 1:
+            raise ValueError(f"bad position in {place}")
+        units = lines[line - 1].removesuffix("\r").encode("utf-16-le")
+        end = 2 * (column - 1)
+        if end > len(units):
+            raise ValueError(f"bad column in {place}")
+        return sum(len(s) + 1 for s in lines[:line - 1]) + len(units[:end].decode("utf-16-le"))
+
+    _, line, column, end_line, end_column = place
+    start, end = index(line, column), index(end_line, end_column)
+    if start >= end:
+        raise ValueError(f"empty or reversed change at {place}")
+    return bom + (text[:start] + code + text[end:]).encode()
+
+
 def verdicts(listed):
     rows = {}
     for mutant in map(json.loads, listed.splitlines()):

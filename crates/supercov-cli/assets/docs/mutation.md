@@ -1497,7 +1497,7 @@ time by Supercov's first time.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | GuardClauses (xUnit) | 284 | 271 | 271 | 62.5 s | 17.1 / 8.9 s | 3.7x |
 | MoreLINQ (NUnit) | 2,424 | 2,171 | 2,155 | 238.8 s | 88.4 / 69.5 s | 2.7x |
-| FluentValidation (xUnit) | 4,871 | 4,605 | 4,598 | 2,468.6 s | 141.8 / 132.5 s | 17.4x |
+| FluentValidation (xUnit) | 4,871 | 4,649 | 4,642 | 2,468.6 s | 141.8 / 132.5 s | 17.4x |
 | Polly.Core (xUnit) | 1,051 | 937 | 937 | 851.4 s | 178.4 / 180.3 s | 4.8x |
 | Serilog (xUnit) | 2,358 | 2,175 | 2,169 | 820.8 s | 343.5 / 271.0 s | 2.4x |
 
@@ -1506,7 +1506,9 @@ Joined counts changes with a verdict from both tools. In the
 MoreLINQ and FluentValidation account for 23 disagreements. Applying each
 change to the source and running the tests gave Supercov's result in 20
 cases. Three changes failed to compile. The earlier workflow saved only
-Supercov's second set of verdicts.
+Supercov's second set of verdicts. For FluentValidation we mapped the
+lines after the comments added for Stryker.NET back to the original source.
+This recovered 44 more shared changes, all with the same verdict.
 
 We dropped two results from that run. On Serilog two tests failed before
 Supercov tried any changes. On GuardClauses only Stryker.NET skipped
