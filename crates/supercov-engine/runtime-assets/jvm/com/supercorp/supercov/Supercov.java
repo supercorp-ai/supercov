@@ -125,8 +125,12 @@ public final class Supercov {
 
     /** Adds what a sweep found to what this record holds. */
     void add(long[][] swept) {
-      probes = packed(merged(unpacked(probes), swept[0], true));
-      vectors = packed(merged(unpacked(vectors), swept[1], false));
+      if (swept[0].length > 0) {
+        probes = packed(probes.length == 0 ? swept[0] : merged(unpacked(probes), swept[0], true));
+      }
+      if (swept[1].length > 0) {
+        vectors = packed(vectors.length == 0 ? swept[1] : merged(unpacked(vectors), swept[1], false));
+      }
     }
 
     boolean empty() {
@@ -145,6 +149,14 @@ public final class Supercov {
   }
 
   private static final byte[] NOTHING = new byte[0];
+  private static final long[] EMPTY = new long[0];
+
+  // Sweeps and packing run under the class monitor. Reuse up to 64 KiB
+  // per scratch array. Each result gets its own copy of the used prefix:
+  // switchSetup needs a sweep to outlive the next two sweeps.
+  private static long[] probeBuffer = new long[64];
+  private static long[] vectorBuffer = new long[16];
+  private static byte[] packingBuffer = NOTHING;
 
   /// Each distinct content `packed` returned, by itself: the invocations of a
   /// parameterized test mostly reach the same code, and hold it once.
@@ -161,7 +173,14 @@ public final class Supercov {
       return NOTHING;
     }
     // A long takes ten bytes at most.
-    byte[] out = new byte[pairs.length * 10];
+    int room = pairs.length * 10;
+    byte[] out = packingBuffer;
+    if (out.length < room) {
+      out = new byte[room];
+      if (room <= 65536) {
+        packingBuffer = out;
+      }
+    }
     int size = 0;
     long before = 0;
     for (int at = 0; at < pairs.length; at++) {
@@ -220,12 +239,6 @@ public final class Supercov {
    * second number seen with it is a pair of its own.
    */
   private static long[] merged(long[] left, long[] right, boolean bits) {
-    if (left.length == 0) {
-      return right;
-    }
-    if (right.length == 0) {
-      return left;
-    }
     long[] out = new long[left.length + right.length];
     int size = 0;
     int l = 0;
@@ -271,8 +284,8 @@ public final class Supercov {
     seen = new ArrayList<>();
     runWide = new ArrayList<>();
     for (int i = 0; i < conditions.length; i++) {
-      seen.add(new long[0]);
-      runWide.add(new long[0]);
+      seen.add(EMPTY);
+      runWide.add(EMPTY);
     }
     records.clear();
     shared.clear();
@@ -497,7 +510,7 @@ public final class Supercov {
     // salvaged, so the run keeps statements and branches and drops MC/DC.
     runWide = new ArrayList<>();
     for (int id = 0; id < widths.length; id++) {
-      runWide.add(new long[0]);
+      runWide.add(EMPTY);
     }
     System.err.println(
         "supercov: tests ran concurrently. Statement and branch coverage are still recorded"
@@ -525,7 +538,7 @@ public final class Supercov {
    * totals take it.
    */
   private static long[][] sweep() {
-    long[] probes = new long[64];
+    long[] probes = probeBuffer;
     int reached = 0;
     for (int index = 0; index < HITS.length; index++) {
       int value = HITS[index];
@@ -541,15 +554,16 @@ public final class Supercov {
       reached += 2;
       HITS[index] = 0;
     }
-    long[] vectors = new long[16];
+    long[] vectors = vectorBuffer;
     int evaluated = 0;
     for (int id = 0; id < seen.size(); id++) {
       long[] keys = seen.get(id);
-      if (keys.length > 0) {
-        seen.set(id, new long[0]);
-        java.util.Arrays.sort(keys);
+      if (keys.length == 0) {
+        continue;
       }
-      for (long key : overlapped ? new long[0] : keys) {
+      seen.set(id, EMPTY);
+      java.util.Arrays.sort(keys);
+      for (long key : overlapped ? EMPTY : keys) {
         if (evaluated == vectors.length) {
           vectors = java.util.Arrays.copyOf(vectors, evaluated * 2);
         }
@@ -561,8 +575,15 @@ public final class Supercov {
       recentFirst[id] = 0L;
       recentSecond[id] = 0L;
     }
+    if (probes.length <= 8192) {
+      probeBuffer = probes;
+    }
+    if (vectors.length <= 8192) {
+      vectorBuffer = vectors;
+    }
     return new long[][] {
-      java.util.Arrays.copyOf(probes, reached), java.util.Arrays.copyOf(vectors, evaluated)
+      reached == 0 ? EMPTY : java.util.Arrays.copyOf(probes, reached),
+      evaluated == 0 ? EMPTY : java.util.Arrays.copyOf(vectors, evaluated)
     };
   }
 
