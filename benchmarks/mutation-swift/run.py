@@ -22,7 +22,7 @@ SPEC = json.load(open(os.path.join(HERE, "projects.json")))[NAME]
 WORK = os.path.abspath(os.environ.get("WORK", "work"))
 SRC = os.path.join(WORK, NAME)
 ROUNDS = int(os.environ.get("ROUNDS", "3"))
-TRIES = 4
+TRIES = 1
 TESTS = SPEC.get("tests", [])
 SUPERCOV = os.environ["SUPERCOV_BIN"]
 ROWS = []
@@ -354,8 +354,24 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    counts = [2, 4, 4, 2]
+    if NAME == "swift-log":
+        counts += [2, 4, 4, 2]
+    reference = {}
+    totals = []
+    for at, workers in enumerate(counts):
+        os.environ["SUPERCOV_STRONG_WORKERS"] = str(workers)
+        rows = supercov(f"{at}-{workers}")
+        outcomes = {r["id"]: (r.get("strong") or {}).get("status") for r in rows}
+        assert len(rows) == len(outcomes) and outcomes and "error" not in outcomes.values()
+        if not reference:
+            reference = outcomes
+        assert outcomes.keys() == reference.keys()
+        totals.append((ROWS[-1].get("xctest"), ROWS[-1].get("testing")))
+        assert totals[0] == totals[-1]
+        different = {key: [reference[key], value] for key, value in outcomes.items() if reference[key] != value}
+        SUMMARY[at] = {"workers": workers, "counts": totals[-1], "different": different}
+        print(SUMMARY[at], flush=True)
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
