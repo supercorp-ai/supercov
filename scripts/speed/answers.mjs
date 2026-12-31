@@ -38,6 +38,23 @@ function query(args) {
   return answer(args, result);
 }
 
+// Every page reopens the run. The quick comparison can read all rows in
+// one export after the first page, which supplies the summary and count.
+// A binary from before the JSON Lines export still has the paged query.
+function exportMutants() {
+  const result = spawnSync(binary, ['runs', run, 'mutants', '--format', 'jsonl'], { cwd: project, maxBuffer: 1 << 30 });
+  if (result.status !== 0) return undefined;
+  const rows = [];
+  const bytes = result.stdout;
+  for (let start = 0; start < bytes.length;) {
+    const end = bytes.indexOf(10, start);
+    rows.push(JSON.parse(bytes.toString('utf8', start, end < 0 ? bytes.length : end)));
+    if (end < 0) break;
+    start = end + 1;
+  }
+  return rows;
+}
+
 function answer(args, result) {
   try {
     return JSON.parse(result.stdout);
@@ -273,7 +290,7 @@ function scrub(value, key) {
 const answers = {};
 // The mutants first: asking for them stores their summary, which the run's
 // summary then shows.
-answers.mutants = allMutants(query);
+answers.mutants = allMutants(query, quick ? exportMutants : undefined);
 const summary = query([]);
 answers.summary = summary;
 for (const view of ['files', 'gaps', 'kinds', 'runners', 'scope']) answers[view] = query([view, '--limit', '0']);
