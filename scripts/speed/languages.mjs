@@ -8,6 +8,7 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
+import { allPages } from './query-pages.mjs';
 import { failedCommands, goResults, goSaved, goTopLevel, junitCounts, median, score } from './coverage-score.mjs';
 import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
@@ -944,9 +945,13 @@ function measure(variant, round, kind) {
     // Read each run before the next cold checkout discards it. Keep this
     // query outside both the measured command and the first query.
     const label = `${kind}-${round}-${variant}-outcomes`;
-    const { stdout } = shell(dir, `${binary.path} runs ${run} test '' --limit 0 --json`, label);
-    const { data } = JSON.parse(stdout);
-    assert.equal(data.run, run);
+    const { data } = allPages('tests', (offset) => {
+      const command = `${binary.path} runs ${run} test '' --limit 0 --offset ${offset} --json`;
+      const { stdout } = shell(dir, command, offset ? `${label}-${offset}` : label);
+      const page = JSON.parse(stdout);
+      assert.equal(page.data.run, run);
+      return page;
+    });
     savedGo.set(label, goSaved(data.tests));
   }
   record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery, checkout: basename(rootOf(variant)) });

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareSamples } from './compare-samples.mjs';
+import { allPages } from './query-pages.mjs';
 import { failedCommands, goPackages, goResults, goSaved, goTopLevel, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
@@ -106,6 +107,18 @@ test('quiet runs use suite reports or a separate check of the Go tests', () => {
   const results = goResults('diagnostic\n{"Action":"pass","Package":"a"}\n{"Action":"skip","Package":"a","Test":"TestA"}\n');
   assert.deepEqual(results, [['a', 'TestA', 'skip']]);
   assert.match(score('go-a', '', samples, (id) => id.endsWith('native') ? 'ok b' : 'ok a').reason, /Go packages/);
+});
+
+test('a size limit can split saved Go outcomes across uneven pages', () => {
+  const tests = [{ id: '.::TestA' }, { id: '.::TestB' }, { id: '.::TestC' }];
+  const page = (offset, batch) => ({
+    data: { tests: batch },
+    pagination: { offset, total: 3, returned: batch.length, hasMore: !offset, nextOffset: offset ? null : 1 },
+  });
+  assert.deepEqual(allPages('tests', (offset) =>
+    page(offset, offset ? tests.slice(offset) : tests.slice(0, 1))).data.tests, tests);
+  assert.throws(() => allPages('tests', (offset) => page(offset, offset ? tests.slice(0, 2) : tests.slice(0, 1))));
+  assert.throws(() => allPages('tests', () => page(0, [])));
 });
 
 test('each saved Go test agrees with the full package, name and outcome from plain Go', () => {
