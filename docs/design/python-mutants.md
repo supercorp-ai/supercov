@@ -204,7 +204,13 @@ stays Supercov's alone.
    interpreter of the same command with `SUPERCOV_ACTIVE_MUTANT` set from its
    start, as mutmut's runs import the test modules with the mutant on. A
    candidate test that interpreter does not collect (its module failed to
-   import with the mutant) is a kill.
+   import with the mutant) is a kill. The interpreter tells the driver when
+   it has found every selected test and is ready to run them. An exit before
+   that point or a missing test counts as a kill with zero tests run and
+   no `killedBy`. A crash in a test still names that test. Earlier drivers
+   attributed both cases to the first test. The next pass rechecks ambiguous
+   first-test kills in fresh interpreters, including ones from an earlier
+   checkout. A confirmed first-test kill records that collection finished.
 6. A mutant's time limit is three times its tests' baseline time and 10 s (5 s
    more in a fresh interpreter); past it the fork is killed, unless a test
    had already failed. A test that holds a mutant up (past three times what

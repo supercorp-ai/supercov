@@ -934,6 +934,10 @@ class _Copies:
         os.chmod(there, stat.S_IMODE(was[0]))
 
 
+def _fresh(mutant):
+    return any(candidate["reason"] in ("module-load", "unattributed") for candidate in mutant["candidates"])
+
+
 class _Child:
     """A forked process running tests, and what it reported so far."""
 
@@ -944,6 +948,9 @@ class _Child:
         self.started = time.monotonic()
         self.limit_s = limit_s
         self.buffer = b""
+        # A fresh interpreter has to import the project and collect the
+        # selected tests first. A fork already has them.
+        self.collecting = bool(job.get("fresh"))
         self.events: list = []
         self.ended = False
         # When it started the test it is in: as the one before it ended.
@@ -954,9 +961,14 @@ class _Child:
 
     def take(self, lines) -> None:
         """What the process wrote: a test's place, outcome and time, `end`
-        once its tests ended, or `stopped`."""
+        once its tests ended, or `stopped`. A fresh interpreter reports
+        `running` when collection succeeded or `missing` if a test vanished."""
         for line in lines:
             if line == b"end":
+                self.ended = True
+            elif line == b"running":
+                self.collecting = False
+            elif line == b"missing":
                 self.ended = True
             elif line == b"stopped":
                 self.stopped = True
@@ -1012,6 +1024,10 @@ class Driver:
             stream.write(json.dumps(record) + "\n")
 
     def _verdict(self, mutant, status, *, killed_by=None, tests=0, started=None, reason=None) -> None:
+        # Older drivers reported a collection failure as a failure of
+        # the first test. Record when that test really did run.
+        if status == "killed" and tests == 1 and killed_by is not None and reason is None and _fresh(mutant):
+            reason = "the first selected test failed after collection"
         self.summary["mutants"] += 1
         self._write(
             {
@@ -1338,7 +1354,7 @@ class Driver:
                 without_a_run(number, mutant, "error", "its tests did not finish without the mutant")
                 continue
             budget = sum(baseline.get(place, ("passed", 1000))[1] for place in places)
-            fresh = any(candidate["reason"] in ("module-load", "unattributed") for candidate in mutant["candidates"])
+            fresh = _fresh(mutant)
             jobs.append(
                 {
                     "mutant": mutant,
@@ -1405,6 +1421,13 @@ class Driver:
                     reason=f"its tests ran past their time limit ({job['limit']:.1f} s), run alone after a run without the mutant",
                 )
                 return None
+            if child.collecting:
+                reason = (
+                    "the changed project did not collect every selected test"
+                    if child.ended else "the test process ended before it started running tests"
+                )
+                self._verdict(mutant, "killed", started=job["began"], reason=reason)
+                return None
             if not child.ended:
                 at = job["places"][ran] if ran < len(job["places"]) else None
                 test = self.runner.test_id(self.runner.items[at]) if at is not None else None
@@ -1412,9 +1435,9 @@ class Driver:
                     mutant,
                     "killed",
                     killed_by=test,
-                    tests=ran + 1,
+                    tests=ran + int(at is not None),
                     started=job["began"],
-                    reason="the test process ended before its tests did",
+                    reason="the test process ended during the test run",
                 )
                 return None
             if "without" in job:
@@ -1524,13 +1547,10 @@ def run_only(runner) -> None:
     position = {runner.test_id(item): item for item in runner.items}
     writer = only["fd"]
     places = only["places"]
-    missing = [at for at, test in enumerate(only["ids"]) if test not in position]
-    if missing:
-        # A test the driver collected without the mutant is not there with
-        # it: its module failed to load, or its parameters changed. The
-        # suite fails where it ran it.
-        os.write(writer, f"{places[missing[0]]} failed 0\n".encode())
-        os.write(writer, b"end\n")
+    if any(test not in position for test in only["ids"]):
+        # The changed module failed to load or changed a parameter.
+        # No test has run, including the missing one.
+        os.write(writer, b"missing\n")
         return
     items = [position[test] for test in only["ids"]]
 
@@ -1538,6 +1558,7 @@ def run_only(runner) -> None:
         os.write(writer, f"{places[at]} {outcome} {ms}\n".encode())
 
     try:
+        os.write(writer, b"running\n")
         runner.run(items, report, True)
     except KeyboardInterrupt:
         os.write(writer, b"stopped\n")
