@@ -330,8 +330,11 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    try:
+        supercov(0)
+    finally:
+        if os.path.exists("/tmp/guard-observations.jsonl"):
+            shutil.copyfile("/tmp/guard-observations.jsonl", os.path.join(OUT, "selection.jsonl"))
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))

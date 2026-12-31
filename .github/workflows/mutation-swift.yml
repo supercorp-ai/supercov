@@ -1,4 +1,4 @@
-name: Swift coverage and mutation validation
+name: Check the Swift size guard in grouped and single tests
 
 # Swift's own coverage and Muter against Supercov, on the public packages in
 # benchmarks/mutation-swift/projects.json: one package per runner, the tools in
@@ -47,76 +47,67 @@ jobs:
           path: target/release/supercov
           retention-days: 3
 
-  muter:
+  guard:
+    needs: build
     runs-on: ubuntu-24.04
     container: swift:6.4
-    timeout-minutes: 60
-    steps:
-      - uses: actions/cache@v5
-        id: cache
-        with:
-          path: muter-bin
-          key: muter-${{ env.MUTER_COMMIT }}-swift-6.4
-      - if: ${{ steps.cache.outputs.cache-hit != 'true' }}
-        run: |
-          mkdir -p muter-bin muter && cd muter
-          git init -q
-          git remote add origin https://github.com/muter-mutation-testing/muter.git
-          git fetch -q --depth 1 origin "$MUTER_COMMIT" && git checkout -q FETCH_HEAD
-          swift build -c release --product muter
-          cp "$(swift build -c release --show-bin-path)/muter" ../muter-bin/muter
-      - uses: actions/upload-artifact@v4
-        with:
-          name: muter
-          path: muter-bin/muter
-          retention-days: 3
-
-  project:
-    needs: [build, muter]
-    name: ${{ matrix.project }} ${{ matrix.leg }}
-    runs-on: ubuntu-24.04
-    container: swift:6.4
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        project: ${{ fromJSON(needs.build.outputs.projects) }}
-        leg: [coverage, mutants]
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
+          name: supercov
           path: tools
       - run: |
           apt-get update -qq
           apt-get install -y -qq python3 zlib1g-dev > /dev/null
-          chmod +x tools/supercov/supercov tools/muter/muter
+          chmod +x tools/supercov
           git config --global --add safe.directory '*'
       - run: |
-          { nproc; grep -m1 'model name' /proc/cpuinfo; swift --version; } 2>&1 | tee machine.txt
-          export SUPERCOV_BIN="$PWD/tools/supercov/supercov" MUTER="$PWD/tools/muter/muter" WORK=/work
-          python3 benchmarks/mutation-swift/run.py ${{ matrix.project }} out ${{ matrix.leg }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: ${{ matrix.project }}-${{ matrix.leg }}
-          path: |
-            out
-            machine.txt
+          export SUPERCOV_BIN="$PWD/tools/supercov" WORK=/work
+          python3 benchmarks/mutation-swift/run.py swift-algorithms out
+          ulimit -c 0
+          python3 - <<'PY'
+          from pathlib import Path
+          import collections
+          import json
+          import os
+          import subprocess
 
-  summary:
-    needs: project
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
+          out = Path("out").resolve()
+          selection = json.loads((out / "selection.jsonl").read_text().splitlines()[0])
+          assert len(selection["selected"]) == 5 and len(selection["direct"]) == 1
+          os.chdir("/work/swift-algorithms")
+          source = Path("Sources/Algorithms/MinMax.swift")
+          env = {**os.environ, "SWIFT_BACKTRACE": "enable=no", "LLVM_PROFILE_FILE": "/dev/null"}
+          results = []
+          for version in ["control", "changed"]:
+              if version == "changed":
+                  lines = source.read_text().splitlines(True)
+                  assert lines[330].strip() == "guard suffixCount < (self.count / 10) else {"
+                  lines[330] = lines[330].replace("<", ">=")
+                  source.write_text("".join(lines))
+                  subprocess.run(["git", "diff", "-U0"], check=True)
+              subprocess.run(["swift", "build", "--build-tests"], check=True)
+              program, = [p for p in Path(".build").rglob("SwiftAlgorithmsTests-test-runner") if p.is_file()]
+              for group in ["selected", "direct"]:
+                  tests = selection[group]
+                  counts = collections.Counter()
+                  for turn in range(24):
+                      run = subprocess.run([program, "--testing-library", "xctest", ",".join(tests)],
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=30)
+                      text = run.stdout.decode(errors="replace")
+                      if counts[run.returncode] < 2:
+                          (out / f"{version}-{group}-{turn}.log").write_text(text)
+                      counts[run.returncode] += 1
+                      if version == "control":
+                          assert run.returncode == 0 and f"Executed {len(tests)} test" in text
+                      results.append([version, group, turn, run.returncode])
+                  (out / "direct.json").write_text(json.dumps(results, indent=2))
+                  print(version, group, dict(counts))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          path: results
-      - run: |
-          for summary in results/*/out/summary.json; do
-            echo "### $(jq -r .project "$summary")"
-            echo '```json'
-            cat "$summary"
-            echo '```'
-          done | tee -a "$GITHUB_STEP_SUMMARY"
+          name: guard
+          path: out
