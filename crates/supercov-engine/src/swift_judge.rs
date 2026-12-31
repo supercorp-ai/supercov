@@ -770,6 +770,22 @@ fn confirmed_failure(
         .then_some(Said::Killed { line, by: Some(by) })
 }
 
+/// Why a selection needs another turn after the other workers finish.
+enum Retry {
+    Unconfirmed(String),
+    PassedTogether,
+}
+
+/// Swift Testing runs tests in the same process concurrently. One pass
+/// under load can miss a timing-dependent failure. An isolated retry can
+/// reveal one, but only repeated failures with clean controls count.
+fn replay_pass(tried: Said, compare: impl FnOnce() -> Said) -> Said {
+    match tried {
+        Said::Killed { .. } => compare(),
+        _ => Said::Survived,
+    }
+}
+
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
     fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize) -> usize {
@@ -777,8 +793,6 @@ impl Trial<'_> {
         let judged = self.many_at_once(judged, workers);
         #[cfg(target_os = "macos")]
         let judged = judged.as_slice();
-        // Those whose failure did not come again, and those that were late when
-        // the machine was, are looked at with nothing else running.
         let alone = Mutex::new(Vec::new());
         let killed = Mutex::new(Vec::new());
         let starts = Starts::default();
@@ -792,11 +806,18 @@ impl Trial<'_> {
             let confirmed = early.is_some();
             let said = early.unwrap_or_else(|| self.tried(mutant));
             let Said::Killed { line, by } = &said else {
-                if matches!(said, Said::Late(_)) && self.held_up(mutant, 2) {
+                let retry = match said {
+                    Said::Late(_) if self.held_up(mutant, 2) => {
+                        Some(Retry::Unconfirmed(String::new()))
+                    }
+                    Said::Survived if self.ran_together(mutant) => Some(Retry::PassedTogether),
+                    _ => None,
+                };
+                if let Some(retry) = retry {
                     alone
                         .lock()
                         .expect("no thread panics")
-                        .push((mutant, String::new()));
+                        .push((mutant, retry));
                 } else {
                     self.record(mutant, &said, started);
                 }
@@ -812,14 +833,19 @@ impl Trial<'_> {
                 alone
                     .lock()
                     .expect("no thread panics")
-                    .push((mutant, line.clone()));
+                    .push((mutant, Retry::Unconfirmed(line.clone())));
             }
         });
         let alone = alone.into_inner().expect("no thread panics");
         let mut doubts = alone.len();
-        for (mutant, line) in alone {
+        for (mutant, retry) in alone {
             let started = Instant::now();
             let mut said = self.tried(mutant);
+            let Retry::Unconfirmed(line) = retry else {
+                said = replay_pass(said, || self.compared(mutant, false));
+                self.record(mutant, &said, started);
+                continue;
+            };
             // Late with nothing beside it, and late without the mutant too.
             if matches!(said, Said::Late(_)) && self.held_up(mutant, 1) {
                 said = Said::Survived;
@@ -864,6 +890,15 @@ impl Trial<'_> {
             self.record(mutant, &self.compared(mutant, true), started);
         }
         doubts
+    }
+
+    fn ran_together(&self, mutant: &Judged) -> bool {
+        // A change reached outside tests already had the whole command.
+        !mutant.outside
+            && self
+                .starts_of(&mutant.tests, false)
+                .iter()
+                .any(|start| start.tests.len() > 1 && !self.tests[start.tests[0]].is_xctest)
     }
 
     /// XCTest decides the order of the test names it is given. Ask the
@@ -1644,6 +1679,22 @@ mod tests {
         assert_eq!(once, passed);
         assert_eq!(with_room(&room, 3, 5, |_| None), out_of_memory(5));
         assert_eq!(with_room(&room, 3, 3, |_| None), out_of_memory(3));
+    }
+
+    #[test]
+    fn one_failure_after_a_pass_is_evidence_for_a_comparison_only() {
+        let killed = Said::Killed {
+            line: "issue".into(),
+            by: Some(1),
+        };
+        for other in [Said::Survived, Said::Late("busy".into()), Said::Unclear] {
+            assert_eq!(replay_pass(other, || panic!("no failure")), Said::Survived);
+        }
+        assert_eq!(
+            replay_pass(killed.clone(), || Said::Survived),
+            Said::Survived
+        );
+        assert_eq!(replay_pass(killed.clone(), || killed.clone()), killed);
     }
 
     #[test]
