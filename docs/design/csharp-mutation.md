@@ -122,6 +122,11 @@ Within a process a mutant can run in two kinds of copy.
 2. In a copy of its own, where it survives or not. A kill is made certain the
    same way, or by running the same tests in the same order without it.
 
+A callback installed by a previous test can still run when a worker
+reuses a copy. If the reported stack frame belongs to a different test
+class, the worker checks the failure in a clean copy before counting a
+kill. Repeating the test in the old copy would also repeat the callback.
+
 If a test also fails without the mutant in a process used for earlier
 mutants, a new process checks it again. A test that still fails without
 the mutant is set aside for that mutant only. The next one may run the

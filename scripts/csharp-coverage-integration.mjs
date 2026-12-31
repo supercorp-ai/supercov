@@ -369,6 +369,15 @@ try {
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, `${unpublished.stdout}${unpublished.stderr}`);
   assert.doesNotMatch(unpublished.stderr, /panicked/u);
 
+  // Each flag can install a listener. Neither edit alone can call it.
+  const callbacks = resolve(temporary, 'callbacks');
+  cpSync(resolve(repository, 'tests/fixtures/csharp-callbacks'), callbacks, { recursive: true });
+  trackFixture(callbacks);
+  const together = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], callbacks, { SUPERCOV_STRONG_WORKERS: '1' });
+  assert.equal(together.status, 0, together.stdout + together.stderr);
+  const flags = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], callbacks).trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(flags.map(({ strong }) => strong?.status), ['survived', 'survived'], JSON.stringify(flags));
+
   // The static field forces a new copy for the control run. A named EF Core
   // store must keep rows across contexts in one copy and lose them between copies.
   if (major >= 11) {
