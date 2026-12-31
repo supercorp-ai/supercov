@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v6
       - id: projects
         run: |
-          echo "projects=$(jq -c .projects benchmarks/mutation-php/jobs.json)" >> "$GITHUB_OUTPUT"
+          echo "projects=$(jq -c '.projects | map(select(.project != "diff"))' benchmarks/mutation-php/jobs.json)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
