@@ -1562,6 +1562,95 @@ fn a_test_main_inside_an_unparseable_file_is_not_declared_twice() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// A test can fail after its body returns. In particular a parallel
+/// subtest waits for its parent to return before it resumes.
+#[test]
+fn go_outcomes_include_cleanup_and_parallel_children() {
+    let Some(go) = go_binary() else {
+        common::skip("go", "no Go toolchain found");
+        return;
+    };
+    let root = temporary("final-outcomes");
+    write(
+        root.as_path(),
+        "go.mod",
+        "module example.com/late\n\ngo 1.22\n",
+    );
+    write(
+        root.as_path(),
+        "work.go",
+        "package late\nfunc Work() bool { return true }\n",
+    );
+    write(
+        root.as_path(),
+        "work_test.go",
+        r#"package late
+
+import "testing"
+
+func TestFailureThenSkip(t *testing.T) { t.Error("failed"); t.SkipNow() }
+func TestLateFailure(t *testing.T) {
+    t.Cleanup(func() { if Work() { t.Error("cleanup") } })
+}
+func TestLateSkip(t *testing.T) { t.Cleanup(func() { t.SkipNow() }) }
+func TestAfter(t *testing.T) { if !Work() { t.Fail() } }
+func TestParent(t *testing.T) {
+    t.Run("child", func(t *testing.T) { t.Parallel(); t.Error("child") })
+}
+func TestParallel(t *testing.T) {
+    t.Parallel()
+    t.Cleanup(func() { t.Error("cleanup") })
+}
+func FuzzSeed(f *testing.F) {
+    f.Add(int(1))
+    f.Fuzz(func(t *testing.T, n int) { Work() })
+    f.Cleanup(func() { f.Error("cleanup") })
+}
+"#,
+    );
+    let request = DirectGoRunRequest {
+        root: root.to_path_buf(),
+        command: vec![
+            go.display().to_string(),
+            "test".into(),
+            "-count=2".into(),
+            ".".into(),
+        ],
+        run_id: "run-go-final-outcomes".into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+        exact_attribution: false,
+        program: None,
+    };
+    let mut diagnostics = Vec::new();
+    let result = run_direct_go(&request, &mut diagnostics).unwrap();
+    assert_eq!(
+        result.exit_code,
+        1,
+        "{}",
+        String::from_utf8_lossy(&diagnostics)
+    );
+    let records = supercov_engine::evidence_archive::read_archive(
+        &result.run_directory.join("evidence.raw.gz"),
+    )
+    .unwrap()
+    .into_iter()
+    .filter(|entry| entry.path.ends_with("mcdc.json"))
+    .map(|entry| serde_json::from_slice::<serde_json::Value>(&entry.contents).unwrap())
+    .collect::<Vec<_>>();
+    for (name, status) in [
+        ("TestFailureThenSkip", "failed"),
+        ("TestLateFailure", "failed"),
+        ("TestLateSkip", "skipped"),
+        ("TestAfter", "passed"),
+        ("TestParent", "failed"),
+        ("TestParallel", "failed"),
+        ("FuzzSeed", "failed"),
+    ] {
+        let record = records.iter().find(|r| r["test"] == name).unwrap();
+        assert_eq!(record["status"], status, "{name}: {record}");
+    }
+}
+
 /// A test nothing could be credited with is still a test that ran.
 ///
 /// It was absent from the published run entirely, and absence reads everywhere

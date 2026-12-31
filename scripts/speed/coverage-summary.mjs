@@ -89,6 +89,11 @@ export function report(rows) {
     lines.push('', 'Go checks the packages in every timed round. A separate untimed run compares test and subtest names and outcomes, including skips.', '',
       go.map((row) => `${row.project} (${row.goTestCount})`).join(', '));
   }
+  const saved = go.filter((row) => row.goSavedTestCount);
+  if (saved.length) {
+    lines.push('', 'Top-level outcomes saved by Supercov in each timed run and checked against the separate plain Go run', '',
+      saved.map((row) => `${row.project} (${row.goSavedTestCount})`).join(', '));
+  }
   if (unverified.length) {
     lines.push('', 'Provisional times included where the runners did not print comparable test totals in every round', '',
       unverified.map((row) => row.project).join(', '));
