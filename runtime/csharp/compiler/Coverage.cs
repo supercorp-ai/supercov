@@ -65,6 +65,8 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
             case ArrowExpressionClauseSyntax a: return Arrow(a);
             case AnonymousFunctionExpressionSyntax { ExpressionBody: not null } f: return Lambda(f);
             case EqualsValueClauseSyntax e: return Initializer(e);
+            case ArgumentSyntax a when a.Parent?.Parent is ConstructorInitializerSyntax or PrimaryConstructorBaseTypeSyntax:
+                return ConstructorArgument(a);
             case InterpolationSyntax i: return Hole(i);
             case SwitchExpressionArmSyntax a: return ExpressionArm(a);
             case ExpressionSyntax e when IsDecision(e): return Decide(e);
@@ -269,6 +271,26 @@ sealed class Coverage(SyntaxTree tree, SemanticModel model, FileMap map) : Rende
         if (!map.Accepts(e.Value, probe)) return null;
         map.Statements[probe] = e.Value.Span;
         return Token(e.EqualsToken) + Lead(e.Value) + $" {S}V{Argument(type)}({S}K({Numbers.Mark(probe)}, {Own}), {Passed(type, Core(e.Value))})" + Trail(e.Value);
+    }
+
+    // A base or this call runs before the constructor body. An earlier
+    // argument can throw before a later one is evaluated.
+    string? ConstructorArgument(ArgumentSyntax a)
+    {
+        if (Model.GetOperation(a) is not Microsoft.CodeAnalysis.Operations.IArgumentOperation
+            { Parameter: { RefKind: RefKind.None, ContainingSymbol: IMethodSymbol constructor } parameter }) return null;
+        // Leave the argument text intact when the constructor captures it.
+        if (constructor.Parameters.Any(p => p.GetAttributes().Any(x => x.AttributeClass?.Name == "CallerArgumentExpressionAttribute"))) return null;
+        var e = a.Expression;
+        // Preserve the type used for overload resolution. In particular,
+        // skip dynamic arguments and conversions to another parameter type.
+        var type = Model.GetTypeInfo(e).Type;
+        if (type is null or IDynamicTypeSymbol || !IsPassable(type) || !SymbolEqualityComparer.Default.Equals(type, parameter.Type)) return null;
+        var probe = map.Number(e, "initializer");
+        if (!map.Accepts(e, probe)) return null;
+        map.Statements[probe] = e.Span;
+        var name = a.NameColon is { } colon ? Render(colon) : "";
+        return name + Lead(e) + $" {S}V{Argument(type)}({S}K({Numbers.Mark(probe)}, {Own}), {Core(e)})" + Trail(e);
     }
 
     string? ExpressionArm(SwitchExpressionArmSyntax a)
