@@ -122,6 +122,92 @@ fn a_merged_python_run_s_shards_run_under_one_command_selecting_its_parts() {
     );
 }
 
+/// A fresh interpreter can exit while it imports a test module. It can
+/// also collect a different set of tests. Neither ran the first test.
+#[test]
+fn python_distinguishes_collection_from_a_crash_in_the_first_test() {
+    let project = Project::empty("strong-python-startup");
+    project.write(".gitignore", ".supercov\n__pycache__\n");
+    project.write("calc/__init__.py", "");
+    project.write("tests/__init__.py", "");
+    project.write("calc/flags.py", "def load():\n    return 11\n\n\ndef execute():\n    return 22\n\n\ndef collect():\n    return 33\n");
+    project.write(
+        "tests/test_startup.py",
+        r"import os
+import unittest
+from calc import flags
+
+if flags.load() != 11:
+    os._exit(5)
+loaded = flags.execute()
+
+if flags.collect() == 33:
+    class Checks(unittest.TestCase):
+        def test_loaded(self):
+            if loaded != 22:
+                os._exit(6)
+",
+    );
+    project.git(&["init", "-q"]);
+    project.commit("flags");
+    let result = project
+        .supercov(&[
+            "mutants", "--json", "--", "python3", "-m", "unittest", "discover", "-s", "tests",
+            "-t", ".",
+        ])
+        .json();
+    assert_eq!(result["summary"]["killed"], 3, "{result}");
+    let listing = project
+        .supercov(&["runs", "latest", "mutants", "--json", "--limit", "0"])
+        .json();
+    let mutants = listing["data"]["mutants"].as_array().unwrap();
+    let by_line = |line| {
+        let mutant = mutants
+            .iter()
+            .find(|m| m["span"]["start"][0] == line)
+            .unwrap_or_else(|| panic!("no mutant on line {line}: {listing}"));
+        &mutant["strong"]
+    };
+    for (line, why) in [(2, "before it started"), (10, "did not collect")] {
+        let verdict = by_line(line);
+        assert!(verdict["killedBy"].is_null(), "{verdict}");
+        assert_eq!(verdict["tests"], 0, "{verdict}");
+        assert!(
+            verdict["reason"].as_str().unwrap().contains(why),
+            "{verdict}"
+        );
+    }
+    let crash = by_line(6);
+    assert_eq!(crash["tests"], 1, "{crash}");
+    assert_eq!(crash["killedBy"], "tests.test_startup.Checks.test_loaded");
+
+    // Simulate older answers that blamed a test for a startup exit or
+    // for a missing test. Recheck just these on the next pass, once.
+    let path = format!(
+        ".supercov/runs/{}/strong-mutation.json",
+        result["run"].as_str().unwrap()
+    );
+    let mut old = serde_json::from_str::<Value>(&project.read(&path)).unwrap();
+    for (id, verdict) in old["mutants"].as_object_mut().unwrap() {
+        if id.starts_with("calc/flags.py:6:") {
+            continue;
+        }
+        verdict["tests"] = 1.into();
+        verdict["killedBy"] = crash["killedBy"].clone();
+        verdict["reason"] = if id.starts_with("calc/flags.py:2:") {
+            "the test process ended before its tests did".into()
+        } else {
+            Value::Null
+        };
+    }
+    project.write(&path, &old.to_string());
+    for ran in [2, 0] {
+        let next = project.supercov(&["mutants", "--json"]).json();
+        assert_eq!(next["summary"]["ran"], ran, "{next}");
+        assert_eq!(next["summary"]["killed"], 3, "{next}");
+    }
+}
+
 /// A pass told to stop judges nothing from then on. Here the mutant's test
 /// stands in for the stop: it marks the pass as stopping (`stopped-at`,
 /// beside its results, as Supercov does before it signals the command), and

@@ -1420,11 +1420,12 @@ fn answer(selector: &str, options: &Options) -> Result<Value, Stop> {
     // An error leaves its progress, but settles nothing. Retry only
     // mutants this pass owns, preserving errors on other files and shards.
     for mutant in &plan.mutants {
-        if saved
-            .get(&mutant.id)
-            .is_some_and(|verdict| !supercov_engine::strong_verdicts::settles(verdict))
-        {
+        if saved.get(&mutant.id).is_some_and(|verdict| {
+            !supercov_engine::strong_verdicts::settles(verdict)
+                || ambiguous_python_kill(mutant, verdict)
+        }) {
             saved.remove(&mutant.id);
+            origins.remove(&mutant.id);
         }
     }
     // A second pass over the same run runs only what has no verdict.
@@ -4330,10 +4331,33 @@ fn kept_progress(
     kept
 }
 
+/// A fresh Python interpreter used to credit its first test for a failure
+/// before collection finished. Those records cannot distinguish a real
+/// failure of that test from an import exit or a missing candidate.
+/// A new pass can, including when a verdict came from an earlier checkout.
+fn ambiguous_python_kill(mutant: &PlannedMutant, verdict: &Verdict) -> bool {
+    use supercov_engine::strong_plan::CandidateReason::{ModuleLoad, Unattributed};
+
+    mutant.language == "python"
+        && verdict.status == "killed"
+        && verdict.tests == 1
+        && matches!(
+            verdict.reason.as_deref(),
+            None | Some("the test process ended before its tests did")
+        )
+        && mutant
+            .candidates
+            .iter()
+            .any(|candidate| matches!(candidate.reason, ModuleLoad | Unattributed))
+}
+
 /// A verdict a pass reached, which stands while what it rests on does:
 /// killed, survived, timeout, or a mutant that did not compile. An error
 /// says nothing of the mutant, and runs again.
-fn judged(verdict: &Verdict) -> Result<Verdict, &'static str> {
+fn judged(mutant: &PlannedMutant, verdict: &Verdict) -> Result<Verdict, &'static str> {
+    if ambiguous_python_kill(mutant, verdict) {
+        return Err(KILLER_UNKNOWN);
+    }
     match verdict.status.as_str() {
         "killed" | "survived" | "timeout" | "unviable" => Ok(verdict.clone()),
         "error" => Err(ERROR_RUNS_AGAIN),
@@ -4350,7 +4374,7 @@ fn unchanged_verdicts(
 ) -> Vec<(String, Result<Verdict, &'static str>)> {
     undecided
         .iter()
-        .filter_map(|mutant| Some((mutant.id.clone(), judged(earlier.get(&mutant.id)?))))
+        .filter_map(|mutant| Some((mutant.id.clone(), judged(mutant, earlier.get(&mutant.id)?))))
         .collect()
 }
 
@@ -4662,7 +4686,7 @@ fn kept_verdicts(
             continue;
         };
         let then = &matched[&mutant.id];
-        let judgment = judged(verdict).and_then(|verdict| {
+        let judgment = judged(mutant, verdict).and_then(|verdict| {
             let stands = |index: usize| reach.stands(&tests[index], mutant);
             // Whether a mutant compiles rests on more than its file, and
             // whether it ends in time on the new run's limits.
@@ -5401,6 +5425,26 @@ mod tests {
             duration_ms: 1,
             reason: None,
         }
+    }
+
+    #[test]
+    fn only_a_first_python_kill_that_could_have_been_collection_needs_a_retry() {
+        use supercov_engine::strong_plan::CandidateReason::{ModuleLoad, Unattributed};
+
+        let mut mutant = carry_mutant("m", "code.py", &[0], &[]);
+        let mut verdict = carry_verdict("killed", Some("test"));
+        mutant.language = "python".into();
+        assert_eq!(judged(&mutant, &verdict), Ok(verdict.clone()));
+        mutant.candidates[0].reason = ModuleLoad;
+        assert_eq!(judged(&mutant, &verdict), Err(KILLER_UNKNOWN));
+        mutant.candidates[0].reason = Unattributed;
+        verdict.reason = Some("the test process ended before its tests did".into());
+        assert_eq!(judged(&mutant, &verdict), Err(KILLER_UNKNOWN));
+        verdict.tests = 2;
+        assert_eq!(judged(&mutant, &verdict), Ok(verdict.clone()));
+        verdict.tests = 1;
+        verdict.reason = Some("the first selected test failed after collection".into());
+        assert_eq!(judged(&mutant, &verdict), Ok(verdict.clone()));
     }
 
     fn loads(files: &[&str]) -> Option<supercov_engine::test_loads::Loads> {

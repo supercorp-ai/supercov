@@ -1,0 +1,1 @@
+- Python mutation reports distinguish a failure while loading or collecting tests from a crash in the first test. If the changed code prevents the tests from starting, the report shows zero tests run and leaves the killing test empty. The next pass rechecks older results where that distinction was unclear.
