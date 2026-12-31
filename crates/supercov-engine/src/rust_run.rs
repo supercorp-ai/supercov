@@ -406,7 +406,8 @@ fn run_direct_rust_timed(
         // The compiler and Cargo take longest to say what they are: what the
         // run is made from, and the build kept from the last one, are read
         // meanwhile.
-        let (tools, read) = crate::threads::both(crate::rust_build_cache::tool_versions, || {
+        let versions = || crate::rust_build_cache::tool_versions(&root, command);
+        let (tools, read) = crate::threads::both(versions, || {
             let mut inputs = collect_integrity_inputs(&root, &request.command)?;
             crate::source_discovery::fold_roots_into_configuration(
                 &mut inputs.execution_configuration,
