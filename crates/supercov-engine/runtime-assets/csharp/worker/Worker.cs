@@ -327,7 +327,9 @@ static class Own
                 // MSTest's runner keeps the first copy of the tests that it loads.
                 if (name.Contains("MSTest", StringComparison.OrdinalIgnoreCase) && !name.Contains("TestFramework", StringComparison.OrdinalIgnoreCase)) own.Add(name);
                 // What writes types as it runs (a library for mocks) ties them to the first copy it sees.
-                if (!IsXunit(name) && tables.TypeReferences.Select(tables.GetTypeReference).Any(t => tables.GetString(t.Name) == "ModuleBuilder" && tables.GetString(t.Namespace) == "System.Reflection.Emit")) own.Add(name);
+                if (!IsXunit(name) && tables.TypeReferences.Select(tables.GetTypeReference).Any(t =>
+                    tables.StringComparer.Equals(t.Name, "ModuleBuilder") && tables.StringComparer.Equals(t.Namespace, "System.Reflection.Emit")))
+                    own.Add(name);
             }
             catch (BadImageFormatException) { }
         }
