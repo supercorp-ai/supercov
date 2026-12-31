@@ -1,1 +1,0 @@
-- Swift compiles Supercov's source rewriter faster on the first run. On Rainbow, the median first run on Linux fell from 11.98 s to 11.50 s across three rounds. All 129 tests ran.

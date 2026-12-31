@@ -1,1 +1,0 @@
-- Direct `./gradlew` test runs can now reuse the compiled root Kotlin build script. The first measured run of KotlinPoet took 62.28 seconds, down from 66.65 seconds.

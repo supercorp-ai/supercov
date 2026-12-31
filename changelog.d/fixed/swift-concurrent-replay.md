@@ -1,1 +1,0 @@
-- Swift mutation testing rechecks a passing Swift Testing group after the other workers finish. A new failure must recur with the change and pass checks against the original code.

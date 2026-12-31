@@ -1,1 +1,0 @@
-- `supercov mutants` on PHP finds sooner what kills a mutant in suites whose data providers use the code they test. The tests that ran the code go first, and a mutant that only shows in what the providers make is tried there before every other test is.

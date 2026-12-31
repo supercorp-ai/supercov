@@ -1,1 +1,0 @@
-- An interrupted Rust decision record could count as false when the process stopped just before writing its result. Supercov now ignores that partial record, rejects malformed outcomes and checks for extra records only where the process wrote them.

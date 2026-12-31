@@ -1,1 +1,0 @@
-- Python coverage waits for a generator expression to request its first item. It also preserves calls to custom iterators in ordinary and async comprehensions.

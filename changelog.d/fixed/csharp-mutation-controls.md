@@ -1,1 +1,0 @@
-- C# mutation testing rechecks a failed control in a new process if the worker has tried other mutations. A test that fails without one mutation can still catch another. Failures in Microsoft’s dependency injection library get a separate process to rule out conflicts between copies of an assembly.

@@ -1,1 +1,0 @@
-- Bun publishes each test snapshot immediately and waits for disk sync only when you set `SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1`. The last complete snapshot stays readable if the test process stops. A machine crash can lose a recent unsynced snapshot.

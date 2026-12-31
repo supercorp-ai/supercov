@@ -1436,41 +1436,52 @@ touched, and the copy signs what it builds as your project does.
 
 ### Against Swift's own coverage
 
-Five public packages on GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift
-6.4.4, 2026-12-27, their whole `swift test` each time, and each package's
-times on one machine
-(`.github/workflows/mutation-swift.yml`). Medians, in seconds, plain /
-`swift test --enable-code-coverage` / Supercov:
+In the [31 December comparison](https://github.com/supercorp-ai/supercov/actions/runs/52886111730),
+each package ran on one four-core Linux runner with Swift 6.4.4. Times are
+medians in seconds for plain `swift test`, `swift test --enable-code-coverage`
+and Supercov, in that order. Each command ran from a clean build three times,
+again nine times and after a source edit three times. Test counts include
+all XCTest and Swift Testing bundles. Each command ran the same number of
+tests for its package.
+
+For Vapor we used the [last complete comparison](https://github.com/supercorp-ai/supercov/actions/runs/52849448834).
+All 45 commands passed. We excluded two later batches in full. An assertion in
+SwiftNIO failed once with plain tests and once with Supercov, then twice
+with plain tests in the [second batch](https://github.com/supercorp-ai/supercov/actions/runs/52896492156).
+Supercov's line counts matched across all 191 files in all three exports.
 
 | Package | Tests | First run | Run again | After an edit |
 | --- | ---: | ---: | ---: | ---: |
-| swift-log | 177 | 16.8 / 16.1 / 27.0 | 1.5 / 1.6 / 2.0 | 9.4 / 9.6 / 12.4 |
-| swift-algorithms | 224 | 12.3 / 11.9 / 23.2 | 3.5 / 3.4 / 3.8 | 8.3 / 8.4 / 9.6 |
-| swift-argument-parser | 268 | 40.9 / 40.3 / 51.2 | 3.7 / 4.0 / 5.4 | 27.8 / 26.7 / 31.4 |
-| Vapor | 584 | 386 / 405 / 417 | 14.0 / 25.9 / 24.6 | 74.7 / 85.5 / 70.0 |
-| swift-collections | 286 | 306 / 315 / 336 | 265 / 271 / 277 | 283 / 290 / 298 |
+| swift-log | 187 | 12.6 / 11.8 / 15.6 | 1.3 / 1.4 / 0.6 | 8.1 / 7.7 / 8.3 |
+| swift-algorithms | 224 | 11.8 / 14.0 / 13.5 | 5.3 / 5.7 / 2.5 | 9.5 / 10.4 / 8.2 |
+| swift-argument-parser | 569 | 39.1 / 39.6 / 47.1 | 3.8 / 4.0 / 4.4 | 29.2 / 28.1 / 29.8 |
+| Vapor | 660 | 262.2 / 281.6 / 284.8 | 11.1 / 21.9 / 12.3 | 57.9 / 70.4 / 50.3 |
+| swift-collections | 949 | 236.8 / 240.5 / 259.0 | 207.1 / 209.0 / 213.6 | 220.4 / 224.1 / 231.6 |
 
-Supercov's times include branches, MC/DC and each test's own coverage, which
-Swift's coverage does not have. Vapor's tests take a different time each run,
-and crashed in three of nine plain ones.
+Supercov also records branches, MC/DC and which tests reached each line.
+In the first round, both tools reported 30,431 lines across 718 files.
+They agreed on whether 30,259 of those lines ran (99.4%).
+The comparison leaves out lines that only one tool reports. Nine files
+appeared only in LLVM's report, including six examples, a snippet,
+a conditional invariant check and Vapor's compiler plugin.
 
-Of the 30,431 lines that both measure, 30,296 (99.6%) read the same. The rest
-are these:
+For example, LLVM can count an entire `else { return nil }` line when the
+test only reached the end of the preceding branch. Supercov counts the
+return when it runs. Processes that exit early, programs started by the
+tests and tests that use random input can also give different results.
 
-- `else { return nil }`, `case .none: return 0` and other code on a line with
-  what was looked at before it: Swift's coverage counts the line as run,
-  Supercov only once that code did. `else { fatalError() }` is one of them.
-- Lines that a test reached in a process that then crashed, as an exit test's
-  does: Swift's coverage loses them.
-- Lines that ran and that Swift's coverage has as never run: some that follow
-  an untested `if` in a result builder, some in generic code, and some in
-  programs that the tests start.
-- Lines that run in some runs and not in others, in packages whose tests run in
-  parallel or on random data.
+We put markers inside the disputed statements in swift-algorithms (15),
+swift-argument-parser (24) and Vapor (33). All 72 agreed with Supercov
+about whether the statement ran. The Argument Parser check used macOS,
+which ran 575 tests. The [Vapor check](https://github.com/supercorp-ai/supercov/actions/runs/52864367002)
+ran all 660 tests on Linux three times.
 
-In two of the packages a marker was written on the lines that differ and the
-tests were run. In all 37 places that do the same in each run, the marker
-agreed with Supercov.
+In swift-collections the tools differed on 99 lines of code and one line
+with only a brace. Random inputs can reach different statements each time.
+We [marked the 99 lines](https://github.com/supercorp-ai/supercov/actions/runs/52909449746)
+and compared each marker with what Supercov recorded **in the same run**.
+Across three runs of 949 tests, 56 markers changed between runs. All 99
+matched Supercov every time.
 
 A few things to know:
 

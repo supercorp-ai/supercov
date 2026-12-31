@@ -1,1 +1,0 @@
-- Python spends less time recording coverage inside generator loops. When a generator resumes, each hit still belongs to the test that resumed it, including when a test raises an exception into the generator or closes it.
