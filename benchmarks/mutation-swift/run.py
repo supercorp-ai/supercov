@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import json, os, re, shutil, signal, statistics, subprocess, sys, time
+import glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 from verdicts import Source, compare_round, original, repeated, snapshot, verify_tests
 
@@ -332,8 +332,38 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    counts = ["before", "after", "after", "before", "after", "before"]
+    reference = {}
+    totals = []
+    for at, version in enumerate(counts):
+        flag = "/tmp/changes-first"
+        if version == "after":
+            open(flag,"w").close()
+        elif os.path.exists(flag):
+            os.remove(flag)
+        rows = supercov(f"{at}-{version}")
+        summaries = []
+        pattern = os.path.join(SRC, ".supercov", "**", "results.jsonl")
+        for path in glob.glob(pattern, recursive=True):
+            for line in open(path):
+                entry = json.loads(line)
+                if entry.get("summary"):
+                    summaries.append(entry)
+        print("worker selection", summaries, flush=True)
+        outcomes = {r["id"]: (r.get("strong") or {}).get("status") for r in rows}
+        assert len(rows) == len(outcomes) and outcomes and None not in outcomes.values()
+        errors = [r for r in rows if r["strong"]["status"] == "error"]
+        assert all(r["strong"]["reason"] == "the compiler takes no choice between two versions of this code" for r in errors)
+        if not reference:
+            reference = outcomes
+        assert outcomes.keys() == reference.keys()
+        totals.append((ROWS[-1].get("xctest"), ROWS[-1].get("testing")))
+        assert totals[0] == totals[-1]
+        different = {key: [reference[key], value] for key, value in outcomes.items() if reference[key] != value}
+        SUMMARY[at] = {"seconds": ROWS[-1]["seconds"], "schedules": summaries, "version": version, "counts": totals[-1], "compiler errors": len(errors), "different": different}
+        print(SUMMARY[at], flush=True)
+        assert summaries and any(totals[-1])
+    assert all(not one["different"] for key, one in SUMMARY.items() if isinstance(key, int))
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))

@@ -191,6 +191,7 @@ pub(crate) struct Judged<'a> {
     pub(crate) tests: Vec<usize>,
     /// Whether code that ran for no test reached it too.
     outside: bool,
+    removes_call: bool,
 }
 
 /// What starts some tests, and how many it starts.
@@ -355,6 +356,7 @@ fn run(
                 number,
                 tests: chosen,
                 outside,
+                removes_call: mutant.name == "RemoveSideEffects",
             })
         }));
         Ok::<_, String>(())
@@ -392,6 +394,12 @@ fn run(
         hosts: crate::xcode_judge::settled(&built, crate::xcode_judge::hosts_of(&built.place)),
         built: &built,
     };
+    // A removed call can leave a loop without its next index.
+    // Start these first to overlap any timeouts with ordinary tests.
+    let reorder = limit > workers && Path::new("/tmp/changes-first").is_file();
+    if reorder {
+        judged.sort_by_key(|item| !item.removes_call);
+    }
     let judging = Instant::now();
     let doubts = trial.judge_all(&judged, workers, limit);
     results.line(&json!({
@@ -400,6 +408,7 @@ fn run(
         "mutants": judged.len(),
         "workers": workers,
         "workerLimit": limit,
+        "reordered": reorder,
         "baselineMs": whole.as_millis() as u64,
         "mutantsMs": judging.elapsed().as_millis() as u64,
         "processes": trial.starts.load(Ordering::Relaxed),
@@ -920,6 +929,7 @@ impl Trial<'_> {
             number: NONE,
             tests: mutant.tests.clone(),
             outside: mutant.outside,
+            removes_call: mutant.removes_call,
         };
         let is_its_own = noticed.len() == OFTEN
             && (other.len() < usize::from(each_time)
