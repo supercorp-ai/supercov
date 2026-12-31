@@ -23,9 +23,10 @@ project, jobs = ARGV[0...separator]
 project = File.expand_path(project)
 command = ARGV[(separator + 1)..]
 jobs = Integer(jobs)
-pass = Dir[File.join(project, ".supercov/strong/*/ruby/strong-plan.rb")].max_by { |path| File.mtime(path) } or abort("no strong pass")
+pass = Dir[File.join(project, ".supercov/strong/*/ruby/strong-plan.marshal")].max_by { |path| File.mtime(path) } or abort("no strong pass")
 directory = File.dirname(pass, 2)
-plan = Kernel.eval(File.read(pass), TOPLEVEL_BINDING.dup, pass, 1) # rubocop:disable Security/Eval
+# The same binary plan the just-finished pass gave to its Ruby workers.
+plan = Marshal.load(File.binread(pass)) # rubocop:disable Security/MarshalLoad
 verdicts = File.readlines(File.join(directory, "results.jsonl")).map { |line| JSON.parse(line) }.reject { |each| each["summary"] }.to_h { |each| [each["id"], each["status"]] }
 runtime = File.join(directory, "ruby/runtime/supercov_strong.rb")
 
@@ -68,7 +69,7 @@ checked = Queue.new
 # BY_HAND_SECONDS: past it, no mutant starts, and what was checked is
 # written; a suite too slow to check every mutant in the job's time (a
 # whole Cucumber suite per mutant, 1,313 times, on 4 CPUs) reports a part.
-stop_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(ENV.fetch("BY_HAND_SECONDS", "Infinity"))
+stop_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(ENV.fetch("BY_HAND_SECONDS", Float::INFINITY))
 Array.new(jobs) do
   Thread.new do
     while (mutant = queue.pop)
@@ -86,13 +87,15 @@ killed_by_hand = []
 counts = Hash.new(0)
 until checked.empty?
   id, outcome = checked.pop
-  by_hand = outcome == :passed ? "survived" : "killed"
-  strong = verdicts[id]
+  # Both timeouts count against survival, but retain the distinction
+  # between a deadline and a failing suite in each runner's counts.
+  by_hand = { passed: "survived", failed: "killed", timeout: "timeout" }.fetch(outcome)
+  strong = verdicts.fetch(id)
+  abort("no usable strong verdict for #{id}") if strong.nil? || strong == "error"
   counts["byHand:#{by_hand}"] += 1
-  killed_by_hand << id if by_hand == "killed"
-  counts["strong:#{strong || 'none'}"] += 1
-  next if strong.nil? || strong == "error"
-  next if killed.call(strong) == (by_hand == "killed")
+  killed_by_hand << id if killed.call(by_hand)
+  counts["strong:#{strong}"] += 1
+  next if killed.call(strong) == killed.call(by_hand)
 
   disagreements << { id: id, strong: strong, byHand: by_hand, outcome: outcome }
 end
