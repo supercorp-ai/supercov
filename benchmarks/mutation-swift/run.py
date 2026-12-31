@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import json, os, re, shutil, signal, statistics, subprocess, sys, time
+import glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
 
@@ -133,16 +133,19 @@ def files():
 
 def supercov(at):
     asked = [word for file in files() for word in ("--file", file)]
-    # Vapor's own tests crash now and then, which leaves a tool nothing to
-    # judge by: it starts anew then, here and with Muter, and only the time of
-    # the run that was sound counts.
-    for _ in range(TRIES):
-        fresh("supercov")
-        code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
-        if code == 0:
-            break
-    else:
+    fresh("supercov")
+    script = 'exec swift test "$@"'
+    if version=="after":
+        import shlex
+        call = shlex.join(["python3", str(helper),NAME,os.path.join(OUT,"copy.jsonl")])
+        script = 'if test -n "$SUPERCOV_SWIFT_PASS"; then '+call+' || exit 1; fi; '+script
+    code=run(f"supercov-mutants-{at}", [SUPERCOV,"mutants",*asked,"--","sh","-c",script,"compare",*TESTS])
+    for n,log in enumerate(glob.glob(os.path.join(SRC,".supercov","strong","*","swift","*.log"))):
+        shutil.copyfile(log,os.path.join(OUT,f"build-{at}-{n}.log"))
+    if code != 0:
         raise SystemExit("supercov failed")
+    if version == "after":
+        assert os.path.exists(os.path.join(OUT,"copy.jsonl"))
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
     found = [json.loads(line) for line in open(rows)]
@@ -330,8 +333,105 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    counts = ["before", "after"]
+
+    reference = {}
+    totals = []
+    for at, version in enumerate(counts):
+        assert NAME in ("vapor", "swift-algorithms")
+        import pathlib
+        helper = pathlib.Path("/work/copy.py")
+        helper.write_text(r"""from pathlib import Path
+import json,shutil,time,os,sys
+start=time.monotonic()
+root=Path('/work')/sys.argv[1]
+record=Path(sys.argv[2])
+def tell(**details):
+    with record.open('a') as log:
+        print(json.dumps(details),file=log)
+(kept,)=list((root/'.supercov/cache/swift/kept').glob('*-Coverage'))
+before = kept/'.build'
+after = Path.cwd()/'.build'
+assert before.is_dir() and not after.exists()
+inter=before/'out/Intermediates.noindex'
+projects=[p.name for p in inter.glob('*.build')]
+main=root.name+'.build'
+tell(projects=projects, main=main, directories=sorted(p.name for p in before.iterdir()))
+assert main in projects and len(projects)>1
+modules=set()
+for folder in (inter/main).glob('*/*.build'):
+    modules.add(folder.name.split('-product-')[0].removesuffix('-t.build').removesuffix('-p.build').removesuffix('.build'))
+assert modules
+tell(modules=sorted(modules))
+def omit(directory,names):
+    d=Path(directory)
+    if d==before:
+        return [s for s in names if s not in ('out','repositories','checkouts','artifacts','workspace-state.json')]
+    if d==inter:
+        return [main]
+    if d==before/'out/Products':
+        return []
+    if d.parent==before/'out/Products':
+        skip=[n for n in names if n.startswith(('Vapor','Supercov','Algorithms','SwiftAlgorithms','libVapor','libSupercov','libAlgorithms','libSwiftAlgorithms')) or n.endswith(('test-runner','.xctest')) or n.split('.')[0] in modules]
+        tell(skipped=sorted(skip), products=sorted(names))
+        return skip
+    return []
+shutil.copytree(before,after,symlinks=True,ignore=omit)
+assert not (after/'out/Intermediates.noindex'/main).exists()
+assert not list((after/'out/Products').glob('*/*-test-runner'))
+tell(seconds=time.monotonic()-start)
+""")
+        rows = supercov(f"{at}-{version}")
+        schedules = []
+        planned=set()
+        for path in glob.glob(os.path.join(SRC,".supercov","**","results.jsonl"),recursive=True):
+            for line in open(path):
+                entry = json.loads(line)
+                if entry.get("summary"):
+                    schedules.append(entry)
+                    plan=json.load(open(os.path.join(os.path.dirname(path),"plan.json")))
+                    planned.update(m["file"] for m in plan["mutants"])
+                    by_id = {m["id"]: m for m in plan["mutants"]}
+                    selection={}
+                    for row in rows:
+                        key=row["id"]
+                        if key not in by_id:
+                            continue
+                        tests=by_id[key]["candidates"]
+                        reasons=sorted(c["reason"] for c in tests)
+                        direct=[plan["tests"][c["test"]]["name"] for c in tests if c["reason"] in ("unknown","infected")]
+                        entry={"direct":len(direct),"reasons":{r:reasons.count(r) for r in set(reasons)}, "selected":row["strong"].get("tests",0)}
+                        if "FileIO.swift:" in key or len(direct)!=entry["selected"]:
+                            entry["names"]=direct
+                        selection[key]=entry
+                    json.dump(selection, open(os.path.join(OUT,f"selection-{at}-{version}.json"), "w"),indent=1)
+        outcomes = {r["id"]: (r.get("strong") or {}).get("status") for r in rows}
+        assert len(rows)==len(outcomes) and outcomes and None not in outcomes.values()
+        if not reference:
+            reference = outcomes
+        assert outcomes.keys()==reference.keys()
+        totals.append(ROWS[-1]["bundles"])
+        assert totals[0]==totals[-1] and any(ROWS[-1][k] for k in ("testing","xctest"))
+        delta={key:[reference[key], value] for key,value in outcomes.items() if reference[key]!=value}
+        workspace = os.path.join(SRC,".supercov","workspaces","workspace",NAME,".supercov")
+        state = json.load(open(os.path.join(workspace,"swift","root","state.json")))
+        built = set(state["files"])
+        assert len(schedules)==1 and built and planned and planned <= built
+        if version=="after":
+            allowed=set(json.load(open(os.path.join(workspace,"swift-files.json"))))
+            assert planned==allowed==built
+        job = said(f"supercov-mutants-{at}-{version}")
+        covered = float(re.findall(r"publication=\S+ total=([\d.]+)ms",job)[0])
+        summary = schedules[0]
+        outside = round(ROWS[-1]["seconds"]-(covered+summary["baselineMs"]+summary["mutantsMs"])/1000,3)
+        SUMMARY[at] = {"schedules": schedules, "version": version, "seconds": ROWS[-1]["seconds"], "different":delta,"coverageMs":covered,"outside":outside,"planned":sorted(planned),"built":sorted(built)}
+        print("selection",len(planned),len(built),"total",ROWS[-1]["seconds"],"delta",delta,flush=True)
+        if version=="after":
+            for key,entry in selection.items():
+                if ":193:" in key and key.startswith("Sources/Vapor/Utilities/FileIO.swift"):
+                    print("callback",entry,outcomes[key],flush=True)
+    for key, one in SUMMARY.items():
+        if isinstance(key, int):
+            assert not one["different"], (key,one["different"])
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
-print(json.dumps(SUMMARY, indent=1))
