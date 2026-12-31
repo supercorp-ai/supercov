@@ -61,6 +61,7 @@ const REPEATS: usize = 8;
 pub(crate) fn repeated<'a>(
     manifest: &'a CoverageManifest,
     results: &[RawTestResult],
+    compact_events: usize,
 ) -> Option<Vec<&'a str>> {
     let mut ids = manifest
         .points
@@ -82,7 +83,9 @@ pub(crate) fn repeated<'a>(
         .flat_map(|result| result.runtime.iter().chain(&result.browser))
         .map(|snapshot| snapshot.hits.len() + snapshot.events.len())
         .sum::<usize>();
-    (!ids.is_empty() && named >= ids.len() * REPEATS).then_some(ids)
+    // Native Rust attempts keep assertion events as references outside the
+    // snapshots. They benefit from packing too, just like expanded events.
+    (!ids.is_empty() && named + compact_events >= ids.len() * REPEATS).then_some(ids)
 }
 
 /// Writes records with a reference for each id of the table.

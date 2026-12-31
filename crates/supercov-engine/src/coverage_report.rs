@@ -5434,6 +5434,10 @@ pub(crate) struct EventRef {
 pub(crate) struct AttemptEvents(FastMap<ExecutionScope, Vec<EventRef>>);
 
 impl AttemptEvents {
+    pub(crate) fn count(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+
     pub(crate) fn keep(&mut self, raw: &RawTestResult, events: Vec<EventRef>) {
         let key = raw.scope.as_ref().expect("owned attempt has a scope");
         assert!(
@@ -10668,6 +10672,30 @@ mod tests {
             attempt_id: "a".into(),
         });
         test
+    }
+
+    #[test]
+    fn compact_events_count_towards_packing_the_archive() {
+        let manifest = manifest_of(vec![], vec![]);
+        let test = scoped_attempt();
+        let mut events = AttemptEvents::default();
+        let ids = |events: &AttemptEvents| {
+            crate::result_ids::repeated(&manifest, std::slice::from_ref(&test), events.count())
+        };
+        // One hit alone is below the threshold. Seven events witnessing
+        // that hit bring the one id up to eight references.
+        assert_eq!(ids(&events), None);
+        let witnessed = (1..=7)
+            .map(|sequence| EventRef {
+                phase: 0,
+                sequence,
+                reference: 0,
+            })
+            .collect();
+        events.keep(&test, witnessed);
+        assert_eq!(ids(&events), Some(vec!["work"]));
+        events.take(&test);
+        assert_eq!(ids(&events), None);
     }
 
     // Only the native runner supplies this table. It must never silently
