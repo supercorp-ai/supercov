@@ -270,10 +270,18 @@ static class Program
 /// <summary>A failed `Debug.Assert` fails its test, as it does under any test host, and does not end the process.</summary>
 sealed class Asserts : TraceListener
 {
+    static readonly Asserts listener = new();
+
     public static void Listen()
     {
         Trace.Listeners.Clear();
-        Trace.Listeners.Add(new Asserts());
+        Trace.Listeners.Add(listener);
+    }
+
+    /// <summary>A test may suppress assertions by clearing the process-wide listeners. Keep its choice until the next test starts.</summary>
+    public static void Starting()
+    {
+        if (!Trace.Listeners.Contains(listener)) Trace.Listeners.Add(listener);
     }
 
     public override void Fail(string? message) => Fail(message, null);
@@ -378,7 +386,13 @@ sealed class Copy
         var more = true;
         using (context.EnterContextualReflection())
             foreach (var of in cases.GroupBy(one => one.Runner))
-                if (more) runners[of.Key].GetMethod("Run")!.CreateDelegate<Action<Assembly, string[], bool, Func<string[], bool>>>()(assembly, [.. of.Select(one => one.Key)], parallel, told => more = each(told));
+                if (more) runners[of.Key].GetMethod("Run")!.CreateDelegate<Action<Assembly, string[], bool, Func<string[], bool>>>()(assembly, [.. of.Select(one => one.Key)], parallel, Report);
+
+        bool Report(string[] told)
+        {
+            if (told[3] == "start") Asserts.Starting();
+            return more = each(told);
+        }
     }
 }
 

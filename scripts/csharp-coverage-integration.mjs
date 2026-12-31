@@ -379,8 +379,15 @@ try {
     assert.equal(checked.status, 0, checked.stdout + checked.stderr);
     const rows = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], store).trim().split('\n').map((line) => JSON.parse(line));
     const rates = Array.from({ length: 11 }, (_, i) => Array(i + 2).fill('1').join(' + '));
-    assert.deepEqual(rows.map(({ original }) => original).sort(), [...rates, 'n * Rate']);
-    for (const row of rows) assert.equal(row.strong?.status, 'killed', row.id);
+    const price = rows.filter(({ file }) => file !== 'src/Shop/Stock.cs');
+    assert.deepEqual(price.map(({ original }) => original).sort(), [...rates, 'n * Rate']);
+    for (const row of price) assert.equal(row.strong?.status, 'killed', row.id);
+
+    // Clearing the listeners in the first test must suppress its own
+    // assertions only. The next test detects the changed condition.
+    const changed = rows.find(({ original, replacement }) => original === 'count == 1' && replacement === 'count != 1');
+    assert.equal(changed?.strong?.status, 'killed', JSON.stringify(rows));
+    assert.match(changed.strong.killedBy, /StockTests\.ChecksStock$/u);
   }
 
   console.log(`[csharp-coverage] .NET SDK ${sdk}: each of the ${tests} tests is told apart, with exact totals; a second run compiles nothing; failures, what the command writes and affected tests read as they are`);
