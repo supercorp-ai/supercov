@@ -1,0 +1,1 @@
+- In C, Supercov records each branch of a static function with a shared helper so a debug build has less code to compile.

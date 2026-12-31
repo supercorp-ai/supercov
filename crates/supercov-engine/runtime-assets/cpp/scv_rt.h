@@ -642,7 +642,9 @@ __SCV_ALWAYS bool way(int n) {
 #define __SCV_W ::__scv::way
 #else
 /* A header may be both C and C++. */
-static __SCV_UNUSED __SCV_ALWAYS _Bool __scv_way(int n) {
+/* Let a debug build share the one store between decisions. A logical
+   expression in C has type int. */
+static __SCV_UNUSED __inline int __scv_way(int n) {
     (void)__SCV_HIT(n < 0 ? ~n : n);
     return n >= 0;
 }

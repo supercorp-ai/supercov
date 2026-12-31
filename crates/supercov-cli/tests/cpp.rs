@@ -75,6 +75,32 @@ test)
 esac
 "#;
 
+#[test]
+fn a_static_c_function_records_each_short_circuit_path() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project(
+        "cpp-static-condition",
+        &[
+            (
+                "src/w.c",
+                "static int both(int a, int b) { if (a && b) return 1; return 0; }\nint check(int a, int b) { return both(a,b); }\n",
+            ),
+            (
+                "tests/w_test.c",
+                "int check(int,int);\nint main(void) { return check(0,1) || check(1,0) || !check(1,1); }\n",
+            ),
+        ],
+    );
+    project.supercov(&["--", "make", "test"]).succeeds();
+    let summary = project.supercov(&["runs", "latest"]).succeeds();
+    contains_all(
+        &summary,
+        &["Branches   100.00% (2/2)", "MC/DC      100.00% (2/2)"],
+    );
+}
+
 /// What a test reached is told whole, however much of it there is: it is
 /// written 1,024 numbers at a time.
 #[test]
