@@ -1,0 +1,1 @@
+- Swift tries a short group of XCTest cases first when the full selection is slow. An early detection must repeat in isolation and both selections must pass without the change.
