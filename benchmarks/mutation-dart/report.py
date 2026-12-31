@@ -85,6 +85,44 @@ def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def check_baseline(rival):
+    # mutant can finish successfully after dropping a file that failed
+    # before any changes were applied. Its mutation totals still add up.
+    baseline = rival.get("baseline")
+    if not isinstance(baseline, dict):
+        raise ValueError("missing mutant baseline")
+    files = baseline.get("testFiles")
+    if (not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files)
+            or baseline.get("failures") != [] or baseline.get("excludedTestFiles") != {}):
+        raise ValueError("missing, failing or incomplete mutant baseline, see failures and excludedTestFiles")
+
+
+def measured_tests(log):
+    counts = re.findall(r"^\[supercov\] Dart coverage: (\d+) test\(s\) across \d+ source file\(s\)$",
+                        log, re.MULTILINE)
+    if len(counts) != 1 or not int(counts[0]):
+        raise ValueError("missing, empty or ambiguous Supercov test count")
+    return int(counts[0])
+
+
+def changes(rows, key, file):
+    # The only edit is a comment appended to one file. Compare each
+    # tool with itself: the two tools can generate different mutations.
+    selected = [r for r in rows if r["file"] == file]
+    ids = {r.get(key) for r in selected}
+    if not ids or not all(ids) or len(ids) != len(selected):
+        raise ValueError(f"missing or duplicate mutation identifiers for {file}")
+    return ids
+
+
+def check_edit(clean, edit, file):
+    for tool, key in [("mutant", "key"), ("supercov", "id")]:
+        if changes(clean[tool], key, file) != changes(edit[tool], key, file):
+            raise ValueError(f"{tool} did not repeat the same changes to {file}")
+    if clean["tests"] != edit["tests"]:
+        raise ValueError("Supercov test count changed after a comment-only edit")
+
+
 def read_stage(out, stage, times):
     by_tool = {row["tool"]: row for row in times if row["stage"] == stage}
     a, b = by_tool["mutant"], by_tool["supercov"]
@@ -92,12 +130,14 @@ def read_stage(out, stage, times):
         raise ValueError("different source scopes")
     report, = (out / f"{stage}-mutant").glob("*.json")
     rival = json.loads(report.read_text())
+    check_baseline(rival)
     reference = rival["mutants"]
     summary = json.loads((out / f"{stage}-supercov.stdout").read_text())["summary"]
     # A --file pass exports the whole plan, including untouched files.
     candidate = [m for m in rows(out / f"{stage}-supercov.jsonl") if not b["file"] or m["file"] == b["file"]]
     if (not reference or rival["summary"]["total"] != len(reference)
-            or any(m["status"] == "pending" or (a["file"] and m["file"] != a["file"]) for m in reference)):
+            or any(m["status"] in ("pending", "skipped") or (a["file"] and m["file"] != a["file"])
+                   for m in reference)):
         raise ValueError("incomplete or out-of-scope mutant report")
     # The outer command's status is in times.jsonl. commandExitCode inside
     # a strong pass belongs to the test process and can reflect a kill.
@@ -105,6 +145,7 @@ def read_stage(out, stage, times):
             or summary["mutants"] != len(candidate) or any(not m["strong"] for m in candidate)
             or len({m["id"] for m in candidate}) != len(candidate)):
         raise ValueError("incomplete Supercov strong pass")
+    tests = measured_tests((out / f"{stage}-supercov.log").read_text())
     compared = compare(reference, candidate)
     counts = Counter(pair["verdict"] for pair in compared["pairs"])
     if not counts["agree"] + counts["different"]:
@@ -114,9 +155,10 @@ def read_stage(out, stage, times):
     other_status = sum(p["verdict"] == "agree" and names.get(p["mutant"], p["mutant"]) != p["supercov"]
                        for p in compared["pairs"])
     (out / f"{stage}-comparison.json").write_text(json.dumps(compared, indent=2) + "\n")
-    return (f"| {stage} | {a['seconds']:.2f} s | {b['seconds']:.2f} s | {a['seconds']/b['seconds']:.2f}× "
+    line = (f"| {stage} | {a['seconds']:.2f} s | {b['seconds']:.2f} s | {a['seconds']/b['seconds']:.2f}× "
             f"| {len(reference)} | {len(candidate)} | {counts['agree'] - other_status} | {other_status} | {counts['different']} | {counts['undecided']} "
             f"| {len(compared['mutantOnly'])} / {len(compared['supercovOnly'])} |")
+    return line, dict(mutant=reference, supercov=candidate, tests=tests)
 
 
 def report(out):
@@ -126,14 +168,18 @@ def report(out):
             or any(r["exitCode"] != 0 or not math.isfinite(r["seconds"]) or r["seconds"] <= 0 for r in times)
             or {(r["stage"], r["tool"]) for r in times} != expected):
         raise ValueError("missing, failed or mismatched runs")
-    lines = [read_stage(out, stage, times) for stage in ("clean", "edit")]
+    first, clean = read_stage(out, "clean", times)
+    second, edit = read_stage(out, "edit", times)
+    check_edit(clean, edit, next(row["file"] for row in times if row["stage"] == "edit"))
     print(f"### {times[0]['project']} at {times[0]['commit']}\n")
     print("Elapsed time includes each tool’s own mutants and Supercov’s measured test run. Speed is mutant time divided by Supercov time. "
           "The edit reruns one source file. Kills and timeouts both count as detected. The table treats noCoverage and no-coverage as the same status. Other statuses with the same detection result are separate. Invalid and unviable pairs are undecided. "
           "The comparison JSON files include all unmatched changes and each paired verdict.\n")
     print("| Run | mutant | Supercov | Speed | mutant count | Supercov count | Same status | Same result, other status | Differ | Undecided | Unmatched (mutant / Supercov) |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    print(*lines, sep="\n")
+    print(first, second, sep="\n")
+    print(f"\nSupercov reported {clean['tests']} tests in both runs. "
+          "Each tool repeated its own set of changes in the edited file.")
 
 
 if __name__ == "__main__":
