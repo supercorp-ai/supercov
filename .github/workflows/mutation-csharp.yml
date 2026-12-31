@@ -1,67 +1,21 @@
-name: C# mutation validation
-
-# Stryker.NET 5.2.0 against `supercov mutants` on the public projects in
-# benchmarks/mutation-csharp/projects.json, one after the other on one runner,
-# then verdicts joined on exact source edits. Each disputed edit is
-# applied to the source and checked with the project's own tests.
-# See benchmarks/README.md and docs/design/csharp-mutation.md.
-
-on:
-  push:
-    branches: [bench/mutation-csharp]
-    paths:
-      - .github/workflows/mutation-csharp.yml
-      - benchmarks/mutation-csharp/**
-  workflow_dispatch:
-    inputs:
-      suite:
-        type: choice
-        description: Projects to compare
-        default: all
-        options: [all, web, filtered, recheck]
-
+name: Check mutations in skipped and evaluated C# fallback expressions
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: mutation-csharp-${{ github.ref }}
-  cancel-in-progress: true
-
-# A cache whose download stalls is given up after three minutes a segment, and
-# the job goes on without it: a cache only saves time.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-bin
-          path: target/release/supercov
-
   compare:
-    needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    # Leave ten minutes for the logs even when the comparison times out.
-    timeout-minutes: ${{ matrix.project == 'eshop' && 190 || 130 }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        project: >-
-          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
-              inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
-              inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
-              '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
+        project: [fluentvalidation, eshop]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       # Some of the projects' global.json names an SDK, or their tests a
       # framework, older than the newest.
       - uses: actions/setup-dotnet@v5
@@ -74,18 +28,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
+          run-id: 53034653668
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bin
-      - run: python3 -m unittest discover -s benchmarks/mutation-csharp
-      - timeout-minutes: ${{ matrix.project == 'eshop' && 180 || 120 }}
-        run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
+      - name: Record reach and check selected edits
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/bin/supercov"
+          python3 -u benchmarks/mutation-csharp/reach.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: always()
         with:
-          name: ${{ matrix.project }}
-          path: |
-            ${{ runner.temp }}/out/summary.json
-            ${{ runner.temp }}/out/supercov*.jsonl
-            ${{ runner.temp }}/out/times.jsonl
-            ${{ runner.temp }}/out/edits.jsonl
-            ${{ runner.temp }}/out/pairs.jsonl
-            ${{ runner.temp }}/out/stryker/**/mutation-report.json
+          name: reach-${{ matrix.project }}
+          path: ${{ runner.temp }}/out
