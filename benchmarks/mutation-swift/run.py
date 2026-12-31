@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import json, os, re, shutil, signal, statistics, subprocess, sys, time
+import glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
 
@@ -133,15 +133,9 @@ def files():
 
 def supercov(at):
     asked = [word for file in files() for word in ("--file", file)]
-    # Vapor's own tests crash now and then, which leaves a tool nothing to
-    # judge by: it starts anew then, here and with Muter, and only the time of
-    # the run that was sound counts.
-    for _ in range(TRIES):
-        fresh("supercov")
-        code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
-        if code == 0:
-            break
-    else:
+    fresh("supercov")
+    code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
+    if code != 0:
         raise SystemExit("supercov failed")
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
@@ -330,8 +324,46 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    counts = ["before", "after", "after", "before"]
+
+    reference = {}
+    totals = []
+    for at, version in enumerate(counts):
+        SUPERCOV = os.environ["BEFORE" if version=="before" else "SUPERCOV_BIN"]
+        rows = supercov(f"{at}-{version}")
+        schedules = []
+        planned=set()
+        for path in glob.glob(os.path.join(SRC,".supercov","**","results.jsonl"),recursive=True):
+            for line in open(path):
+                entry = json.loads(line)
+                if entry.get("summary"):
+                    schedules.append(entry)
+                    plan=json.load(open(os.path.join(os.path.dirname(path),"plan.json")))
+                    planned.update(m["file"] for m in plan["mutants"])
+        outcomes = {r["id"]: (r.get("strong") or {}).get("status") for r in rows}
+        assert len(rows)==len(outcomes) and outcomes and None not in outcomes.values()
+        if not reference:
+            reference = outcomes
+        assert outcomes.keys()==reference.keys()
+        totals.append(ROWS[-1]["bundles"])
+        assert totals[0]==totals[-1] and any(ROWS[-1][k] for k in ("testing","xctest"))
+        delta={key:[reference[key], value] for key,value in outcomes.items() if reference[key]!=value}
+        workspace = os.path.join(SRC,".supercov","workspaces","workspace",NAME,".supercov")
+        state = json.load(open(os.path.join(workspace,"swift","root","state.json")))
+        built = set(state["files"])
+        assert len(schedules)==1 and built and planned and planned <= built
+        if version=="after":
+            allowed=set(json.load(open(os.path.join(workspace,"swift-files.json"))))
+            assert planned==allowed==built
+        job = said(f"supercov-mutants-{at}-{version}")
+        covered = float(re.findall(r"publication=\S+ total=([\d.]+)ms",job)[0])
+        summary = schedules[0]
+        outside = round(ROWS[-1]["seconds"]-(covered+summary["baselineMs"]+summary["mutantsMs"])/1000,3)
+        SUMMARY[at] = {"schedules": schedules, "version": version, "seconds": ROWS[-1]["seconds"], "different":delta,"coverageMs":covered,"outside":outside,"planned":sorted(planned),"built":sorted(built)}
+        print("selection",len(planned),len(built),"total",ROWS[-1]["seconds"],"outside",outside,"delta",delta,flush=True)
+    for key, one in SUMMARY.items():
+        if isinstance(key, int):
+            assert not one["different"], (key,one["different"])
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
