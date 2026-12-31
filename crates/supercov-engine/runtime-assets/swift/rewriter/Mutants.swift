@@ -10,6 +10,8 @@ struct Mutant: Encodable {
   /// Whether it is in the build, and if not, whether it is itself what the compiler refused.
   var placed = true
   var refused = false
+  /// A change to a guard condition can let invalid input through.
+  var guarded: Bool?
 }
 
 /// Finds the mutants of one file, and puts every one of them into it, each behind a test of its number.
@@ -26,6 +28,7 @@ final class Mutants: SyntaxVisitor {
     let range: Range<Int>
     let text: String
     let name: String
+    let guarded: Bool?
     var key: String { "m:\(range.lowerBound):\(range.upperBound):\(name)" }
   }
   struct Root {
@@ -70,7 +73,7 @@ final class Mutants: SyntaxVisitor {
   private func place(_ root: Root) {
     let first = found.count
     let changes = root.changes.sorted { ($0.range.lowerBound, $0.name) < ($1.range.lowerBound, $1.name) }
-    found += changes.enumerated().map { at, change in Mutant(start: change.range.lowerBound, end: change.range.upperBound, name: change.name, text: change.text, by: first + at, refused: skip.contains(change.key)) }
+    found += changes.enumerated().map { at, change in Mutant(start: change.range.lowerBound, end: change.range.upperBound, name: change.name, text: change.text, by: first + at, refused: skip.contains(change.key), guarded: change.guarded) }
     let live = changes.indices.filter { !skip.contains(changes[$0].key) }
     let at = "\(root.range.lowerBound):\(root.range.upperBound)"
     // A piece that cannot be chosen as a statement may still be as an expression.
@@ -106,10 +109,21 @@ final class Mutants: SyntaxVisitor {
 
   // MARK: What to change
 
+  /// Stop at the body of the guard or of a closure inside its condition.
+  private func inGuard(_ node: some SyntaxProtocol) -> Bool? {
+    var at = node.parent
+    while let here = at {
+      if here.is(CodeBlockSyntax.self) || here.is(ClosureExprSyntax.self) { break }
+      if here.is(ConditionElementListSyntax.self) && here.parent?.is(GuardStmtSyntax.self) == true { return true }
+      at = here.parent
+    }
+    return nil
+  }
+
   private func add(_ node: some SyntaxProtocol, _ text: String, _ name: String, in style: (Style, Range<Int>)?) {
     guard let (style, range) = style else { return }
     let key = "\(style.rawValue):\(range.lowerBound):\(range.upperBound)"
-    roots[key, default: Root(style: style, range: range, changes: [])].changes.append(Change(range: node.range, text: text, name: name))
+    roots[key, default: Root(style: style, range: range, changes: [])].changes.append(Change(range: node.range, text: text, name: name, guarded: inGuard(node)))
   }
 
   private static let negations = ["==": "!=", "!=": "==", ">=": "<", "<=": ">", ">": "<=", "<": ">="]
@@ -134,7 +148,7 @@ final class Mutants: SyntaxVisitor {
       let middle = String(decoding: source[node.thenExpression.stop..<node.elseExpression.start], as: UTF8.self)
       if let (style, root) = root(Syntax(node), connector: false) {
         let key = "\(style.rawValue):\(root.lowerBound):\(root.upperBound)"
-        roots[key, default: Root(style: style, range: root, changes: [])].changes.append(Change(range: range, text: other + middle + then, name: "SwapTernary"))
+        roots[key, default: Root(style: style, range: root, changes: [])].changes.append(Change(range: range, text: other + middle + then, name: "SwapTernary", guarded: inGuard(node)))
       }
     }
     return .visitChildren

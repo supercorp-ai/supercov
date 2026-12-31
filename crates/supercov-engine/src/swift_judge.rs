@@ -191,6 +191,7 @@ pub(crate) struct Judged<'a> {
     pub(crate) tests: Vec<usize>,
     /// Whether code that ran for no test reached it too.
     outside: bool,
+    guarded: bool,
 }
 
 /// What starts some tests, and how many it starts.
@@ -355,6 +356,7 @@ fn run(
                 number,
                 tests: chosen,
                 outside,
+                guarded: mutant.guarded,
             })
         }));
         Ok::<_, String>(())
@@ -728,6 +730,16 @@ fn apart(noticed: &[Said], mut ask: impl FnMut(usize, bool) -> Ended) -> Said {
     Said::Survived
 }
 
+/// A failure hidden by other cases must recur in a fresh process every
+/// time with the change, and never without it. A timeout is inconclusive.
+fn isolated_failure(mut run: impl FnMut(bool) -> Ended) -> Option<String> {
+    let Ended::Failed(line, _) = run(true) else {
+        return None;
+    };
+    let repeats = (1..TIMES).all(|_| matches!(run(true), Ended::Failed(..)));
+    (repeats && (0..TRIED).all(|_| run(false) == Ended::Passed)).then_some(line)
+}
+
 /// A short first group is worth its process only where a long selection
 /// follows it. Keep the plan's order within the group. Charge a millisecond
 /// even to tests that finished within a tick of the clock.
@@ -805,6 +817,13 @@ impl Trial<'_> {
             let early = self.short_failure(mutant);
             let confirmed = early.is_some();
             let said = early.unwrap_or_else(|| self.tried(mutant));
+            if mutant.guarded
+                && said == Said::Survived
+                && let Some(failure) = self.check_guard(mutant)
+            {
+                self.record(mutant, &failure, started);
+                return;
+            }
             let Said::Killed { line, by } = &said else {
                 let retry = match said {
                     Said::Late(_) if self.held_up(mutant, 2) => {
@@ -892,6 +911,26 @@ impl Trial<'_> {
         doubts
     }
 
+    /// Reversing a guard can expose invalid input. In XCTest a previous
+    /// case can hide the failure by changing the state of the process.
+    /// Keep the full selection and check its passing groups case by case.
+    fn check_guard(&self, mutant: &Judged) -> Option<Said> {
+        self.starts_of(&mutant.tests, false)
+            .into_iter()
+            .filter(|start| start.tests.len() > 1 && self.tests[start.tests[0]].is_xctest)
+            .flat_map(|start| start.tests)
+            .flat_map(|test| self.starts_of(&[test], false))
+            .find_map(|start| {
+                let line = isolated_failure(|changed| {
+                    self.one(&start, if changed { mutant.number } else { NONE })
+                })?;
+                Some(Said::Killed {
+                    line,
+                    by: start.tests.first().copied(),
+                })
+            })
+    }
+
     fn ran_together(&self, mutant: &Judged) -> bool {
         // A change reached outside tests already had the whole command.
         !mutant.outside
@@ -955,6 +994,7 @@ impl Trial<'_> {
             number: NONE,
             tests: mutant.tests.clone(),
             outside: mutant.outside,
+            guarded: false,
         };
         let is_its_own = noticed.len() == OFTEN
             && (other.len() < usize::from(each_time)
@@ -1555,6 +1595,32 @@ fn observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_repeated_failure_with_passing_controls_counts_in_isolation() {
+        let failed = || Ended::Failed("issue".into(), None);
+        let mut counts = [0; 2];
+        let result = isolated_failure(|changed| {
+            counts[usize::from(changed)] += 1;
+            if changed { failed() } else { Ended::Passed }
+        });
+        assert_eq!(result.as_deref(), Some("issue"));
+        assert_eq!(counts, [TRIED, TIMES]);
+        assert_eq!(isolated_failure(|_| failed()), None);
+        assert_eq!(isolated_failure(|_| Ended::Short), None);
+        let mut attempts = 0;
+        assert_eq!(
+            isolated_failure(|_| {
+                attempts += 1;
+                if attempts == 1 {
+                    failed()
+                } else {
+                    Ended::Late("busy".into())
+                }
+            }),
+            None
+        );
+    }
 
     #[test]
     fn no_failures_leave_nothing_to_recheck() {

@@ -1275,7 +1275,7 @@ let package = Package(name: "Shop", targets: [.target(name: "Shop"), .testTarget
             ("Sources/checks/main.swift", ""),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\n",
+                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\npublic func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n }\npublic func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }\n",
             ),
             (
                 "Tests/ShopTests/ShopTests.swift",
@@ -1291,20 +1291,33 @@ func attempts(_ name: String) throws -> Int {
     return text.count + 1
 }
 
-// XCTest runs these in sequence. A passing pair needs no replay.
+// The two cases mask the guard failure when run in order. The
+// ordinary expression in serial should still need just one run.
 final class SerialTests: XCTestCase {
+    nonisolated(unsafe) static var ready = false
     func testOne() throws {
+        _ = guarded(2)
+        _ = shared(4)
+        Self.ready = true
         if !serial(3) { _ = try attempts("serial") }
     }
-    func testTwo() { XCTAssertNotEqual(serial(3), serial(4)) }
+    func testTwo() throws {
+        XCTAssertNotEqual(serial(3), serial(4))
+        if guarded(2) == 2 && !Self.ready {
+            _ = try attempts("guarded")
+            XCTFail("the guard let a bad input through")
+        }
+    }
 }
 
 @Test func reachesBoth() {
+    _ = shared(4)
     #expect(first(1) != first(2))
     #expect(other(1) != other(2))
 }
 
 @Test func checksBoth() throws {
+    _ = shared(4)
     if !first(1) { let n = try attempts("first"); #expect(n == 1) }
     if !other(2) { let n = try attempts("other"); #expect(n != 2) }
 }
@@ -1322,9 +1335,12 @@ final class SerialTests: XCTestCase {
         [
             "1 RelationalOperatorReplacement: killed",
             "2 RelationalOperatorReplacement: survived",
-            "3 RelationalOperatorReplacement: survived"
+            "3 RelationalOperatorReplacement: survived",
+            "4 RelationalOperatorReplacement: killed",
+            "5 RelationalOperatorReplacement: survived"
         ]
     );
+    assert!(std::fs::read(tries.root.join("guarded")).unwrap().len() >= 5);
     assert_eq!(std::fs::read(tries.root.join("serial")).unwrap(), b"x");
     for name in ["first", "other"] {
         assert!(std::fs::read(tries.root.join(name)).unwrap().len() >= 5);

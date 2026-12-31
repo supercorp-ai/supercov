@@ -1086,6 +1086,13 @@ first. An early failure counts only when the same test fails alone with
 the edit and both the group and the test alone pass without it. Otherwise
 Supercov runs the full selection, even if the short group timed out.
 
+A change to a Swift `guard` condition can let an invalid value through.
+An earlier XCTest case can hide the resulting failure by changing the
+state of the process. When the selection passes, Supercov also runs
+each case from a passing XCTest group in its own process. An isolated
+failure counts only if it occurs five times with the change and never
+in ten attempts without it.
+
 The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
 `!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
 `ArithmeticOperatorReplacement` (`+` to `-`), `ChangeLogicalConnector` (`&&` to
