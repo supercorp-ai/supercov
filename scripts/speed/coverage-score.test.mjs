@@ -227,6 +227,49 @@ test('one variable test cannot hide a repeatable change to another', (t) => {
   assert.equal(compareSamples(dir, false), 'different');
 });
 
+test('a changing hit cannot hide a consistent loss in the same test', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const keep = (kind) => !(after && changed === kind);
+      const side = name.endsWith('-2') ? 'left' : 'right';
+      const hits = [name, side, 'shared-with-browser'];
+      if (keep('hit')) hits.push('branch');
+      const vectors = [{ outcome: false, values: [false, null] }];
+      if (keep('decision')) vectors.push({ outcome: true, values: [true, false] });
+      const runtime = [
+        { hits, decisions: [{ id: 'if', vectors }] },
+        { hits: ['shared'], logicals: [{ id: 'or', vectors: keep('logical') ? [{ right: false }] : [] }] },
+      ];
+      if (after) runtime.reverse();
+      const browser = [{ hits: keep('browser') ? ['shared-with-browser'] : [] }];
+      const record = {
+        test: 'example', status: keep('status') ? 'passed' : 'skipped',
+        attribution: keep('attribution') ? 'exact' : 'run-wide', runtime, browser,
+      };
+      const evidence = { [`results/${name}/mcdc.json`]: [record] };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const kind of ['hit', 'decision', 'logical', 'status', 'attribution', 'browser']) {
+    assert.equal(check(kind), 'different', kind);
+  }
+});
+
+test('a new hit in every run is visible even if a duplicate test varies', (t) => {
+  const dir = samplesDirectory(t);
+  for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+    const rows = [{ test: 'example', hits: [name] }, { test: 'example', hits: ['shared'] }];
+    if (name.startsWith('supercov')) rows[1].hits.push('new');
+    if (name.endsWith('-2')) rows.reverse();
+    writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence: { 'tap.mcdc.jsonl': rows } }));
+  }
+  assert.equal(compareSamples(dir, false), 'different');
+});
+
 test('a changing JavaScript worker cannot hide a stable change in a test or its journal', (t) => {
   const dir = samplesDirectory(t);
   const scope = { testId: 'tap:stable', retry: 0 };

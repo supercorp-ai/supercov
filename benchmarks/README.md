@@ -51,7 +51,11 @@ a separate, untimed run.
 When `before_ref` is set, the workflow compares the normalized exports
 after timing. It checks the first two repeat samples from each build. It
 also compares each test separately so that changes in one test cannot be
-hidden by variation in another.
+hidden by variation in another. If the same test varies, the comparison
+checks individual hits, decision vectors, logical vectors and test outcomes.
+For example, a test may take a random branch in every run yet consistently
+lose coverage of a different line. A hit present in both samples from one
+build and absent in both from the other counts as a difference.
 
 A difference that repeats in both samples excludes that case from the
 ranking. When only one sample per build is available, a difference in
