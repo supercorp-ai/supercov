@@ -1172,7 +1172,7 @@ impl Queue {
             let mut idle = 0;
             while running.iter().any(|worker| !worker.is_finished()) {
                 std::thread::sleep(Duration::from_millis(50));
-                if is_asked || seen.elapsed() < LOOK {
+                if !should_measure(is_asked, seen.elapsed()) {
                     continue;
                 }
                 // Tests that wait for a timer leave the machine idle: there
@@ -1195,6 +1195,11 @@ impl Queue {
 
 /// How often it is looked at whether the machine is idle.
 const LOOK: Duration = Duration::from_secs(2);
+
+/// With a fixed worker count, a reading cannot change the schedule.
+fn should_measure(is_asked: bool, elapsed: Duration) -> bool {
+    !is_asked && elapsed >= LOOK
+}
 
 /// How many processes there are at most, of `first` to begin with: no other
 /// where somebody asked for a number.
@@ -1331,6 +1336,8 @@ mod tests {
         assert_eq!(load.elapsed(|_| Some(2.0)), 1.0);
         let reply = Said::Answer(serde_json::from_value(json!({"processor": 2.25})).unwrap());
         assert_eq!(load.finish(1, &reply), 2.25);
+        load.busy.insert(1, 2.5);
+        assert_eq!(load.finish(1, &reply), 2.5);
         assert_eq!(load.finish(2, &Said::Stopped), 2.0);
         assert!(load.busy.is_empty());
         assert_eq!(load.elapsed(|_| None), 0.25);
@@ -1339,13 +1346,22 @@ mod tests {
 
     #[test]
     fn a_running_process_can_be_measured_between_replies() {
+        let pid = std::process::id();
         let mut load = Load::default();
-        load.busy.insert(std::process::id(), 0.0);
-        assert!(load.take() >= 0.0);
+        load.busy.insert(pid, 0.0);
+        let sample = load.take();
+        assert_eq!(load.busy[&pid], sample);
+        // A reply rounded down by the worker cannot undo a reading.
+        let reply = Said::Answer(serde_json::from_value(json!({"processor": 0.0})).unwrap());
+        assert_eq!(load.finish(pid, &reply), sample);
+        assert_eq!(load.elapsed(|_| None), 0.0);
     }
 
     #[test]
     fn an_idle_machine_has_more_processes() {
+        assert!(!should_measure(true, LOOK));
+        assert!(!should_measure(false, Duration::ZERO));
+        assert!(should_measure(false, LOOK));
         assert_eq!([true, false].map(|asked| most_processes(4, asked)), [4, 12]);
         assert_eq!([2.0, 3.5].map(|cores| idle_looks(1, cores, 4)), [2, 0]);
         for (idle, running, most, waiting, expected) in [
