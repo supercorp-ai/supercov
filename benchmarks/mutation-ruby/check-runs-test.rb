@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "tmpdir"
+require "open3"
 require_relative "check-runs"
 
 class CheckRunsTest < Minitest::Test
@@ -58,6 +59,39 @@ class CheckRunsTest < Minitest::Test
         File.write(path, summary)
         assert_raises(RuntimeError) { check_runs(dir, by_hand: true) }
       end
+    end
+  end
+
+  def test_replay_reads_the_plan_written_by_the_driver
+    binary = File.expand_path(ENV.fetch("SUPERCOV_BIN"))
+    replay = File.join(__dir__, "by-hand.rb")
+    Dir.mktmpdir do |dir|
+      Dir.mkdir(File.join(dir, "lib"))
+      Dir.mkdir(File.join(dir, "test"))
+      File.write(File.join(dir, "lib/check.rb"), "def cost(n)\n  n + 4\nend\n")
+      File.write(File.join(dir, "test/check_test.rb"), <<~RUBY)
+        require "minitest/autorun"
+        require "check"
+        class PriceTest < Minitest::Test
+          def test_cost
+            assert_equal 5, cost(1)
+          end
+        end
+      RUBY
+      command = [RbConfig.ruby, "-Ilib", "test/check_test.rb"]
+      output, status = Open3.capture2e(binary, "--", *command, chdir: dir)
+      assert status.success?, output
+      output, error, status = Open3.capture3({ "SUPERCOV_STRONG_KEEP" => "1" }, binary, "runs", "latest",
+                                             "mutants", "test", "--json", chdir: dir)
+      assert status.success?, error
+      ran = JSON.parse(output).fetch("summary").fetch("ran")
+      assert_operator ran, :>, 0
+      output, error, status = Open3.capture3({ "BY_HAND_SECONDS" => nil, "BY_HAND_SHARD" => nil },
+                                             RbConfig.ruby, replay, dir, "2", "--", *command)
+      assert status.success?, error
+      report = JSON.parse(output)
+      assert_equal ran, report.fetch("checked")
+      assert_empty report.fetch("disagreements")
     end
   end
 end

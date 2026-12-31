@@ -69,7 +69,7 @@ checked = Queue.new
 # BY_HAND_SECONDS: past it, no mutant starts, and what was checked is
 # written; a suite too slow to check every mutant in the job's time (a
 # whole Cucumber suite per mutant, 1,313 times, on 4 CPUs) reports a part.
-stop_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(ENV.fetch("BY_HAND_SECONDS", "Infinity"))
+stop_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Float(ENV.fetch("BY_HAND_SECONDS", Float::INFINITY))
 Array.new(jobs) do
   Thread.new do
     while (mutant = queue.pop)
