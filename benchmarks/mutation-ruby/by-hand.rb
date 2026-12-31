@@ -87,13 +87,15 @@ killed_by_hand = []
 counts = Hash.new(0)
 until checked.empty?
   id, outcome = checked.pop
-  by_hand = outcome == :passed ? "survived" : "killed"
-  strong = verdicts[id]
+  # Both timeouts count against survival, but retain the distinction
+  # between a deadline and a failing suite in each runner's counts.
+  by_hand = { passed: "survived", failed: "killed", timeout: "timeout" }.fetch(outcome)
+  strong = verdicts.fetch(id)
+  abort("no usable strong verdict for #{id}") if strong.nil? || strong == "error"
   counts["byHand:#{by_hand}"] += 1
-  killed_by_hand << id if by_hand == "killed"
-  counts["strong:#{strong || 'none'}"] += 1
-  next if strong.nil? || strong == "error"
-  next if killed.call(strong) == (by_hand == "killed")
+  killed_by_hand << id if killed.call(by_hand)
+  counts["strong:#{strong}"] += 1
+  next if killed.call(strong) == killed.call(by_hand)
 
   disagreements << { id: id, strong: strong, byHand: by_hand, outcome: outcome }
 end
