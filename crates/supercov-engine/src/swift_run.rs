@@ -92,10 +92,13 @@ fn integrity_of(
 /// What a copy's builds are for. Each is compiled from other sources, so the
 /// copy of one is kept while a run makes the other's in its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
+pub(crate) enum Purpose<'a> {
     Coverage,
-    Mutants,
+    Mutants(&'a BTreeSet<String>),
 }
+
+/// The files whose mutants the next Swift invocation will compile.
+pub(crate) const PLANNED: &str = ".supercov/swift-files.json";
 
 /// Where a copy says what it was built for, and where the project keeps the
 /// copies whose place another has.
@@ -107,7 +110,7 @@ pub(crate) fn copied(
     root: &Path,
     lock: &ProjectLock,
     files: &SwiftFiles,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
 ) -> Result<PathBuf, String> {
     // Swift packages keep sources in directories that are a build's output
     // elsewhere.
@@ -121,10 +124,20 @@ pub(crate) fn copied(
     };
     let (workspace, replaced) = replace_workspace_as_asked(root, lock, &[], &files.outputs, asked)
         .map_err(|error| error.to_string())?;
-    let purpose = format!("{purpose:?}");
+    let (purpose, planned) = match purpose {
+        Purpose::Coverage => ("Coverage", None),
+        Purpose::Mutants(files) => (
+            "Mutants",
+            Some(serde_json::to_vec(files).expect("plain data serializes")),
+        ),
+    };
     // fault-site: swift-run.purpose
     fs::create_dir_all(workspace.join(".supercov"))
-        .and_then(|()| fs::write(workspace.join(PURPOSE), &purpose))
+        .and_then(|()| fs::write(workspace.join(PURPOSE), purpose))
+        .and_then(|()| match &planned {
+            Some(bytes) => fs::write(workspace.join(PLANNED), bytes),
+            None => Ok(()),
+        })
         .map_err(|error| format!("{}: {error}", workspace.display()))?;
     let kept = |purpose: &str| {
         let name = format!("{}-{purpose}", lock.copy());
@@ -133,7 +146,7 @@ pub(crate) fn copied(
     let before = replaced.as_ref();
     let before = before.and_then(|replaced| fs::read_to_string(replaced.join(PURPOSE)).ok());
     let mut left = replaced.into_iter().collect::<Vec<_>>();
-    if before.as_ref() != Some(&purpose) {
+    if before.as_deref() != Some(purpose) {
         if let (Some(before), Some(replaced)) = (before, left.first()) {
             // One that cannot be kept is built again.
             let _ = fs::create_dir_all(root.join(KEPT));
@@ -142,9 +155,16 @@ pub(crate) fn copied(
                 left.clear();
             }
         }
-        left.extend(Some(kept(&purpose)).filter(|kept| kept.is_dir()));
+        left.extend(Some(kept(purpose)).filter(|kept| kept.is_dir()));
     }
-    if let Some(replaced) = left.last() {
+    // Callers can contain the body of another file's inlined function.
+    // SwiftPM need not rebuild those callers when that file gains a mutant.
+    // Carry a build only across identical selections of files.
+    if let Some(replaced) = left.last().filter(|previous| {
+        planned.as_ref().is_none_or(|files| {
+            fs::read(previous.join(PLANNED)).is_ok_and(|before| &before == files)
+        })
+    }) {
         // A build compiles what is newer than what it made: what is as it was
         // keeps the time it had. What was built comes after, times and all.
         keep_times(replaced, &workspace);

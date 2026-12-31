@@ -17,7 +17,7 @@ use crate::lifecycle::ProjectLock;
 use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan};
 use crate::process_supervision::{CommandSpec, SupervisionOptions};
 use crate::strong_driver::{PHASE, StrongPass};
-use crate::swift_judge::{Results, verdict};
+use crate::swift_judge::{Results, planned_files, verdict};
 use crate::swift_project::discover_swift_files;
 use crate::swift_run::{Purpose, copied, environment};
 use crate::swift_tools::{PASS_VARIABLE, home};
@@ -35,7 +35,8 @@ pub fn run_strong_swift(pass: &StrongPass, diagnostics: &mut dyn Write) -> Resul
     let done = (|| {
         let files = discover_swift_files(&root)?;
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
-        let workspace = copied(&root, &lock, &files, Purpose::Mutants)?;
+        let planned = planned_files(&pass.strong.plan)?;
+        let workspace = copied(&root, &lock, &files, Purpose::Mutants(&planned))?;
         crate::workspace::keep_supercov_out_of_scans(&workspace);
         let program = pass.watchdog_program.as_deref();
         let program = program.ok_or_else(|| "the pass has nothing to stand in for swift".into());

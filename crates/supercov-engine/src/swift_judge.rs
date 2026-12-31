@@ -166,6 +166,16 @@ struct PlanCandidate {
     test: usize,
 }
 
+/// Files in the driver's share of the plan. A package can contain many
+/// more, especially when the command selected a file or a diff.
+pub(crate) fn planned_files(path: &Path) -> Result<BTreeSet<String>, String> {
+    // fault-site: swift-strong.plan
+    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let plan = serde_json::from_slice::<Plan>(&bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(plan.mutants.into_iter().map(|mutant| mutant.file).collect())
+}
+
 impl Plan {
     fn read(path: &Path) -> Result<Self, String> {
         // fault-site: swift-judge.plan

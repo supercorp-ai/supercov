@@ -1116,6 +1116,49 @@ let package = Package(
 )
 "#;
 
+/// A file filter is for the build with mutants only. Switching files on the
+/// next pass must also rebuild callers of code emitted into their module.
+#[test]
+fn a_swift_mutation_build_changes_only_the_planned_files() {
+    if !swift_is_here() {
+        return;
+    }
+    let first = "Sources/Stock/First.swift";
+    let second = "Sources/Stock/Second.swift";
+    let yes = "@_alwaysEmitIntoClient public func yes() -> Bool { true }\n";
+    let no = "@_alwaysEmitIntoClient public func no() -> Bool { false }\n";
+    let project = project(
+        "swift-files",
+        &[
+            ("Package.swift", TESTED),
+            (first, yes),
+            (second, no),
+            (
+                "Tests/StockTests/StockTests.swift",
+                "import Stock\nimport XCTest\nfinal class Both: XCTestCase {\nfunc testBoth() { XCTAssertTrue(yes()); XCTAssertFalse(no()) }\n}\n",
+            ),
+            ("Tests/More-Tests/More.swift", ""),
+        ],
+    );
+    let copies = project.root.join(".supercov/workspaces/workspace");
+    let copy = copies.join(project.root.file_name().unwrap());
+    for (selected, other, original) in [(first, second, no), (second, first, yes)] {
+        project
+            .supercov(&["mutants", "--file", selected, "--", "swift", "test"])
+            .succeeds();
+        let authored = std::fs::read_to_string(copy.join(other)).unwrap();
+        assert_eq!(authored, original);
+        let rewritten = std::fs::read_to_string(copy.join(selected)).unwrap();
+        assert!(rewritten.contains("__sc_m("), "{rewritten}");
+        let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+        let listed = listed.json();
+        let rows = listed["data"]["mutants"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|row| row["file"] == selected).unwrap();
+        assert_eq!(row["strong"]["status"], "killed", "{listed}");
+    }
+}
+
 /// Every way a mutant can fare: noticed by a test of either library, by a
 /// crash, by never ending, or only by the command as a whole; refused by the
 /// compiler; and missed.
@@ -1427,6 +1470,8 @@ final class ShopTests: XCTestCase {
         ("spawn#child-signal-guard.status", true),
         ("fs.read_dir#swift-evidence.read-dir", true),
         ("fs.create_dir_all#swift-run.purpose", false),
+        ("fs.read#swift-strong.plan", false),
+        ("fs.read#swift-build.planned", false),
         ("fs.read#swift-judge.plan", true),
         ("fs.open_with#swift-judge.results", true),
         ("fs.read#swift-judge.authored", true),

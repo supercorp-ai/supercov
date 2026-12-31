@@ -68,6 +68,9 @@ pub(crate) struct Package {
     /// other files there, by when they were written.
     #[serde(default)]
     pub(crate) around: String,
+    /// Sources compiled without switches in a mutation build.
+    #[serde(default)]
+    plain: String,
     pub(crate) targets: Vec<Target>,
     /// What the compiler said of each configuration asked for, by its words.
     facts: BTreeMap<String, Value>,
@@ -421,8 +424,8 @@ pub(crate) struct Build<'a> {
     pub(crate) package: Package,
     /// Whether to say how decisions came out, and not only what ran.
     branches: bool,
-    /// Whether to put the mutants in, and no probes.
-    mutants: bool,
+    /// For a mutation pass, the files to put switches in.
+    mutants: Option<BTreeSet<String>>,
     /// Whether the command may build what was edited.
     leaves: bool,
 }
@@ -447,6 +450,7 @@ impl Package {
         let mut state = Sha256::new();
         state.update(&self.described);
         state.update(&self.around);
+        state.update(&self.plain);
         for source in self.files.values() {
             state.update(&source.of);
         }
@@ -814,17 +818,30 @@ impl Build<'_> {
         let version = version();
         let targets = std::mem::take(&mut self.package.targets);
         let mut kept = BTreeSet::new();
+        let mut plain = Sha256::new();
         for target in targets.iter().filter(|target| target.is_measured()) {
             let words = target.words.join(" ");
             let configuration = configurations.iter().position(|known| *known == words);
             for path in &target.sources {
                 let bytes = self.bytes(path)?;
                 let from = digest(&bytes);
+                if self
+                    .mutants
+                    .as_ref()
+                    .is_some_and(|files| !files.contains(path))
+                {
+                    // The rewriter still needs their operator declarations
+                    // and type information, even though Swift builds them as is.
+                    others.push(self.copy.join(path));
+                    plain.update(digest(path.as_bytes()));
+                    plain.update(from);
+                    continue;
+                }
                 let refused = self.package.refused.get(path);
                 let refused = refused.filter(|refused| refused.of == format!("{version} {from}"));
                 let refused =
                     refused.map(|refused| refused.edits.keys().cloned().collect::<Vec<_>>());
-                let mode = (self.branches, self.mutants);
+                let mode = (self.branches, self.mutants.is_some());
                 let of =
                     digest(format!("{version} {from} {words} {refused:?} {mode:?}").as_bytes());
                 kept.insert(path.clone());
@@ -847,6 +864,9 @@ impl Build<'_> {
                 }));
                 files.push((path.clone(), from, of));
             }
+        }
+        if self.mutants.is_some() {
+            self.package.plain = short(plain);
         }
         // Where the compiler refused edits of a file before, it may again.
         self.leaves &= !files.iter().any(|(path, ..)| {
@@ -879,7 +899,7 @@ impl Build<'_> {
         let job = json!({
             "files": jobs,
             "branches": self.branches,
-            "mutants": self.mutants,
+            "mutants": self.mutants.is_some(),
             "configs": self.package.facts.values().collect::<Vec<_>>(),
             "modules": self.modules(),
             "others": others,
@@ -1190,7 +1210,7 @@ package.targets += [
         let built = if is_built || left {
             Ok(Vec::new())
         } else {
-            let what = if self.mutants {
+            let what = if self.mutants.is_some() {
                 "its mutants"
             } else {
                 "probes"
@@ -1733,7 +1753,16 @@ impl Run<'_> {
             package: known.unwrap_or_default(),
             directory,
             branches: std::env::var_os(LINES_VARIABLE).is_none(),
-            mutants: self.mutants,
+            mutants: self
+                .mutants
+                .then(|| {
+                    let file = self.copy.join(crate::swift_run::PLANNED);
+                    // fault-site: swift-build.planned
+                    fs::read(&file)
+                        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+                        .map_err(|error| failed(&file, error))
+                })
+                .transpose()?,
             leaves: self.leaves,
         };
         #[cfg(target_os = "macos")]
@@ -2008,7 +2037,7 @@ mod tests {
             directory: root.clone(),
             package,
             branches: true,
-            mutants: false,
+            mutants: None,
             leaves: false,
         };
         let mut errors = BTreeMap::new();
@@ -2152,7 +2181,7 @@ mod tests {
                 directory: self.root.join("package"),
                 package,
                 branches: true,
-                mutants: false,
+                mutants: None,
                 leaves: false,
             }
         }
@@ -2391,6 +2420,27 @@ mod tests {
 
     /// The rewriter's answer is checked, and so is what it is said to have
     /// written.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_outside_the_mutation_plan_still_changes_the_build() {
+        let work = Work::new("unselected", "", "");
+        let mut build = work.build(Package {
+            targets: vec![target("A", "library", &["other.swift"])],
+            ..Package::default()
+        });
+        build.mutants = Some(BTreeSet::from(["selected.swift".to_owned()]));
+        let path = work.root.join("other.swift");
+        let mut state = |text: &[u8]| {
+            write(&path, text).unwrap();
+            build.rewrite(Path::new("unused")).unwrap();
+            assert!(build.package.files.is_empty());
+            build.package.state()
+        };
+        let first = state(b"let value = 1");
+        assert_eq!(first, state(b"let value = 1"));
+        assert_ne!(first, state(b"let value = 2"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_rewriter_that_goes_wrong_is_an_error() {
