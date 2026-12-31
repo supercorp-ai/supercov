@@ -32,7 +32,7 @@ use crate::fault_process::Launch as _;
 #[cfg(unix)]
 use crate::process_supervision::value_in;
 use crate::strong_driver::{PHASE, STOPPED_AT};
-use crate::strong_plan::Verdict;
+use crate::strong_plan::{Candidate, CandidateReason, Verdict};
 use crate::swift_build::{Built, Package};
 use crate::swift_evidence::{Recorded, XCTEST, read_swift_evidence};
 use crate::swift_map::Text;
@@ -158,12 +158,17 @@ struct PlanTest {
 struct PlanMutant {
     id: String,
     file: String,
-    candidates: Vec<PlanCandidate>,
+    candidates: Vec<Candidate>,
 }
 
-#[derive(Deserialize)]
-struct PlanCandidate {
-    test: usize,
+/// Files in the driver's share of the plan. A package can contain many
+/// more, especially when the command selected a file or a diff.
+pub(crate) fn planned_files(path: &Path) -> Result<BTreeSet<String>, String> {
+    // fault-site: swift-strong.plan
+    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let plan = serde_json::from_slice::<Plan>(&bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(plan.mutants.into_iter().map(|mutant| mutant.file).collect())
 }
 
 impl Plan {
@@ -330,19 +335,15 @@ fn run(
                 return None;
             }
             let reached = (source.base + mutant.by) as usize;
-            // What runs once in a process is of the test that came first, and
-            // that can be another one than when the run was measured.
-            let mut chosen = (0..tests.len())
-                .filter(|test| recorded.tests[&tests[*test].name].probes.contains(&reached))
+            // A cancellation can take another path the second time. Keep
+            // both the tests that ran the code during coverage and those
+            // that reached its switch here. Only the latter can vouch for
+            // candidates added because the first run had no attribution.
+            let mut ran = tests
+                .iter()
+                .map(|test| recorded.tests[&test.name].probes.contains(&reached))
                 .collect::<Vec<_>>();
-            // The likeliest to notice it first, as the plan has them.
-            let likeliest = planned.candidates.iter();
-            let likeliest = likeliest.filter_map(|candidate| places.get(&candidate.test));
-            let likeliest = likeliest.copied().collect::<Vec<_>>();
-            chosen.sort_by_key(|test| {
-                let place = likeliest.iter().position(|likely| likely == test);
-                place.unwrap_or(usize::MAX)
-            });
+            let chosen = select(&planned.candidates, &places, &mut ran);
             let outside = recorded.outside.contains(&reached);
             if chosen.is_empty() && !outside {
                 if !known.contains_key(id) {
@@ -437,6 +438,34 @@ fn not_placed(package: &Package, file: &str, mutant: &crate::swift_build::Mutant
             Some("the compiler takes no choice between two versions of this code".into()),
         ),
     }
+}
+
+/// Keep the plan's order, then any additional tests from this pass.
+fn select(
+    candidates: &[Candidate],
+    places: &HashMap<usize, usize>,
+    ran: &mut [bool],
+) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    for candidate in candidates {
+        let Some(&test) = places.get(&candidate.test) else {
+            continue;
+        };
+        let direct = matches!(
+            candidate.reason,
+            CandidateReason::Infected | CandidateReason::Unknown
+        );
+        if ran[test] || direct {
+            chosen.push(test);
+            ran[test] = false;
+        }
+    }
+    chosen.extend(
+        ran.iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.then_some(i)),
+    );
+    chosen
 }
 
 /// The tests that passed, each with the plan's number of it.
@@ -740,11 +769,18 @@ fn isolated_failure(mut run: impl FnMut(bool) -> Ended) -> Option<String> {
     (repeats && (0..TRIED).all(|_| run(false) == Ended::Passed)).then_some(line)
 }
 
+const SHORT_MS: u64 = 50;
+
+/// Only the first extra attempt after two full group timeouts. If it
+/// hangs too, leave the original verdict alone. A failure still needs
+/// all its repeats and controls at their usual deadlines.
+const QUICK_CHECK: Duration = Duration::from_secs(1);
+
 /// A short first group is worth its process only where a long selection
 /// follows it. Keep the plan's order within the group. Charge a millisecond
 /// even to tests that finished within a tick of the clock.
 fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usize> {
-    let mut budget = 50;
+    let mut budget = SHORT_MS;
     let mut short = Vec::new();
     let mut left = 0u64;
     for &test in tests {
@@ -760,6 +796,24 @@ fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usiz
         short.clear();
     }
     short
+}
+
+/// XCTest can hang before reaching a quick assertion. Limit the extra
+/// work to one case, and avoid repeating a short group already tried.
+fn quick_case(number: u32, group: &[usize], tests: &[Test]) -> Option<usize> {
+    // A passing control must never become a retry of the changed code.
+    if number == NONE || group.len() < 2 || !tests[group[0]].is_xctest {
+        return None;
+    }
+    let milliseconds = |i: usize| tests[i].milliseconds;
+    if !first_group(group, milliseconds).is_empty() {
+        return None;
+    }
+    group
+        .iter()
+        .copied()
+        .min_by_key(|&test| milliseconds(test))
+        .filter(|&test| milliseconds(test) <= SHORT_MS)
 }
 
 /// A short group can establish a kill, never a survival. A missing
@@ -912,14 +966,21 @@ impl Trial<'_> {
             .into_iter()
             .filter(|start| start.tests.len() > 1 && self.tests[start.tests[0]].is_xctest)
             .flat_map(|start| start.tests)
-            .flat_map(|test| self.starts_of(&[test], false))
+            .find_map(|test| self.check_case(mutant, test, None))
+    }
+
+    fn check_case(&self, mutant: &Judged, test: usize, first: Option<Duration>) -> Option<Said> {
+        self.starts_of(&[test], false)
+            .into_iter()
             .find_map(|start| {
+                let mut deadline = first;
                 let line = isolated_failure(|changed| {
-                    self.one(&start, if changed { mutant.number } else { NONE })
+                    let number = if changed { mutant.number } else { NONE };
+                    self.one_with_limit(&start, number, deadline.take())
                 })?;
                 Some(Said::Killed {
                     line,
-                    by: start.tests.first().copied(),
+                    by: Some(test),
                 })
             })
     }
@@ -1064,7 +1125,16 @@ impl Trial<'_> {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
                 _ if !self.passes(&start) => unclear = true,
-                Ended::Late(why) => return Said::Late(why),
+                Ended::Late(why) => {
+                    // Both attempts timed out and this group passed unchanged.
+                    let quick = quick_case(mutant.number, &start.tests, &self.tests);
+                    if let Some(kill) =
+                        quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)))
+                    {
+                        return kill;
+                    }
+                    return Said::Late(why);
+                }
                 Ended::Failed(line, running) => {
                     let by = self.culprit(&line, running.as_deref(), &start.tests);
                     return Said::Killed { line, by };
@@ -1250,11 +1320,15 @@ impl Trial<'_> {
 
     /// Runs one test process with the mutant of that number on.
     fn one(&self, start: &Start, mutant: u32) -> Ended {
+        self.one_with_limit(start, mutant, None)
+    }
+
+    fn one_with_limit(&self, start: &Start, mutant: u32, deadline: Option<Duration>) -> Ended {
         #[cfg(target_os = "macos")]
         if self.built.launch.project.is_some() {
             return self.one_hosted(start, mutant);
         }
-        let limit = limit(self.factor, self.took(&start.tests));
+        let limit = deadline.unwrap_or_else(|| limit(self.factor, self.took(&start.tests)));
         let (ended, ran) = with_room(&self.room, self.shared, self.memory, |memory| {
             let mut command = Command::new(&start.program);
             command
@@ -1597,6 +1671,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_passes_can_identify_a_test_but_only_if_it_ran() {
+        use CandidateReason::{Infected, NotExact, Unattributed, Unknown};
+
+        let candidates = [Unknown, Infected, NotExact, Unattributed, Unknown, Unknown]
+            .into_iter()
+            .enumerate()
+            .map(|(test, reason)| Candidate { test, reason })
+            .collect::<Vec<_>>();
+        let places = HashMap::from([(0, 3), (1, 1), (2, 0), (3, 5), (4, 2)]);
+        let mut ran = [false, false, true, false, true, true];
+        // Test 5 did not pass here. Of the two without their own evidence
+        // only test 3 reached the switch. One more did so outside the plan.
+        assert_eq!(select(&candidates, &places, &mut ran), [3, 1, 5, 2, 4]);
+        // Without any prior candidates the new run can still find tests.
+        assert_eq!(select(&[], &places, &mut [false, true, true]), [1, 2]);
+    }
+
+    #[test]
     fn only_a_repeated_failure_with_passing_controls_counts_in_isolation() {
         let failed = || Ended::Failed("issue".into(), None);
         let mut counts = [0; 2];
@@ -1772,6 +1864,28 @@ mod tests {
         assert!(first(&[2, 0, 4]).is_empty());
         assert!(first(&[1]).is_empty());
         assert!(first(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_quick_case_skipped_by_the_first_group_is_retried() {
+        let mut tests = [0, 50, 100, 500, 51, 1, 2].map(|milliseconds| Test {
+            name: String::new(),
+            id: String::new(),
+            is_xctest: true,
+            milliseconds,
+            place: None,
+        });
+        tests[5].is_xctest = false;
+        tests[6].is_xctest = false;
+        let quick = |order: &[usize]| quick_case(0, order, &tests);
+        assert_eq!(quick_case(NONE, &[1, 2], &tests), None);
+        assert_eq!(quick(&[5, 6]), None);
+        assert_eq!(quick(&[2, 1, 0]), Some(0));
+        assert_eq!(quick(&[1, 2]), Some(1));
+        assert_eq!(quick(&[0, 3]), None);
+        assert_eq!(quick(&[2, 4]), None);
+        assert_eq!(quick(&[0]), None);
+        assert_eq!(quick(&[]), None);
     }
 
     #[test]
