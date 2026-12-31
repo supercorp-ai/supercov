@@ -1,5 +1,23 @@
 # Mutation-testing benchmark
 
+## Comparing the two Supercov commands
+
+The [StrykerJS comparison](../../.github/workflows/mutation-vs-stryker.yml)
+runs a first `supercov mutants` and a separate measurement followed by
+the strong pass. After timing, `versus.mjs` checks each command's exported
+verdicts against its saved run and totals. Both paths must test the same
+set of edits and agree on detection, even on edits StrykerJS does not
+report. A timeout and a kill both count as detections.
+
+The first command can collect more weak evidence than the separate
+measurement. A detection that contradicts a weak result of `not-reached`,
+`not-infected` or `equivalent` excludes the comparison. If the two commands
+disagree on detection, the report lists the changed edits and leaves the
+pair out of the speed table. Differences with StrykerJS are shown
+separately. Check those by applying the edit and running plain Vitest.
+
+## Corpus and tools
+
 Baselines and a harness for measuring mutation testing of TypeScript projects tested with Vitest. It
 records what two existing tools cost and decide on a fixed corpus, so that a new mutation-testing
 mode can later be measured against the same numbers:

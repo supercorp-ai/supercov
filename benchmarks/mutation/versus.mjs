@@ -44,12 +44,28 @@ function readRun(dir, [name, phases]) {
   if (stryker) {
     mutants = readStrykerMutants(json(join(root, 'stryker-cold.json')));
   } else {
-    const { summary } = json(join(root, 'supercov-strong.result.json'));
+    const { run, mutantSet, summary } = json(join(root, 'supercov-strong.result.json'));
     assert.ok(summary.commandExitCode === 0 && !Object.values(summary.notRun).some(Boolean), 'incomplete strong pass');
     const lines = readFileSync(join(root, 'supercov-strong.mutants.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     mutants = readSupercovMutants(JSON.stringify(lines), spec.mutate);
     assert.ok(summary.mutants === lines.length && mutants.length === lines.length, 'incomplete or out-of-scope mutant list');
     assert.equal(new Set(mutants.map((m) => m.id)).size, mutants.length, 'duplicate mutant IDs');
+    const saved = json(join(root, 'supercov-strong.strong-mutation.json'));
+    assert.ok(run && run === saved.run && mutantSet && mutantSet === saved.mutantSet, 'different saved strong pass');
+    assert.equal(Object.keys(saved.mutants).length, mutants.length, 'incomplete saved strong pass');
+    const counts = { killed: 0, timeout: 0, survived: 0, noCoverage: 0, equivalent: 0, error: 0, unviable: 0, unplaceable: 0 };
+    for (const mutant of mutants) {
+      const { anchor, ...verdict } = mutant.strong ?? {};
+      assert.deepEqual(verdict, saved.mutants[mutant.id], `different exported verdict for ${mutant.id}`);
+      const key = verdict.status === 'no-coverage' ? 'noCoverage' : verdict.status;
+      assert.ok(Object.hasOwn(counts, key), `missing verdict for ${mutant.id}`);
+      counts[key]++;
+      assert.ok(!(detected(mutant) && ['not-reached', 'not-infected', 'equivalent'].includes(mutant.weak)),
+        `detection contradicts weak evidence for ${mutant.id}`);
+    }
+    for (const [status, count] of Object.entries(counts)) {
+      assert.equal(summary[status], count, `wrong ${status} count`);
+    }
   }
   assert.ok(mutants.length, 'empty mutant report');
   return { project, commit, machine, versions, outcomes, mutants, seconds };
@@ -78,6 +94,22 @@ export function compare(reference, candidate) {
     else disagreements.push(`${s.id} (StrykerJS ${r.status}, Supercov ${s.status})`);
   }
   return { agree, disagreements, undecided, unmatched: [strykerOnly.length, supercovOnly.length], ambiguous: ambiguous.length };
+}
+
+// A measured run can have less weak evidence. Check the detection made
+// by the two commands even where StrykerJS has no matching edit.
+export function compareCommands(first, after) {
+  const measured = new Map(after.map((m) => [m.id, m]));
+  assert.equal(first.length, after.length, 'different Supercov mutant counts');
+  const changed = [];
+  for (const mutant of first) {
+    const other = measured.get(mutant.id);
+    assert.ok(other, `missing Supercov edit after measurement: ${mutant.id}`);
+    if (detected(mutant) !== detected(other)) {
+      changed.push(`${mutant.id} (mutants ${mutant.status}, measure + test ${other.status})`);
+    }
+  }
+  return changed;
 }
 
 export function report(roots) {
@@ -110,6 +142,11 @@ export function report(roots) {
         }
         assert.equal(first.versions.supercov, after.versions.supercov, 'different Supercov versions');
         assert.equal(first.versions.supercovBinaryKey, after.versions.supercovBinaryKey, 'different Supercov revisions');
+        const changed = compareCommands(first.mutants, after.mutants);
+        if (changed.length) {
+          for (const diff of changed) details.push(`- ${ref.project} (${label}) — ${diff}`);
+          throw new Error(`Supercov commands disagree on detection for ${changed.length} of ${first.mutants.length} edits`);
+        }
         rows.push(...lines);
         machines.push(`- ${ref.project} (${label}) at ${ref.commit} — ${ref.outcomes.length} tests, ${ref.machine.cpus} CPUs ${ref.machine.cpuModel ?? ''}`);
         details.push(...differences);

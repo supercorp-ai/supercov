@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { compare, report } from './versus.mjs';
+import { compare, compareCommands, report } from './versus.mjs';
 
 test('distinguishes different, missing, ambiguous and undecided verdicts from agreement', () => {
   const mutant = (span, status) => ({ span, status, id: span, mutator: 'BlockStatement', descriptor: '{}', replacement: '{}' });
@@ -39,11 +39,20 @@ function fixture(t) {
         location: { start: { line: 1, column: 1 }, end: { line: 1, column: 5 } },
       }] } } });
     } else {
-      write(name, 'supercov-strong.result.json', { summary: { mutants: 1, commandExitCode: 0, notRun: {} } });
-      write(name, 'supercov-strong.mutants.jsonl', { id: 'src/index.ts:1:1-1:5:BooleanLiteral:false', strong: { status: 'killed' } });
+      verdict(name, 'killed');
     }
   }
-  return { dir, write, results };
+  function verdict(name, status, weak = 'unknown') {
+    const id = 'src/index.ts:1:1-1:5:BooleanLiteral:false';
+    const base = { run: 'a', mutantSet: 'stryker-js@10.1.1' };
+    const summary = { mutants: 1, commandExitCode: 0, notRun: {}, killed: 0, timeout: 0, survived: 0,
+      noCoverage: 0, equivalent: 0, error: 0, unviable: 0, unplaceable: 0, [status]: 1 };
+    write(name, 'supercov-strong.result.json', { ...base, summary });
+    write(name, 'supercov-strong.strong-mutation.json', { ...base, mutants: { [id]: { status } } });
+    write(name, 'supercov-strong.mutants.jsonl', { id, status: weak, strong: { status, anchor: 'x' } });
+    return { ...base, summary };
+  }
+  return { dir, write, results, verdict };
 }
 
 test('charges both phases for the measured path and ignores checkout paths in test names', (t) => {
@@ -71,4 +80,37 @@ test('excludes timeouts, missing phases, truncated lists and mismatched workload
   write('supercov-after-run', 'result.json', results['supercov-after-run']);
   write('supercov-after-run', 'supercov-strong.result.json', { summary: { mutants: 2, commandExitCode: 0, notRun: {} } });
   assert.match(report([dir]).markdown, /incomplete or out-of-scope/);
+});
+
+test('matches by edit even if the commands run in different orders or swap two detections', () => {
+  const a = { id: 'a', status: 'Killed' };
+  const b = { id: 'b', status: 'Survived' };
+  assert.deepEqual(compareCommands([a, b], [{ ...b, status: 'NoCoverage' }, { ...a, status: 'Timeout' }]), []);
+  assert.equal(compareCommands([a, b], [{ ...b, status: a.status }, { ...a, status: b.status }]).length, 2);
+  assert.throws(() => compareCommands([a], [b]), /missing Supercov edit/);
+});
+
+test('excludes inconsistent commands and names the changed edit', (t) => {
+  const { dir, verdict } = fixture(t);
+  verdict('supercov-after-run', 'survived');
+  const { markdown, excluded } = report([dir]);
+  assert.match(excluded[0], /disagree on detection/);
+  assert.match(markdown, /src\/index.ts.*mutants Killed, measure \+ test Survived/);
+  assert.doesNotMatch(markdown, /3\.00×/);
+});
+
+test('requires saved verdicts, counts and weak evidence to match each export', (t) => {
+  const { dir, write, verdict } = fixture(t);
+  const name = 'supercov-mutants';
+  write(name, 'supercov-strong.strong-mutation.json', { run: 'stale' });
+  assert.match(report([dir]).excluded[0], /different saved strong pass/);
+  const result = verdict(name, 'killed');
+  result.summary.killed = 0;
+  write(name, 'supercov-strong.result.json', result);
+  assert.match(report([dir]).excluded[0], /wrong killed count/);
+  verdict(name, 'killed', 'not-infected');
+  assert.match(report([dir]).excluded[0], /contradicts weak evidence/);
+  verdict(name, 'killed');
+  write(name, 'supercov-strong.mutants.jsonl', { id: 'src/index.ts:1:1-1:5:BooleanLiteral:false', strong: { status: 'survived' } });
+  assert.match(report([dir]).excluded[0], /different exported verdict/);
 });
