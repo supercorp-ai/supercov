@@ -1,30 +1,11 @@
-name: Check Swift mutation builds and four isolated failures
+name: Verify Swift Algorithms and Vapor with the same pair of builds
 on:
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    strategy:
-      matrix:
-        version: [before, after]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.version == 'before' && '9fdd515d055836fd6dfa423fb103334a6cc639c0' || github.sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --profile measure -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.version }}
-          path: target/measure/supercov
   project:
-    needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     container: swift:6.4
@@ -32,17 +13,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [swift-collections, swift-log, swift-argument-parser]
+        project: [swift-algorithms, vapor]
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          run-id: 52949201615
+          github-token: ${{ github.token }}
           name: after
           path: tools/after
       - uses: actions/download-artifact@v4
         with:
+          run-id: 52949201615
+          github-token: ${{ github.token }}
           name: before
           path: tools/before
       - run: |

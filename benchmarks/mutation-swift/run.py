@@ -324,7 +324,7 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    counts = ["before", "after"] if NAME=="vapor" else ["before", "after", "after", "before"]
+    counts = ["before", "after", "after", "before"]
 
     reference = {}
     totals = []
@@ -360,7 +360,7 @@ try:
         summary = schedules[0]
         outside = round(ROWS[-1]["seconds"]-(covered+summary["baselineMs"]+summary["mutantsMs"])/1000,3)
         SUMMARY[at] = {"schedules": schedules, "version": version, "seconds": ROWS[-1]["seconds"], "different":delta,"coverageMs":covered,"outside":outside,"planned":sorted(planned),"built":sorted(built)}
-        expected = {'Sources/DequeModule/Deque/Deque+Collection.swift:225:14-225:15:ArithmeticOperatorReplacement:-': 'DequeTests::DequeTests.RangeReplaceableCollectionTests/test_singleElement', 'Sources/DequeModule/Deque/Deque._UnsafeHandle.swift:466:18-466:20:ArithmeticOperatorReplacement:-=': 'DequeTests::DequeTests.DequeAllocationTests/test_singleInsertions_growExponentially', 'Sources/DequeModule/_UnsafeDequeSegments.swift:212:19-212:24:SwapBooleanLiteral:true': 'DequeTests::DequeTests.RangeReplaceableCollectionTests/test_sequenceInitializer', 'Sources/DequeModule/_UnsafeDequeSegments.swift:224:22-224:58:SwapTernary:copied : unsafe first.count + copied': 'DequeTests::DequeTests.RangeReplaceableCollectionTests/test_sequenceInitializer'} if NAME=="swift-collections" else {}
+        expected = {'Sources/Algorithms/FlattenCollection.swift:214:7-214:36:RemoveSideEffects:': 'SwiftAlgorithmsTests::SwiftAlgorithmsTests.JoinedTests/testJoinedIndexTraversals', 'Sources/Algorithms/FlattenCollection.swift:278:7-278:43:RemoveSideEffects:': 'SwiftAlgorithmsTests::SwiftAlgorithmsTests.JoinedTests/testJoinedIndexTraversals', 'Sources/Algorithms/Stride.swift:214:19-214:20:ArithmeticOperatorReplacement:/': 'SwiftAlgorithmsTests::SwiftAlgorithmsTests.StridingTests/testOffsetBy'} if NAME=="swift-algorithms" else {}
         direct = {r["id"]:r["strong"] for r in rows if r["id"] in expected}
         assert set(direct)==set(expected)
         SUMMARY[at]["replays"]=direct
