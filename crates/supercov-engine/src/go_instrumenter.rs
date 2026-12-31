@@ -490,8 +490,8 @@ fn branch_wrapper(alias: &str, arms: &[u64], decision: Observed) -> (String, &'s
     let (when_true, when_false) = (arms[0], arms[1]);
     match decision {
         Observed::Ends => (String::new(), ""),
-        Observed::Vector(index) => (
-            format!("{alias}.BD({when_true}, {when_false}, {index}, bool("),
+        Observed::Vector(index, local) => (
+            format!("{alias}.BD({when_true}, {when_false}, {index}, &{local}, bool("),
             "))",
         ),
         Observed::Outcome => (format!("{alias}.F({when_false}, bool("), "))"),
@@ -499,12 +499,12 @@ fn branch_wrapper(alias: &str, arms: &[u64], decision: Observed) -> (String, &'s
 }
 
 /// What a branch's condition records by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Observed {
     /// Nothing: a single condition, whose value is the branch's outcome.
     Outcome,
-    /// Each condition's value, for the decision of this index.
-    Vector(usize),
+    /// The decision's index and the local holding this evaluation's bits.
+    Vector(usize, String),
     /// The way it ended, vector and outcome both (`decision_ends`).
     Ends,
 }
@@ -724,17 +724,20 @@ fn is_range_loop(node: Node) -> bool {
         .any(|child| child.kind() == "range_clause")
 }
 
-/// Whether the function holding `node` has a `goto` anywhere in it.
-fn in_function_with_goto(node: Node) -> bool {
-    let function = std::iter::successors(Some(node), Node::parent)
+fn enclosing_function(node: Node<'_>) -> Node<'_> {
+    std::iter::successors(Some(node), Node::parent)
         .find(|ancestor| {
             matches!(
                 ancestor.kind(),
                 "function_declaration" | "method_declaration" | "func_literal" | "source_file"
             )
         })
-        .expect("the source file holds every node");
-    let mut stack = vec![function];
+        .expect("the source file holds every node")
+}
+
+/// Whether the function holding `node` has a `goto` anywhere in it.
+fn in_function_with_goto(node: Node) -> bool {
+    let mut stack = vec![enclosing_function(node)];
     std::iter::from_fn(|| {
         let next = stack.pop()?;
         stack.extend(next.children(&mut next.walk()));
@@ -1038,11 +1041,32 @@ impl<'a> Collector<'a> {
         // so the index a wrapper carries is this decision's place in the
         // module's width table, not in this file's.
         let index_of_decision = self.decision_base as usize + self.widths.len();
-        self.widths.push(leaves.len().min(64) as u8);
         let alias = self.alias.to_owned();
         let ends = (leaves.len() <= PACKED_WIDTH)
             .then(|| decision_ends(node, self.source))
             .flatten();
+        // A mixed expression can reach the same operand by several paths.
+        // Keep its partial vector in the enclosing call: two goroutines, or
+        // a recursive operand, can be partway through it at once. Declare it
+        // before any label so a goto cannot jump over the declaration.
+        let mut local = String::new();
+        if ends.is_none() {
+            // The parser also accepts a statement outside a function. In
+            // that fragment there is no call in which to keep a vector.
+            let Some(body) = enclosing_function(node).child_by_field_name("body") else {
+                return Observed::Outcome;
+            };
+            local = format!("{alias}Vector{index_of_decision}");
+            while self.source.contains(&local) {
+                local.push('_');
+            }
+            self.edit(
+                body.start_byte() + 1,
+                -1,
+                format!("var {local} {alias}.Vector; "),
+            );
+        }
+        self.widths.push(leaves.len().min(64) as u8);
         // No probe per condition or outcome. The recorded vector already says
         // which conditions were evaluated and what the decision came to, so a
         // probe beside it would store the same fact twice and charge for it on
@@ -1053,7 +1077,7 @@ impl<'a> Collector<'a> {
             // call argument only when the call is reached, so the right-hand
             // wrapper runs exactly when the unwrapped operand would have.
             let (name, slots) = match &ends {
-                None => ("C", format!("{index_of_decision}, {index}")),
+                None => ("C", format!("&{local}, {index}")),
                 Some(ends) => {
                     let mut slot = |outcome: usize| {
                         ends[index][outcome].map(|vector| {
@@ -1095,7 +1119,7 @@ impl<'a> Collector<'a> {
         });
         match ends {
             Some(_) => Observed::Ends,
-            None => Observed::Vector(index_of_decision),
+            None => Observed::Vector(index_of_decision, local),
         }
     }
 
@@ -1462,17 +1486,23 @@ impl<'a> Collector<'a> {
                     // least.
                     // Where its conditions record its ends, the expression
                     // keeps the type they give it.
-                    if let Observed::Vector(index) =
+                    if let Observed::Vector(index, local) =
                         self.add_decision_wrapping(node, &leaves, "value", true, &probes)
                     {
                         let (open, close) = if typed {
                             (
-                                format!("{alias}.BDV({}, {}, {index}, ", probes[0], probes[1]),
+                                format!(
+                                    "{alias}.BDV({}, {}, {index}, &{local}, ",
+                                    probes[0], probes[1]
+                                ),
                                 ")",
                             )
                         } else {
                             (
-                                format!("({alias}.BD({}, {}, {index}, ", probes[0], probes[1]),
+                                format!(
+                                    "({alias}.BD({}, {}, {index}, &{local}, ",
+                                    probes[0], probes[1]
+                                ),
                                 ") == true)",
                             )
                         };
@@ -3379,6 +3409,29 @@ func classify(a int, b bool) string {
             out.contains("switch c := a;"),
             "the switch initialiser survived intact:\n{out}"
         );
+    }
+
+    #[test]
+    fn a_mixed_condition_in_a_fragment_has_no_function_frame() {
+        let out = rewritten("package demo\nif (a || b) && c { f() }\n");
+        assert!(!out.contains(".Vector"), "{out}");
+    }
+
+    #[test]
+    fn mixed_decisions_keep_their_own_local_in_the_nearest_function() {
+        let out = rewritten(
+            "package demo\nfunc f(a, b, __supercovVector0 bool) bool {\n goto next\nnext: if (a || b) && __supercovVector0 { return true }\n return func() bool { return (a && b) || __supercovVector0 }()\n}\n",
+        );
+        let outer = out
+            .find("var __supercovVector0_ __supercov.Vector;")
+            .unwrap();
+        let inner = out
+            .find("var __supercovVector1 __supercov.Vector;")
+            .unwrap();
+        assert!(outer < out.find("goto next").unwrap(), "{out}");
+        assert!(inner > out.find("return func()").unwrap(), "{out}");
+        assert_eq!(out.matches("&__supercovVector0_").count(), 4, "{out}");
+        assert_eq!(out.matches("&__supercovVector1").count(), 4, "{out}");
     }
 
     #[test]

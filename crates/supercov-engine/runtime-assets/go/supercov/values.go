@@ -6,8 +6,8 @@ package supercov
 // operand's own boolean type has to survive the wrapper: `type Flag bool` is
 // not assignable from `bool`, so converting would change what the
 // expression is.
-func CV[T ~bool](id uint32, index uint8, value T) T {
-	C(id, index, bool(value))
+func CV[T ~bool](vector *Vector, index uint8, value T) T {
+	C(vector, index, bool(value))
 	return value
 }
 
@@ -29,7 +29,7 @@ func BV[V ~bool](whenTrue, whenFalse uint32, value V) V {
 
 // BDV is BD for a decision used as a value, returning the expression with
 // the type it had.
-func BDV[T ~bool](whenTrue, whenFalse, id uint32, value T) T {
-	BD(whenTrue, whenFalse, id, bool(value))
+func BDV[T ~bool](whenTrue, whenFalse, id uint32, vector *Vector, value T) T {
+	BD(whenTrue, whenFalse, id, vector, bool(value))
 	return value
 }

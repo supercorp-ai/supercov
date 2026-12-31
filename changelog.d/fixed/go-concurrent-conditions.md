@@ -1,0 +1,1 @@
+- Go keeps each call’s conditions together when goroutines evaluate the same expression at once. If tests overlap, their completed decisions still count in the run totals.

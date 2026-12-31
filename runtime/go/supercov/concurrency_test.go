@@ -16,9 +16,7 @@ import (
 // past that, so the runtime backstops it: stop attributing rather than report
 // numbers nobody can trust.
 //
-// Probe hits survive, because every write stores the same constant and no
-// interleaving changes the result. Condition vectors do not: their state is
-// read-modify-write, so they are dropped rather than reported wrong.
+// Both hits and completed condition vectors remain valid across the run.
 func TestConcurrentTestsLoseAttributionRatherThanGetItWrong(t *testing.T) {
 	Arm(4, []uint8{2})
 
@@ -30,9 +28,10 @@ func TestConcurrentTestsLoseAttributionRatherThanGetItWrong(t *testing.T) {
 		go func() {
 			defer finished.Done()
 			done := EnterTest(name)
-			C(0, 0, true)
-			C(0, 1, true)
-			BD(1, 2, 0, true)
+			var v Vector
+			C(&v, 0, true)
+			C(&v, 1, true)
+			BD(1, 2, 0, &v, true)
 			// Both are open before either closes, so the overlap is certain
 			// rather than a race this test hopes to lose.
 			started.Done()
@@ -57,8 +56,8 @@ func TestConcurrentTestsLoseAttributionRatherThanGetItWrong(t *testing.T) {
 	if !reached {
 		t.Error("run-wide totals are a union and should survive the overlap")
 	}
-	if len(runWide[0]) != 0 {
-		t.Errorf("condition vectors a race can corrupt should be dropped, got %d", len(runWide[0]))
+	if got := runWide[0]; len(got) != 1 || got[0] != 3|(3<<packedValueShift)|(1<<packedOutcomeShift) {
+		t.Errorf("want one run-wide true/true vector, got %v", got)
 	}
 }
 
@@ -72,13 +71,14 @@ func TestGoroutinesRunOneLineAtTheSameTime(t *testing.T) {
 		group.Add(1)
 		go func(n int) {
 			defer group.Done()
+			var v Vector
 			for i := 0; i < 300; i++ {
 				Hits[0] = 1
-				if BD(1, 2, 0, C(0, 0, i%2 == 0) && C(0, 1, n%2 == 0)) {
+				if BD(1, 2, 0, &v, C(&v, 0, i%2 == 0) && C(&v, 1, n%2 == 0)) {
 					P(3)
 				}
-				if B(4, 5, i > 100) && CV(1, 0, n > 2) {
-					BDV(1, 2, 1, CV(1, 1, i > 200))
+				if B(4, 5, i > 100) && CV(&v, 0, n > 2) {
+					BDV(1, 2, 1, &v, CV(&v, 1, i > 200))
 				}
 			}
 		}(n)
@@ -97,5 +97,50 @@ func TestGoroutinesRunOneLineAtTheSameTime(t *testing.T) {
 	}
 	if len(records) != 1 || len(records[0].probes) < len(global) {
 		t.Errorf("the test ran every line: %v", records)
+	}
+}
+
+// A decision can outgrow its first block. Each goroutine records every
+// combination, in a different order. The test should see each one once.
+func TestConcurrentVectorsBeyondFirstBlock(t *testing.T) {
+	Arm(4, []uint8{6})
+	done := EnterTest("many")
+	var group sync.WaitGroup
+	for offset := 0; offset < 8; offset++ {
+		group.Add(1)
+		go func(offset int) {
+			defer group.Done()
+			var v Vector
+			for i := 0; i < 64; i++ {
+				bits := (offset + i) % 64
+				for at := uint8(0); at < 6; at++ {
+					C(&v, at, bits&(1<<at) != 0)
+				}
+				BD(1, 2, 0, &v, bits != 0)
+			}
+		}(offset)
+	}
+	group.Wait()
+	done()
+	if got := len(records[0].vectors); got != 64 {
+		t.Fatalf("recorded %d vectors, want 64", got)
+	}
+	want := make(map[uint64]bool)
+	for bits := uint64(0); bits < 64; bits++ {
+		key := 63 | bits<<packedValueShift
+		if bits != 0 {
+			key |= 1 << packedOutcomeShift
+		}
+		want[key] = true
+	}
+	for _, hit := range records[0].vectors {
+		if hit.decision != 0 || !want[hit.key] {
+			t.Fatalf("unexpected or repeated vector %v", hit)
+		}
+		delete(want, hit.key)
+	}
+	EnterTest("empty")()
+	if got := records[1].vectors; len(got) != 0 {
+		t.Fatalf("next test inherited vectors %v", got)
 	}
 }

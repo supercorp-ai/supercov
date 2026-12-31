@@ -15481,6 +15481,67 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// Two evaluations finish in the order they started, so a shared stack
+/// would give each one the other's first condition. The channels make
+/// the order exact even when the suite runs on one thread.
+#[test]
+fn a_go_decision_keeps_each_goroutines_own_conditions() {
+    let Some(go) = go() else {
+        return;
+    };
+    let project = Project::empty("go-interleaved");
+    project.write("go.mod", "module example.com/decisions\n\ngo 1.21\n");
+    project.write(
+        "mixed.go",
+        r#"package decisions
+
+func mixed(a bool, second func() bool, third func() bool) bool {
+    if (a || second()) && third() { return true }
+    return false
+}
+"#,
+    );
+    project.write(
+        "mixed_test.go",
+        r#"package decisions
+
+import "testing"
+
+func TestMix(t *testing.T) {
+    one, two, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+    go func() {
+        defer close(done)
+        if mixed(false, func() bool { close(one); <-two; return false }, nil) {
+            t.Error("first was true")
+        }
+    }()
+    <-one
+    if !mixed(true, nil, func() bool { close(two); <-done; return true }) {
+        t.Error("second was false")
+    }
+}
+"#,
+    );
+    project.supercov(&["--", go, "test", "./..."]).succeeds();
+    let reply = project
+        .supercov(&["runs", "latest", "decision", "mixed.go:4", "--json"])
+        .json();
+    let decision = &reply["data"]["decisions"][0];
+    let vectors = decision["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 2, "{reply}");
+    for expected in [
+        serde_json::json!({"values": [false, false, null], "outcome": false}),
+        serde_json::json!({"values": [true, null, true], "outcome": true}),
+    ] {
+        assert!(vectors.contains(&expected), "{vectors:?}");
+    }
+    let observations = decision["vectorObservations"].as_array().unwrap();
+    assert_eq!(observations.len(), 2, "{decision}");
+    for seen in observations {
+        assert_eq!(seen["tests"], serde_json::json!([".::TestMix"]));
+    }
+}
+
 /// Homebrew's Go is not on a non-login shell's PATH on macOS.
 fn go() -> Option<&'static str> {
     ["go", "/opt/homebrew/bin/go", "/usr/local/go/bin/go"]

@@ -14,8 +14,7 @@ import (
 // time store the same value into the same slot. That harms nothing, but it is
 // a race by the detector's rules: it reported it in the project's own code and
 // failed the test. An instrumented file reads the same either way, as
-// `Hits[5] = 2` stores through a pointer as it does into an array. What C, BD
-// and remember write is marked go:norace instead.
+// `Hits[5] = 2` stores through a pointer as it does into an array.
 var Hits = untracked()
 
 func untracked() *[size]uint32 {

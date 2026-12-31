@@ -74,6 +74,8 @@ const RUNTIME_SIZE_SOURCE: &str = include_str!("../runtime-assets/go/supercov/si
 /// the race detector.
 const RUNTIME_HITS_SOURCE: &str = include_str!("../runtime-assets/go/supercov/hits.go");
 const RUNTIME_RACE_SOURCE: &str = include_str!("../runtime-assets/go/supercov/race.go");
+const RUNTIME_RACE_VECTORS_SOURCE: &str =
+    include_str!("../runtime-assets/go/supercov/race_vectors.go");
 const RUNTIME_RACE_WINDOWS_SOURCE: &str =
     include_str!("../runtime-assets/go/supercov/race_windows.go");
 
@@ -81,12 +83,13 @@ const RUNTIME_RACE_WINDOWS_SOURCE: &str =
 pub(crate) const RUNTIME_DIRECTORY_NAME: &str = RUNTIME_DIRECTORY;
 
 /// The runtime package's files, by name.
-pub(crate) fn runtime_files() -> [(&'static str, &'static str); 8] {
+pub(crate) fn runtime_files() -> [(&'static str, &'static str); 9] {
     [
         ("supercov.go", RUNTIME_SOURCE),
         ("hits.go", RUNTIME_HITS_SOURCE),
         ("race.go", RUNTIME_RACE_SOURCE),
         ("race_windows.go", RUNTIME_RACE_WINDOWS_SOURCE),
+        ("race_vectors.go", RUNTIME_RACE_VECTORS_SOURCE),
         ("values.go", RUNTIME_VALUES_SOURCE),
         ("strong.go", RUNTIME_STRONG_SOURCE),
         ("mutants.go", RUNTIME_MUTANTS_SOURCE),
