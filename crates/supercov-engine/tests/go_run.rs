@@ -1770,7 +1770,10 @@ fn the_race_detector_reports_the_project_s_races_and_none_of_supercov_s() {
         "sum.go",
         r#"package raced
 
-import "sync"
+import (
+	"runtime"
+	"sync"
+)
 
 // Sum doubles each value in a goroutine of its own.
 func Sum(values []int) int {
@@ -1793,10 +1796,33 @@ func Sum(values []int) int {
 
 func double(value int) int {
 	even := value%2 == 0 && value > 2
-	if even || value < 0 {
+	if (even || value < 0) && value != 0 {
 		return value * 2
 	}
 	return value + value
+}
+
+// Both writes race even though the first goroutine finishes its decision
+// first. Observing the channel length does not receive the message.
+func Interleaved() int {
+	var shared int
+	done := make(chan struct{}, 1)
+	go func() {
+		shared = 1
+		mixed(true, false, true)
+		done <- struct{}{}
+	}()
+	for len(done) == 0 {
+		runtime.Gosched()
+	}
+	mixed(false, true, true)
+	shared = 2
+	<-done
+	return shared
+}
+
+func mixed(a, b, c bool) bool {
+	return (a || b) && c
 }
 
 // Racy adds up without a lock.
@@ -1853,6 +1879,10 @@ func TestSumsBesideEachOther(t *testing.T) {
 func TestRacy(t *testing.T) {
 	if os.Getenv("RACY") == "" {
 		t.Skip("only where it is asked for")
+	}
+	if os.Getenv("RACY") == "mixed" {
+		t.Log(Interleaved())
+		return
 	}
 	Racy(values())
 }
@@ -1913,6 +1943,8 @@ func TestRacy(t *testing.T) {
     if cfg!(unix) {
         let result = run("run-go-racy", &["env", "RACY=1"]);
         assert_eq!(result.exit_code, 1);
+        let mixed = run("run-go-racy-mixed", &["env", "RACY=mixed"]);
+        assert_eq!(mixed.exit_code, 1);
     }
 }
 

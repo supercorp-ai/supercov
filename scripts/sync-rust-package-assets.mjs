@@ -183,6 +183,7 @@ const mappings = [
     "supercov/hits.go",
     "supercov/race.go",
     "supercov/race_windows.go",
+    "supercov/race_vectors.go",
     "supercov/values.go",
     "supercov/strong.go",
     "supercov/mutants.go",

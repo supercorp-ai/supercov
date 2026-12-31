@@ -55,79 +55,31 @@ type vectorHit struct {
 	key      uint64
 }
 
-// One decision's entire state, in one struct.
-//
-// C and D touch all of it on every evaluation, so splitting it across parallel
-// arrays costs a separate global slice header load per field. Held together,
-// `&states[id]` is one header load and one bounds check, and everything after
-// is an offset from that pointer.
-//
-// Short-circuiting means a condition may not be evaluated at all, and MC/DC
-// asks a different question of an unevaluated operand than of a false one.
-// Keeping `evaluating` separate from `truth` preserves that; collapsing them
-// would report `a && b` with `a` false as though `b` had been tested.
+// Vector holds one evaluation in the caller's frame. The low bits say
+// which conditions ran and the next bits which of them were true. A false
+// condition and one skipped by short-circuiting are different observations.
+type Vector uint64
+
+// Only completed vectors are shared. mu protects them across goroutines
+// and keeps a harvest from clearing a record while another call updates it.
 type decisionState struct {
-	evaluating uint64
-	truth      uint64
-	// The keys most recently recorded *for the current test*, so a decision
-	// evaluated in a loop can answer "seen this already" without a call. Two
-	// entries because the common shape is a condition alternating between
-	// outcomes; a third distinct vector simply pays for the call. Cleared by
-	// harvest, alongside the slots it stands in for. A recorded key always has
-	// a condition bit set, so zero is free to mean empty.
+	// A loop alternating between two outcomes need not search the slots
+	// every time. A completed vector always has a condition bit set, so
+	// zero is free to mean empty. Cleared with the slots at each harvest.
 	recent [2]uint64
 	width  uint8
-	count  uint8
-	// Distinct vectors seen in the current test. Inline rather than a slice:
-	// a decision of n conditions has at most 2^(n+1) of them, so three
-	// conditions fit exactly and wider ones spill to a map nothing reaches in
-	// practice.
+	vectors
+}
+
+// Most decisions fit in one block. Keep extra records with their own
+// decision so the recorder never has to modify a shared map.
+type vectors struct {
 	slots [16]uint64
+	count uint8
+	more  *vectors
 }
 
-const inlineSlots = 16
-
-var (
-	states []decisionState
-	// Evaluations interrupted by recursion through one of their own operands.
-	// `if valid(n-1) && x` can re-enter the same decision, and without this the
-	// inner evaluation would consume the outer one's partial vector.
-	//
-	// A fixed stack rather than a slice, because instrumented product code
-	// reaches it and a test may run that code from as many goroutines as it
-	// likes. Two of them appending to one slice is a race whose next reader
-	// panics with "slice bounds out of range [:-1]" -- samber/lo did, and a
-	// panic out of Supercov fails tests that were passing. Every index here is
-	// checked against a constant, so concurrent evaluations can still produce
-	// a vector describing an evaluation that never happened -- which is what
-	// overlap already drops them for -- but nothing can go out of bounds.
-	suspended      [suspendedDepth]suspension
-	suspendedCount int
-	// Vectors from decisions too wide for their inline room. A map because
-	// nothing reaches it in practice, and one never touched costs nothing.
-	overflow = map[uint32]map[uint64]bool{}
-	// Guards overflow alone. A Go map written by two goroutines at once is a
-	// fatal error the program cannot recover from, and this map is reached
-	// from instrumented product code, which a test is free to run from as
-	// many goroutines as it likes. samber/lo's TestAllCase did, and Supercov
-	// killed the suite with "concurrent map writes" -- measurement is not
-	// worth a crash. It is the cold path by construction: a decision has to
-	// produce more distinct vectors than fit inline before it is reached at
-	// all, so the lock is never taken on the path that matters.
-	overflowMu sync.Mutex
-)
-
-type suspension struct {
-	id         uint32
-	evaluating uint64
-	truth      uint64
-}
-
-// How deep recursion through a decision's own operands is restored. Beyond it
-// the outer evaluation is not put back and its vector is dropped, which is a
-// bounded loss; growing without bound is how the slice this replaced became a
-// crash.
-const suspendedDepth = 256
+var states []decisionState
 
 const (
 	packedValueShift   = 24
@@ -173,17 +125,11 @@ func Arm(count int, conditions []uint8) {
 	for index, width := range conditions {
 		states[index].width = width
 	}
-	suspendedCount = 0
 	current = -1
 	open = 0
 	overlapped = false
 	records = nil
 	runWide = make([][]uint64, len(conditions))
-	overflowMu.Lock()
-	for id := range overflow {
-		delete(overflow, id)
-	}
-	overflowMu.Unlock()
 }
 
 // EnterTest binds every probe that fires next to this test, and returns the
@@ -416,16 +362,9 @@ func overlap() {
 	overlapped = true
 	records = nil
 	current = -1
-	// Condition state is read-modify-write, so concurrent evaluations lose
-	// updates and the vectors they produce describe an evaluation that never
-	// happened. Unlike the probe array — where every write stores the same
-	// constant and concurrency cannot change the result — these cannot be
-	// salvaged, so the run keeps statements and branches and drops MC/DC.
-	runWide = make([][]uint64, len(widths))
-	fmt.Fprintln(os.Stderr, "supercov: tests ran concurrently. Statement and branch coverage are"+
-		" still recorded run-wide, but they cannot be attributed to individual tests, and"+
-		" condition coverage is dropped because concurrent evaluations corrupt it. For per-test"+
-		" and condition coverage, run the suite sequentially (go test -p 1, no t.Parallel()).")
+	fmt.Fprintln(os.Stderr, "supercov: tests ran concurrently. Coverage is still recorded run-wide,"+
+		" but it cannot be attributed to individual tests. For per-test coverage, run the suite"+
+		" sequentially (go test -p 1, no t.Parallel()).")
 }
 
 // harvest moves everything the probe array holds into the running test's
@@ -467,8 +406,8 @@ func harvest() {
 	}
 	for id := range states {
 		state := &states[id]
-		if !overlapped {
-			for _, key := range state.slots[:state.count] {
+		for block := &state.vectors; block != nil; block = block.more {
+			for _, key := range block.slots[:block.count] {
 				if into != nil {
 					into.vectors = append(into.vectors, vectorHit{uint32(id), key})
 				}
@@ -476,25 +415,13 @@ func harvest() {
 			}
 		}
 		state.count = 0
+		state.more = nil
 		// The cache answers "this test already recorded that vector", so it
 		// expires with the slots it stands in for. Leaving it set would let a
 		// later test that produces the same vector skip recording it, and the
 		// vector would be credited only to whichever test reached it first.
 		state.recent[0], state.recent[1] = 0, 0
 	}
-	overflowMu.Lock()
-	for id, keys := range overflow {
-		if !overlapped {
-			for key := range keys {
-				if into != nil {
-					into.vectors = append(into.vectors, vectorHit{id, key})
-				}
-				runWide[id] = including(runWide[id], key)
-			}
-		}
-		delete(overflow, id)
-	}
-	overflowMu.Unlock()
 }
 
 // including returns keys with key in it, which may be keys itself.
@@ -514,36 +441,17 @@ func P(id uint32) {
 	}
 }
 
-// C observes one condition of a decision and returns its value unchanged, so
-// wrapping an operand cannot change what the expression evaluates to. Go
-// evaluates a call argument only when the call is reached, which is what keeps
-// `&&` and `||` short-circuiting through the wrapper.
-//
-// go:norace, as on all that writes a decision's state: goroutines that
-// evaluate one decision at the same time write it together, and the race
-// detector would report that as the project's own race.
-//
-//go:norace
-func C(id uint32, index uint8, value bool) bool {
-	if uint(id) >= uint(len(states)) || index >= 64 {
-		return value
-	}
-	state := &states[id]
-	bit := uint64(1) << index
+// C observes just the operands Go evaluates. The first operand starts a
+// new vector, including after a panic interrupted the previous evaluation.
+func C(vector *Vector, index uint8, value bool) bool {
+	bit := Vector(1) << index
 	if index == 0 {
-		// B clears the mask when it closes an evaluation, so a non-zero mask
-		// here means this decision is already open: recursion arrived through
-		// one of its own operands.
-		if state.evaluating != 0 && suspendedCount >= 0 && suspendedCount < suspendedDepth {
-			suspended[suspendedCount] = suspension{id, state.evaluating, state.truth}
-			suspendedCount++
-		}
-		state.evaluating, state.truth = bit, 0
+		*vector = bit
 	} else {
-		state.evaluating |= bit
+		*vector |= bit
 	}
 	if value {
-		state.truth |= bit
+		*vector |= bit << packedValueShift
 	}
 	return value
 }
@@ -584,84 +492,51 @@ func F(end uint32, value bool) bool {
 	return value
 }
 
-// BD is B for a branch whose condition has more than one operand: it also
-// closes the decision those operands opened.
-//
-// One call rather than two. Every decision Supercov records sits in an `if` or
-// a `for`, so its outcome is the value this wrapper already holds — a separate
-// outcome wrapper would observe it a second time, and profiling put 38% of an
-// instrumented tight loop in exactly that second call.
-//
-//go:norace
-func BD(whenTrue, whenFalse, id uint32, value bool) bool {
-	if value {
-		if int(whenTrue) < len(Hits) {
-			Hits[whenTrue] = 2
-		}
-	} else if int(whenFalse) < len(Hits) {
-		Hits[whenFalse] = 2
-	}
-	if uint(id) >= uint(len(states)) {
-		return value
-	}
-	state := &states[id]
-	key := state.evaluating | state.truth<<packedValueShift
+// BD closes a decision whose conditions have more than one way to reach
+// the same operand. The operand calls have finished before we read vector.
+// Never hold the lock over a call into the program.
+func BD(whenTrue, whenFalse, id uint32, vector *Vector, value bool) bool {
+	B(whenTrue, whenFalse, value)
+	key := uint64(*vector)
 	if value {
 		key |= 1 << packedOutcomeShift
 	}
-	state.evaluating = 0
-	// Nothing is suspended in the ordinary case, so no outer evaluation is
-	// waiting to be restored and a cached key can return at once.
-	if suspendedCount == 0 && (key == state.recent[0] || key == state.recent[1]) {
-		return value
-	}
-	remember(state, id, key)
+	remember(id, key)
 	return value
 }
 
-// remember holds everything B does not need on the path most evaluations
-// take: restoring an evaluation that recursion interrupted, and recording a
-// vector this test has not produced before.
+// Only the recorder's own data is touched here. Its mutex must not join
+// the two goroutines in the race detector's view of the user's program.
+// No operand or other code of the project runs in this section.
 //
-//go:noinline
 //go:norace
-func remember(state *decisionState, id uint32, key uint64) {
-	// Read the depth once: another goroutine may change it between the check
-	// and the index, and a stale-but-bounded read is the whole point.
-	if depth := suspendedCount; depth > 0 && depth <= suspendedDepth {
-		if last := suspended[depth-1]; last.id == id {
-			state.evaluating, state.truth = last.evaluating, last.truth
-			suspendedCount = depth - 1
-		}
+func remember(id uint32, key uint64) {
+	lockVectors()
+	defer unlockVectors()
+	if uint(id) >= uint(len(states)) {
+		return
 	}
-	mask := key & ((1 << packedValueShift) - 1)
-	if mask == 0 || state.width > packedMaxWidth {
+	state := &states[id]
+	if key == state.recent[0] || key == state.recent[1] || state.width > packedMaxWidth {
 		return
 	}
 	state.recent[1] = state.recent[0]
 	state.recent[0] = key
-	for offset := uint8(0); offset < state.count; offset++ {
-		if state.slots[offset] == key {
+	for block := &state.vectors; ; block = block.more {
+		for i := uint8(0); i < block.count; i++ {
+			if block.slots[i] == key {
+				return
+			}
+		}
+		if int(block.count) < len(block.slots) {
+			block.slots[block.count] = key
+			block.count++
 			return
 		}
+		if block.more == nil {
+			block.more = new(vectors)
+		}
 	}
-	if state.count < inlineSlots {
-		state.slots[state.count] = key
-		state.count++
-		return
-	}
-	rare(id, key)
-}
-
-func rare(id uint32, key uint64) {
-	overflowMu.Lock()
-	defer overflowMu.Unlock()
-	keys := overflow[id]
-	if keys == nil {
-		keys = map[uint64]bool{}
-		overflow[id] = keys
-	}
-	keys[key] = true
 }
 
 // Finish writes the evidence and returns the exit code it was given.
