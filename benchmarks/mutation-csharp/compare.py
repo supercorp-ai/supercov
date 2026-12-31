@@ -69,11 +69,28 @@ def with_supercov():
     outcomes = []
     for suffix in ("-first", ""):
         measured = timed("Supercov measures", [supercov, "--", *test], at, SUPERCOV_MUTANTS="1")
-        tried = timed("Supercov tries its mutants", [supercov, "runs", "latest", "mutants", "test"], at)
+        # Independently time the source selection and charge it to Supercov.
+        begin = time.monotonic()
+        prefix = str(Path(project["source"]).parent) + "/"
+        listing = subprocess.check_output([supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at)
+        files = sorted({row["file"] for row in map(json.loads, listing.splitlines()) if row["file"].startswith(prefix)})
+        if len(files) != 56:
+            raise ValueError(f"unexpected file count {len(files)}")
+        selected = [item for f in files for item in ("--file", f)]
+        cost = time.monotonic() - begin
+        (out / f"source{suffix}.json").write_text(json.dumps({"files": files, "seconds": cost}))
+        tried = timed("Supercov tries web mutants", [supercov, "runs", "latest", "mutants", "test", *selected], at) + cost
         seconds.append(round(measured + tried, 1))
         listed = subprocess.run(
             [supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at, stdout=subprocess.PIPE, check=True
         ).stdout
+        all_rows = listed.splitlines()
+        if len(all_rows) != 2114:
+            raise ValueError("the coverage command listed different changes")
+        keep = [line for line in all_rows if json.loads(line)["file"] in files]
+        if len(keep) != 762:
+            raise ValueError("the Web project listed different changes")
+        listed = b"\n".join(keep) + b"\n"
         (out / f"supercov{suffix}.jsonl").write_bytes(listed)
         rounds.append(verdicts(listed))
         result = subprocess.check_output([supercov, "runs", "latest", "--json"], cwd=at)
@@ -171,6 +188,7 @@ with (out / "pairs.jsonl").open("w") as log:
         print(json.dumps(row), file=log)
 summary = {
     "project": name,
+    "scope": "src/Web/",
     "filter": selection,
     "tests": test_counts(outcomes, report),
     "changedOnRepeat": [
