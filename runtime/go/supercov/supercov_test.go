@@ -27,9 +27,10 @@ func TestEveryTestRecordsAVectorItProduces(t *testing.T) {
 
 	for _, name := range []string{"first", "second", "third"} {
 		done := EnterTest(name)
-		C(0, 0, true)
-		C(0, 1, true)
-		BD(1, 2, 0, true)
+		var v Vector
+		C(&v, 0, true)
+		C(&v, 1, true)
+		BD(1, 2, 0, &v, true)
 		done()
 	}
 
@@ -50,9 +51,10 @@ func TestOneTestRecordsEachDistinctVectorOnce(t *testing.T) {
 		// Alternate the vector so the two-entry cache is exercised, and repeat
 		// each one so a hit is the common case.
 		second := round%2 == 0
-		C(0, 0, true)
-		C(0, 1, second)
-		BD(1, 2, 0, second)
+		var v Vector
+		C(&v, 0, true)
+		C(&v, 1, second)
+		BD(1, 2, 0, &v, second)
 	}
 	done()
 

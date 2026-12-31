@@ -11,7 +11,7 @@
 # mutant as tested (pestphp/pest issues 1937 and 2018).
 #
 # Needs PHP 8.5 with Composer and PCOV (installed, not enabled), git, jq, and
-# SUPERCOV_BIN (the supercov binary).
+# Python 3, SUPERCOV_BIN and the engine test binary beside it as export-php-edits.
 set -euo pipefail
 
 project="$1"
@@ -111,9 +111,13 @@ supercov() {
 : > "$out/times.jsonl"
 { nproc; lscpu | grep 'Model name'; php -v; composer show 2>/dev/null | grep -E '^(phpunit/phpunit|pestphp/pest) '; } > "$out/machine.txt"
 # Once untimed: what an earlier run leaves in caches is there for both.
-with_pcov php "${command[@]}" > "$out/plain.log" 2>&1 || true
+with_pcov php "${command[@]}" > "$out/plain.log" 2>&1
 for ((round = 0; round < rounds; round++)); do
   if ((round % 2)); then supercov "$round"; "$tool" "$round"; else "$tool" "$round"; supercov "$round"; fi
 done
-php "$here/compare.php" "$project" "$tool" "$out" > "$out/summary.json"
+# Use the actual replacement bytes. The public replacement can be just
+# the operator inside a larger expression. Composer has to be set up first.
+SUPERCOV_INFECTION_PARITY="$PWD:$source=$out/edits.jsonl" \
+  "$(dirname "$SUPERCOV_BIN")/export-php-edits" the_mutants_of_named_projects --ignored
+python3 "$here/compare.py" "$project" "$tool" "$out" "$rounds" > "$out/summary.json"
 cat "$out/summary.json"

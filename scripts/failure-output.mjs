@@ -124,11 +124,11 @@ const languages = {
       'shop/__init__.py': '',
       'shop/crypto.py': 'def seal(key, body):\n    if len(key) < 4:\n        raise ValueError("key too short")\n    return {"key": key, "body": body.upper()}\n',
       'tests/__init__.py': '',
-      'tests/test_unit.py': 'import unittest\n\nfrom shop.crypto import seal\n\n\nclass CryptoTest(unittest.TestCase):\n    def test_refuses_a_short_key(self):\n        sealed = seal("ab", "x")\n        self.assertEqual(sealed["body"], "X")\n\n    def test_compares(self):\n        self.assertEqual(seal("abcd", "y")["body"], "Z")\n',
+      'tests/test_unit.py': 'import unittest\n\nfrom shop.crypto import seal\n\n\nclass CryptoTest(unittest.TestCase):\n    def test_refuses_a_short_key(self):\n        sealed = seal("ab", "x")\n        self.assertEqual(sealed["body"], "X")\n\n    def test_compares(self):\n        self.assertEqual(seal("abcd", "y")["body"], "Z")\n\n\nclass AsyncTest(unittest.IsolatedAsyncioTestCase):\n    async def test_async_compare(self):\n        self.assertEqual(seal("abcd", "y")["body"], "Z")\n',
     });
     compare('unittest', unit, pythonWithPytest(), ['-m', 'unittest', 'tests.test_unit'], {
       tidy: (line) => line.replace(/ in [\d.]+s/u, ''),
-      expects: [/test_unit\.py", line 12, in test_compares$/u, /crypto\.py", line 3, in seal$/u],
+      expects: [/test_unit\.py", line 12, in test_compares$/u, /test_unit\.py", line 17, in test_async_compare$/u, /crypto\.py", line 3, in seal$/u],
     });
   },
   ruby() {

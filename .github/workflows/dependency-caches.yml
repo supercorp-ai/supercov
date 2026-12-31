@@ -69,6 +69,8 @@ concurrency:
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
+# Keep cache refreshes to three runners alongside both tiers on main.
+# The JVM cache job waits for the JVM build.
 jobs:
   # CI's one Rust cache (shared key `ci`, toolchain 1.95.0): what each of its
   # Linux jobs builds -- the workspace's tests, clippy, the CLI, the release
@@ -120,6 +122,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         # Every platform a pull request's JVM tests run on.
@@ -147,6 +150,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest", "windows-11-arm"]') }}
@@ -193,6 +197,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest", "windows-11-arm"]') }}

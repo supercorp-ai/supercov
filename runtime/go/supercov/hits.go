@@ -12,3 +12,6 @@ package supercov
 //
 // Under the race detector it is something else: see race.go.
 var Hits [size]uint32
+
+func lockVectors()   { mu.Lock() }
+func unlockVectors() { mu.Unlock() }

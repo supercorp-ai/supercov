@@ -65,6 +65,7 @@ static class Program
                 case "record": Recording.Run(tests, asked.GetProperty("to").GetString()!, asked.GetProperty("opposite").GetBoolean()); break;
                 case "ready":
                     cases = Recording.Read(asked.GetProperty("cases").GetString()!);
+                    frames = cases.Select(one => one.Type).Distinct().Select(type => (type, " at " + type + ".")).ToArray();
                     foreach (var (one, seconds) in cases.Zip(Numbers(asked, "seconds", n => n.GetDouble())))
                         foreach (var name in new[] { one.Name, Method(one.Type, one.Method) }) Usual[name] = Math.Max(Usual.GetValueOrDefault(name), seconds);
                     // A process for a single mutant has no use for a second copy.
@@ -154,6 +155,13 @@ static class Program
     // ---- one mutant
 
     static List<Case> cases = [];
+    static (string Type, string Prefix)[] frames = [];
+
+    // A previous test can leave a callback installed. Repeating the test
+    // in the same copy then repeats the failure, even when it would pass
+    // with the mutant on its own. Confirm in a clean copy instead.
+    static bool FromAnotherTest(Failure failure) =>
+        frames.Any(frame => frame.Type != failure.Type && failure.Why.Contains(frame.Prefix, StringComparison.Ordinal));
 
     /// <summary>The copy that one mutant after another is tried in.</summary>
     static Copy? warm;
@@ -241,7 +249,8 @@ static class Program
         {
             warm ??= new Copy(tests);
             var quick = trial.Attempt(warm, true);
-            if (quick.Spent || quick is { Error: null, Killer: { } killer } && trial.IsCertain(() => warm!, killer))
+            if (quick.Spent || quick is { Error: null, Killer: { } killer }
+                && !FromAnotherTest(killer) && trial.IsCertain(() => warm!, killer))
             {
                 if (quick.Spent) warm = null;
                 Reply(quick, "yes");
@@ -260,7 +269,8 @@ static class Program
         var outcome = trial.Attempt(copy, true);
         if (outcome.Killer is not { } killed || outcome.Spent) { Reply(outcome, "yes"); return; }
         // What the mutant changed while a type was set up stays in the copy, and sometimes the tests before it matter.
-        if (trial.IsCertain(() => copy, killed) || trial.IsCertain(() => new Copy(tests), killed)) { Reply(outcome, "yes"); return; }
+        if ((!FromAnotherTest(killed) && trial.IsCertain(() => copy, killed))
+            || trial.IsCertain(() => new Copy(tests), killed)) { Reply(outcome, "yes"); return; }
         if (!Trial.Fails(trial.Attempt(new Copy(tests), true), killed)) { Reply(outcome, "no"); return; }
         trial.Attempt(new Copy(tests), false, null, failing);
         Reply(outcome, failing.Contains(killed.Name) ? "no" : "yes");

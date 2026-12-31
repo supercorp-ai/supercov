@@ -1,0 +1,1 @@
+- C# mutation testing now rechecks a failure in a clean copy when the exception points to another test class. A callback left by a previous mutation could make a surviving change look killed.

@@ -719,6 +719,10 @@ them. It counts only when the run passed, for the same reason a failing test's
 coverage never counts — a failed run cannot say which of it came from the test
 that failed.
 
+When two goroutines evaluate the same expression, each records its own
+conditions. For example, in `(a || b) && c` one call may skip `b` and another
+may skip `c`. Both paths count in the run totals even if the tests overlap.
+
 An `Example` with an `Output` comment and a `Fuzz` target's seed corpus are
 measured the same way: `go test` runs both, and what they reach is real
 coverage no test can claim.
