@@ -674,7 +674,7 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def _hold(self, body: list, position: int) -> None:
-        """Have a function with a loop take its slot once, `last, mark, own =
+        """Have a function with several stores take its slot once, `last, mark, own =
         hits().seen`, for its hits to store into: fetching it, a call, is most
         of what a store costs. Each probe first asks whether its byte was
         last stored for this very slot, `if last[k] is not mark: own[k] = 1;
@@ -692,8 +692,12 @@ class _Inserter(ast.NodeTransformer):
         repeated: list = []
         suspends: list = []
         self._hits_of(body, once, repeated, suspends)
-        if len(repeated) < FEWEST_REPEATED:
-            return
+        loop = len(repeated) >= FEWEST_REPEATED
+        if not loop:
+            # Several hits, at least two in the function body itself. One
+            # branch with many probes need not run at all.
+            if suspends or len(once) + len(repeated) < 4 or sum(block is body for block, _ in once) < 2:
+                return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
         line, column = body[position].lineno, body[position].col_offset
 
@@ -705,6 +709,10 @@ class _Inserter(ast.NodeTransformer):
             at = {"lineno": hit.lineno, "col_offset": hit.col_offset,
                   "end_lineno": hit.lineno, "end_col_offset": hit.col_offset}
             hit._scv_byte.value = ast.Name(id=own, ctx=_LOAD, **at)
+            # For a branch outside a loop, one store costs less than
+            # first asking whether this call has reached it before.
+            if not loop and statements is not body:
+                continue
             # Its index is already positioned, either a constant or the
             # local that accumulated a decision's vector. All three uses
             # read it, no visitor changes it after this.
