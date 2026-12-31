@@ -166,6 +166,9 @@ pub(crate) struct Mutant {
     pub(crate) placed: bool,
     /// Whether it is itself what the compiler refused.
     pub(crate) refused: bool,
+    /// Whether this change is inside a guard condition.
+    #[serde(default)]
+    pub(crate) guarded: bool,
 }
 
 impl Mutant {

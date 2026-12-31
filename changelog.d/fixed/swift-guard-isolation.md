@@ -1,0 +1,1 @@
+- Swift mutation testing checks passing XCTest groups one test at a time after a change to a `guard` condition. This catches failures that another test can hide by changing the state of the process.
