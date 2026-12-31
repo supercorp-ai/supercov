@@ -46,8 +46,38 @@ const SOURCE: &str = r#"public class Classify {
         if (a == 0) return "zero";
         return "small";
     }
+
+    public static boolean recursive(int n) {
+        if ((n > 0 && recursive(n - 1)) || n == 0) return true;
+        return false;
+    }
+
+    public static boolean assigning(int n) {
+        int x;
+        if (n > 0 && (n == 1 ? (x = assigning(n - 1) ? 1 : 0) > 0 : false)) return x == 1;
+        return n == 0;
+    }
 }
 "#;
+
+// Inside recursive(0) the middle operand is skipped. When that call
+// returns, the outer evaluation still has its first operand and skips
+// the last. Each invocation must report its own complete vector.
+fn check_recursive(vectors: &[supercov_engine::owned_evidence::PackedVector]) {
+    let mut keys = vectors
+        .iter()
+        .filter(|v| v.decision == 1)
+        .map(|v| {
+            (
+                v.key & 0xFF_FFFF,
+                (v.key >> 24) & 0xFF_FFFF,
+                (v.key >> 48) & 1,
+            )
+        })
+        .collect::<Vec<_>>();
+    keys.sort();
+    assert_eq!(keys, [(0b011, 0b011, 1), (0b101, 0b100, 1)]);
+}
 
 #[test]
 fn instrumented_java_compiles_and_reports_what_actually_ran() {
@@ -102,6 +132,8 @@ public class Harness {{
         Supercov.exitTest();
         Supercov.enterTest("testBig");
         Classify.classify(20, true);
+        if (!Classify.recursive(1)) throw new AssertionError();
+        if (!Classify.assigning(1) || Classify.assigning(2)) throw new AssertionError();
         Supercov.exitTest();
         Supercov.write("evidence.bin");
     }}
@@ -148,12 +180,19 @@ public class Harness {{
         .expect("decode");
     read_ends(&mut evidence, &obligations.probes);
     assert_eq!(evidence.tests.len(), 2);
-    assert_eq!(evidence.widths, [2]);
+    assert_eq!(evidence.widths, [2, 3, 2]);
+    let big = evidence.tests.iter().find(|t| t.name == "testBig").unwrap();
+    check_recursive(&big.vectors);
 
     let vectors = evidence
         .tests
         .iter()
-        .flat_map(|test| test.vectors.iter().map(|vector| vector.key))
+        .flat_map(|test| {
+            test.vectors
+                .iter()
+                .filter(|v| v.decision == 0)
+                .map(|vector| vector.key)
+        })
         .collect::<Vec<_>>();
     let unpack = |key: u64| {
         (
@@ -162,6 +201,14 @@ public class Harness {{
             (key >> 48) & 1 == 1,
         )
     };
+    let mut assigning = big
+        .vectors
+        .iter()
+        .filter(|v| v.decision == 2)
+        .map(|v| unpack(v.key))
+        .collect::<Vec<_>>();
+    assigning.sort();
+    assert_eq!(assigning, [(1, 0, false), (3, 1, false), (3, 3, true)]);
     let seen = vectors.iter().map(|key| unpack(*key)).collect::<Vec<_>>();
     // testZero: `a > 10` false, so `b` was never evaluated. If wrapping had
     // broken short-circuiting, bit 1 would be set and the instrumented program
@@ -190,6 +237,11 @@ public class Harness {{
 }
 
 const KOTLIN_SOURCE: &str = r#"object Classify {
+    fun size(s: String?): Int {
+        if (s != null) return s.length
+        return 0
+    }
+
     @JvmStatic
     fun classify(a: Int, b: Boolean): String {
         if (a > 10 && b) {
@@ -197,6 +249,11 @@ const KOTLIN_SOURCE: &str = r#"object Classify {
         }
         if (a == 0) return "zero"
         return "small"
+    }
+
+    fun recursive(n: Int): Boolean {
+        if ((n > 0 && recursive(n - 1)) || n == 0) return true
+        return false
     }
 }
 "#;
@@ -274,9 +331,12 @@ fun main() {{
     Supercov.arm(intArrayOf({widths}))
     Supercov.enterTest("testZero")
     Classify.classify(0, false)
+    Classify.size(null)
     Supercov.exitTest()
     Supercov.enterTest("testBig")
     Classify.classify(20, true)
+    check(Classify.recursive(1))
+    Classify.size("text")
     Supercov.exitTest()
     Supercov.write("evidence.bin")
 }}
@@ -319,11 +379,18 @@ fun main() {{
     let mut evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
         .expect("decode");
     read_ends(&mut evidence, &obligations.probes);
-    assert_eq!(evidence.widths, [2]);
+    assert_eq!(evidence.widths, [2, 3]);
+    let big = evidence.tests.iter().find(|t| t.name == "testBig").unwrap();
+    check_recursive(&big.vectors);
     let seen = evidence
         .tests
         .iter()
-        .flat_map(|test| test.vectors.iter().map(|vector| vector.key))
+        .flat_map(|test| {
+            test.vectors
+                .iter()
+                .filter(|v| v.decision == 0)
+                .map(|vector| vector.key)
+        })
         .map(|key| {
             (
                 key & 0xFF_FFFF,
@@ -337,6 +404,41 @@ fun main() {{
     assert!(seen.contains(&(0b01, 0b00, false)), "{seen:?}");
     assert!(seen.contains(&(0b11, 0b11, true)), "{seen:?}");
     assert_eq!(evidence.tests.len(), 2);
+
+    // A nullable guard has two outcomes, including the implicit else.
+    // Each test must see only its own outcome, even with no wrapper.
+    assert!(obligations.manifest.limitations.is_empty());
+    let guard = obligations
+        .manifest
+        .branches
+        .iter()
+        .find(|branch| branch.source.contains("s != null"))
+        .unwrap();
+    use supercov_engine::go_instrumenter::GoProbeTarget;
+    assert_eq!(guard.alternatives.len(), 2);
+    for arm in &guard.alternatives {
+        let target = GoProbeTarget::Alternative {
+            branch: guard.id.clone(),
+            alternative: arm.id.clone(),
+        };
+        let probe = obligations
+            .probes
+            .values()
+            .find(|p| p.target == target)
+            .unwrap();
+        let tests = evidence
+            .tests
+            .iter()
+            .filter(|test| test.probes.keys().any(|id| u64::from(*id) == probe.id))
+            .map(|test| test.name.as_str())
+            .collect::<Vec<_>>();
+        let name = match arm.label.as_str() {
+            "true" => "testBig",
+            "false" => "testZero",
+            _ => panic!("unexpected alternative {arm:?}"),
+        };
+        assert_eq!(tests, [name]);
+    }
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -705,7 +807,7 @@ fn every_test_records_a_vector_it_produces() {
         "com/supercorp/supercov/Supercov.java",
         &std::fs::read_to_string(runtime)
             .expect("runtime")
-            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 4;"),
+            .replace("PROBE_COUNT = 0;", "PROBE_COUNT = 65539;"),
     );
     write(
         &root,
@@ -718,17 +820,36 @@ public class Driver {
         for (String name : new String[] {"first", "second", "third"}) {
             Supercov.enterTest(name);
             // `a && b` with both operands true: one vector, the same each time.
-            Supercov.bd(1, 2, 0, Supercov.c(0, 0, true) && Supercov.c(0, 1, true));
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, true) && Supercov.c(0, 1, Supercov.prefix(0), true));
+            Supercov.wlt(3, -1.0, 0.0);
             Supercov.exitTest();
         }
         // One test, two evaluations of the same expression. Finish the
         // short-circuit in between the operands of the other evaluation.
         Supercov.enterTest("workers");
-        boolean first = Supercov.c(0, 0, true);
-        Thread other = new Thread(() -> Supercov.bd(1, 2, 0, Supercov.c(0, 0, false)));
+        boolean first = Supercov.c(0, 0, 0L, true);
+        Thread other = new Thread(() -> Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, false)));
         other.start();
         other.join();
-        Supercov.bd(1, 2, 0, first && Supercov.c(0, 1, true));
+        Supercov.bd(1, 2, 0, first && Supercov.c(0, 1, Supercov.prefix(0), true));
+        // Each worker observes a different relation at the same sites.
+        // One lost bit can hide the only value that tells a mutant apart.
+        Thread[] workers = new Thread[4];
+        java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(4);
+        int n = 0;
+        for (double input : new double[] {-1.0, 0.0, 1.0, Double.NaN}) {
+            Thread worker = new Thread(() -> {
+                try {
+                    for (int slot = 3; slot < Supercov.HITS.length; slot++) {
+                        if (slot % 256 == 3) start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                        Supercov.wlt(slot, input, 0.0);
+                    }
+                } catch (Exception e) { throw new AssertionError(e); }
+            });
+            workers[n++] = worker;
+            worker.start();
+        }
+        for (Thread worker : workers) worker.join();
         Supercov.exitTest();
         Supercov.write(args[0]);
     }
@@ -778,6 +899,16 @@ public class Driver {
     let workers = &evidence.tests[3].vectors;
     assert_eq!(workers[0].key, 1, "false && _");
     assert_eq!(workers[1], evidence.tests[0].vectors[0], "true && true");
+    for test in &evidence.tests[..3] {
+        assert!(test.probes.contains(&(3, 1)));
+    }
+    let values = &evidence.tests[3].probes;
+    assert_eq!(values.len(), 65538);
+    for &(slot, bits) in values.iter() {
+        if slot >= 3 {
+            assert_eq!(bits, 15, "missing a worker's comparison at {slot}");
+        }
+    }
     std::fs::remove_dir_all(root).ok();
 }
 
@@ -814,7 +945,7 @@ public class Driver {
         Supercov.enterSetup("Suite", "junit-platform");
         for (int test = 0; test < 10000; test++) {
             Supercov.HITS[29000 + test % 3] = test % 2 == 0 ? 2 : 4;
-            Supercov.bd(1, 2, 0, Supercov.c(0, 0, test % 2 == 0) && Supercov.c(0, 1, true));
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, test % 2 == 0) && Supercov.c(0, 1, Supercov.prefix(0), true));
             Supercov.enterTest("test " + test);
             int from = Math.min(test, 5000);
             for (int probe = 0; probe < 1000; probe++) {
@@ -926,7 +1057,7 @@ public class Driver {
         CountDownLatch bothStarted = new CountDownLatch(2);
         Runnable body = () -> {
             Supercov.enterTest(Thread.currentThread().getName());
-            Supercov.bd(1, 2, 0, Supercov.c(0, 0, true) && Supercov.c(0, 1, true));
+            Supercov.bd(1, 2, 0, Supercov.c(0, 0, 0L, true) && Supercov.c(0, 1, Supercov.prefix(0), true));
             bothStarted.countDown();
             try {
                 bothStarted.await();
@@ -2050,19 +2181,13 @@ fun main() {
         &mut decisions,
     )
     .expect("obligations");
-    // The cast alone stays as written.
-    let left = obligations
-        .manifest
-        .limitations
-        .iter()
-        .map(|limitation| limitation["source"].as_str().unwrap_or_default())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        left,
-        ["if ((x as? String)?.length == 2) x.length else 0"],
-        "{left:?}"
-    );
+    // The safe cast stays as written, with its outcomes recorded in the arms.
     let instrumented = rewrite(NARROWED, &obligations.edits);
+    assert!(
+        instrumented.contains("if ((x as? String)?.length == 2)"),
+        "{instrumented}"
+    );
+    assert!(obligations.manifest.limitations.is_empty());
     let Some(printed) = kotlin_prints(
         "Narrowed",
         &instrumented,
