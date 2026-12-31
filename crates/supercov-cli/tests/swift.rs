@@ -1275,12 +1275,13 @@ let package = Package(name: "Shop", targets: [.target(name: "Shop"), .testTarget
             ("Sources/checks/main.swift", ""),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\n",
+                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\n",
             ),
             (
                 "Tests/ShopTests/ShopTests.swift",
                 r#"import Foundation
 import Testing
+import XCTest
 import Shop
 
 func attempts(_ name: String) throws -> Int {
@@ -1288,6 +1289,14 @@ func attempts(_ name: String) throws -> Int {
     let text = (try? String(contentsOf: path, encoding: .utf8)) ?? ""
     try (text + "x").write(to: path, atomically: true, encoding: .utf8)
     return text.count + 1
+}
+
+// XCTest runs these in sequence. A passing pair needs no replay.
+final class SerialTests: XCTestCase {
+    func testOne() throws {
+        if !serial(3) { _ = try attempts("serial") }
+    }
+    func testTwo() { XCTAssertNotEqual(serial(3), serial(4)) }
 }
 
 @Test func reachesBoth() {
@@ -1312,9 +1321,11 @@ func attempts(_ name: String) throws -> Int {
         fared(&project),
         [
             "1 RelationalOperatorReplacement: killed",
-            "2 RelationalOperatorReplacement: survived"
+            "2 RelationalOperatorReplacement: survived",
+            "3 RelationalOperatorReplacement: survived"
         ]
     );
+    assert_eq!(std::fs::read(tries.root.join("serial")).unwrap(), b"x");
     for name in ["first", "other"] {
         assert!(std::fs::read(tries.root.join(name)).unwrap().len() >= 5);
     }
