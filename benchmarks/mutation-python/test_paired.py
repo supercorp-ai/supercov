@@ -63,6 +63,7 @@ class Paired(unittest.TestCase):
     def test_pytest_errors_are_not_all_detections(self):
         self.assertEqual(outcome(4, "ERROR: bad option")[0], "inconclusive")
         self.assertEqual(outcome(4, "ImportError while loading conftest '/src'")[0], "import failure")
+        self.assertEqual(outcome(1, "1 failed, 1 error")[0], "inconclusive")
         self.assertEqual(outcome(124, "1 failed")[0], "inconclusive")
         self.assertEqual(outcome(0, "1 passed, 1 skipped in 0.1s"), ("passed", ["1 passed", "1 skipped"]))
 

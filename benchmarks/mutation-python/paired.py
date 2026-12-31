@@ -134,6 +134,8 @@ def edited(text, edit):
 def outcome(code, log):
     text = re.sub(r"\x1b\[[0-9;]*m", "", log).strip()
     last = text.splitlines()[-1] if text else ""
+    if re.search(r"\b[1-9]\d* errors?\b", last):
+        return "inconclusive", []
     if code == 0 and re.search(r"\b[1-9]\d* passed\b", last):
         return "passed", re.findall(r"\d+ (?:passed|failed|skipped|subtests passed)", last)
     if code == 1 and re.search(r"\b[1-9]\d* failed\b", last):
