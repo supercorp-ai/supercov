@@ -16,14 +16,21 @@ def runner(log, path)
 
     summaries << { runner: "minitest", tests: runs.to_i, assertions: assertions.to_i, skips: skips.to_i }
   end
+  log.scan(/^(\d+) tests?, (\d+) assertions?, 0 failures, 0 errors, (\d+) pendings?, (\d+) omissions?, \d+ notifications?\s*$/) do |tests, assertions, pending, omissions|
+    summaries << { runner: "test-unit", tests: tests.to_i, assertions: assertions.to_i, pending: pending.to_i, omissions: omissions.to_i }
+  end
+  log.scan(/^(\d+) scenarios? \(\1 passed\)\r?\n(\d+) steps? \(\2 passed\)\s*$/) do |scenarios, steps|
+    summaries << { runner: "cucumber", tests: scenarios.to_i, steps: steps.to_i }
+  end
   raise "#{path}: expected one nonempty test suite" unless summaries.one? && summaries.first[:tests].positive?
 
   summaries.first
 end
 
-def check_runs(out)
+def check_runs(out, by_hand: false)
   series = %w[plain unprobed probed].flat_map { |name| (1..5).map { |i| "#{name}-#{i}" } }
   runs = series + %w[unprobed probed supercov-run]
+  runs << "supercov-probed-run" if by_hand
   reference = nil
   runs.each do |name|
     path = File.join(out, "#{name}.log")
@@ -46,4 +53,4 @@ def check_runs(out)
   { plain: reference, checkedRuns: runs.length, measuredOutcomes: outcomes }
 end
 
-puts JSON.pretty_generate(check_runs(ARGV.fetch(0))) if $PROGRAM_NAME == __FILE__
+puts JSON.pretty_generate(check_runs(ARGV.fetch(0), by_hand: ARGV[1] == "--by-hand")) if $PROGRAM_NAME == __FILE__

@@ -47,4 +47,17 @@ class CheckRunsTest < Minitest::Test
       assert_raises(RuntimeError) { check_runs(dir) }
     end
   end
+
+  def test_by_hand_jobs_check_the_extra_run_with_value_probes
+    ["37 tests, 127 assertions, 0 failures, 0 errors, 0 pendings, 0 omissions, 0 notifications",
+     "28 scenarios (28 passed)\n84 steps (84 passed)"].each do |summary|
+      with_runs(summary, summary.to_i, 0) do |dir|
+        path = File.join(dir, "supercov-probed-run.log")
+        File.write(path, File.read(File.join(dir, "supercov-run.log")))
+        assert_equal 19, check_runs(dir, by_hand: true)[:checkedRuns]
+        File.write(path, summary)
+        assert_raises(RuntimeError) { check_runs(dir, by_hand: true) }
+      end
+    end
+  end
 end
