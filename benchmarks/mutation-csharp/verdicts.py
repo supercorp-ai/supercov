@@ -120,6 +120,33 @@ def test_counts(runs, report):
     return {"supercov": first, "strykerTestIds": len(found)}
 
 
+def in_directory(listed, prefix):
+    """Select the whole source directory before testing, including uncovered changes."""
+    rows = [r for r in map(json.loads, listed.splitlines()) if r["file"].startswith(prefix)]
+    if not rows:
+        raise ValueError(f"no mutants under {prefix}")
+    files = sorted({row["file"] for row in rows})
+    ids = {row["id"] for row in rows}
+    if len(ids) != len(rows):
+        raise ValueError(f"duplicate mutant under {prefix}")
+    return files, ids
+
+
+def selected_results(listed, prefix, expected):
+    """Require a result for each requested change before comparing with the other tool."""
+    lines = []
+    for line in listed.splitlines():
+        row = json.loads(line)
+        if row["file"].startswith(prefix):
+            if not (row.get("strong") or {}).get("status"):
+                raise ValueError(f"missing result for {row['id']}")
+            lines.append(line)
+    found = b"\n".join(lines) + b"\n"
+    if verdicts(found).keys() != expected:
+        raise ValueError("the selection changed during mutation testing")
+    return found
+
+
 def verdicts(listed):
     rows = {}
     for mutant in map(json.loads, listed.splitlines()):

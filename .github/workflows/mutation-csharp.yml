@@ -18,10 +18,11 @@ on:
         type: choice
         description: Projects to compare
         default: all
-        options: [all, web, filtered, recheck]
+        options: [all, web, web-only, filtered, recheck]
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: mutation-csharp-${{ github.ref }}
@@ -33,21 +34,7 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov-bin
-          path: target/release/supercov
-
   compare:
-    needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     # Leave ten minutes for the logs even when the comparison times out.
@@ -56,7 +43,7 @@ jobs:
       fail-fast: false
       matrix:
         project: >-
-          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
+          ${{ fromJSON((inputs.suite == 'web' || inputs.suite == 'web-only') && '["eshop"]' ||
               inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
               inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
               '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
@@ -74,10 +61,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov-bin
+          run-id: 53021776816
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bin
       - run: python3 -m unittest discover -s benchmarks/mutation-csharp
       - timeout-minutes: ${{ matrix.project == 'eshop' && 180 || 120 }}
-        run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
+        env:
+          SUPERCOV_BENCH_SOURCE_ONLY: ${{ inputs.suite == 'web-only' }}
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/supercov"
+          python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
