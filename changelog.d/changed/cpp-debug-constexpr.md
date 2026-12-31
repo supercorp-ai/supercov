@@ -1,0 +1,1 @@
+- C++ debug builds with GCC and Clang can share the coverage checks in constexpr functions across template instantiations.

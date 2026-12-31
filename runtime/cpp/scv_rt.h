@@ -622,7 +622,16 @@ static __inline _Bool __scv_summed(_Bool result) {
 #define __SCV_CONSTANT false
 #endif
 #define __SCV_XE(n) (__SCV_CONSTANT ? (void)0 : (void)__SCV_HIT(n))
+/* Debug builds can share the recorder across template instantiations.
+   Keep the simple statement store inline even then. Only expressions
+   that may run at compile time also need the constant evaluation check. */
+#if defined(__GNUC__) && !defined(__OPTIMIZE__) && !defined(_MSC_VER)
+#define __SCV_XK(n) (void)::__scv::way(n)
+#define __SCV_WAY_INLINE inline
+#else
 #define __SCV_XK(n) __SCV_XE(n)
+#define __SCV_WAY_INLINE __SCV_ALWAYS
+#endif
 #if !defined(_MSC_VER) || defined(__clang__)
 #define __SCV_SEK ); __SCV_XE(__scv_n); __scv_r; })
 #else
@@ -634,7 +643,7 @@ namespace __scv {
 #if __SCV_CPP >= 201103L
 constexpr
 #endif
-__SCV_ALWAYS bool way(int n) {
+__SCV_WAY_INLINE bool way(int n) {
     return __SCV_XE(n < 0 ? ~n : n), n >= 0;
 }
 }
