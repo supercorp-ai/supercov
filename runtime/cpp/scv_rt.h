@@ -634,7 +634,14 @@ namespace __scv {
 #if __SCV_CPP >= 201103L
 constexpr
 #endif
-__SCV_ALWAYS bool way(int n) {
+/* Allow a debug build to share the branch recorder across template
+   instantiations. Statement probes still write their byte in place. */
+#if defined(__GNUC__) && !defined(__OPTIMIZE__) && !defined(_MSC_VER)
+inline
+#else
+__SCV_ALWAYS
+#endif
+bool way(int n) {
     return __SCV_XE(n < 0 ? ~n : n), n >= 0;
 }
 }
