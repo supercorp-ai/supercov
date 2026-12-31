@@ -145,6 +145,12 @@ def by_hand(disagreements, expected):
 
 times, ours, again, outcomes = with_supercov()
 stryker_time, theirs, report = with_stryker()
+from export import export_edits
+edits = export_edits(work / "supercov", out / "edits.jsonl")
+missing = sorted(ours.keys() - edits.keys())
+print(f"{name} compiler edits {len(edits)}, timed {len(ours)}, missing {len(missing)}", flush=True)
+if missing:
+    raise ValueError(f"missing compiler edits: {missing[:3]}")
 # Room for the last clone, on a runner's small disk.
 shutil.rmtree(work / "stryker")
 (first, repeated), differ = compare(ours, again, theirs)

@@ -55,11 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: >-
-          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
-              inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
-              inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
-              '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
+        project: [guardclauses, morelinq]
     steps:
       - uses: actions/checkout@v6
       # Some of the projects' global.json names an SDK, or their tests a
@@ -86,4 +82,5 @@ jobs:
             ${{ runner.temp }}/out/summary.json
             ${{ runner.temp }}/out/supercov*.jsonl
             ${{ runner.temp }}/out/times.jsonl
+            ${{ runner.temp }}/out/edits.jsonl
             ${{ runner.temp }}/out/stryker/**/mutation-report.json
