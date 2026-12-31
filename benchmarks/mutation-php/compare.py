@@ -75,7 +75,13 @@ def supercov(export, edits, summary):
         file = row["file"]
         original = source(file)
         start, end = edit["start"], edit["end"]
+        # The id uses the operator's descriptor. The report's replacement
+        # can include surrounding source, as in "protected function name".
+        line, column = row["span"]["start"]
+        last, stop = row["span"]["end"]
+        expected_id = f"{file}:{line}:{column}-{last}:{stop}:{row['mutator']}:{edit['shown']}"
         if (file != edit["file"] or row["mutator"] != edit["mutator"]
+                or line != edit["line"] or key != expected_id
                 or not 0 <= start <= end <= len(original)):
             raise ValueError(f"inconsistent edit: {key}")
         made = original[:start] + edit["text"].encode() + original[end:]
@@ -157,12 +163,28 @@ def tests(text):
     raise ValueError("missing test count")
 
 
+def pest(text, count):
+    if tests(text) != count:
+        raise ValueError("Pest test count changed")
+    line, = re.findall(r"^ *Mutations:[ \t]*(.+)$", text, re.MULTILINE)
+    totals = {}
+    for term in line.strip().split(", "):
+        match = re.fullmatch(r"(\d+) (untested|timeout|tested)", term)
+        if not match or match[2] in totals:
+            raise ValueError("invalid or duplicate Pest count")
+        totals[match[2]] = int(match[1])
+    if not sum(totals.values()):
+        raise ValueError("empty Pest results")
+    return line.strip(), sum(totals.values())
+
+
 def compare(project, tool, out, rounds):
     seconds = timings(rows(out / "times.jsonl"), tool, rounds)
     edits = indexed(rows(out / "edits.jsonl"))
     count = tests(log(out / "plain.log"))
     samples = defaultdict(list)
     reports = []
+    pest_total = None
     for i in range(rounds):
         coverage = log(out / f"supercov-coverage-{i}.log")
         if not count or tests(coverage) != count or f"PHP coverage: {count} test(s)" not in coverage:
@@ -186,7 +208,10 @@ def compare(project, tool, out, rounds):
             # Pest exposes aggregate results only.
             for name in ("pest", "pest-parallel"):
                 text = log(out / f"{name}-{i}.log")
-                counts[name] = re.search(r"Mutations:\s*(.+)", text)[1].strip()
+                counts[name], total = pest(text, count)
+                if pest_total is not None and total != pest_total:
+                    raise ValueError("Pest mutant count changed between runs")
+                pest_total = total
         reports.append(result)
     return {"project": project, "seconds": seconds, "tests": count, "rounds": reports,
             "changed": {name: changed(trials) for name, trials in samples.items()}}

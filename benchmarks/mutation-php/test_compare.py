@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from compare import changed, indexed, infection, join, program, supercov, tests, timings
+from compare import changed, indexed, infection, join, pest, program, supercov, tests, timings
 
 
 class Compare(unittest.TestCase):
@@ -40,12 +40,18 @@ class Compare(unittest.TestCase):
 
     @patch("compare.source", return_value="é+1".encode())
     def test_uses_byte_offsets_and_checks_the_command_summary(self, _):
-        entry = dict(file="f", mutator="Plus", id="a", strong={"status": "killed"})
-        edits = {"a": dict(file="f", mutator="Plus", start=2, end=3, text="-")}
+        key = "f:1:3-1:4:Plus:-"
+        entry = dict(file="f", mutator="Plus", id=key, strong={"status": "killed"},
+                     span={"start": [1, 3], "end": [1, 4]})
+        edits = {key: dict(file="f", mutator="Plus", start=2, end=3, text="-", line=1, shown="-")}
         summary = dict(mutants=1, ran=1, killed=1, timeout=0, survived=0, noCoverage=0, commandExitCode=0)
-        self.assertEqual(supercov([entry], edits, summary)["a"][0], program("f", "Plus", "é-1".encode()))
+        self.assertEqual(supercov([entry], edits, summary)[key][0], program("f", "Plus", "é-1".encode()))
         with self.assertRaises(ValueError):
             supercov([entry], edits, dict(summary, ran=0))
+        with self.assertRaises(ValueError):
+            supercov([dict(entry, span={"start": [1, 4], "end": [1, 5]})], edits, summary)
+        with self.assertRaises(ValueError):
+            supercov([entry], {key: dict(edits[key], shown="*")}, summary)
 
     @patch("compare.source", return_value=b"source")
     def test_infection_must_have_the_same_original_and_counts(self, _):
@@ -69,6 +75,15 @@ class Compare(unittest.TestCase):
         for trial in (records[:-1], records * 2, [dict(records[0], exit=1), *records[1:]]):
             with self.assertRaises(ValueError):
                 timings(trial, "infection", 1)
+
+    def test_pest_needs_the_same_tests_and_complete_totals(self):
+        head = "Tests: 1 skipped, 3 passed (8 assertions)\n  Mutations: "
+        self.assertEqual(pest(head + "2 untested, 6 tested", 4), ("2 untested, 6 tested", 8))
+        with self.assertRaises(ValueError):
+            pest(head + "2 tested", 3)
+        for partial in ("", "0 tested", "1 tested, 1 tested", "3 untested, ", "test interrupted"):
+            with self.assertRaises(ValueError):
+                pest(head + partial, 4)
 
     def test_test_totals(self):
         for log in ("OK (4 tests, 8 assertions)", "Tests: 4, Assertions: 8",
