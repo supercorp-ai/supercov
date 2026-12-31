@@ -404,6 +404,49 @@ fn run(
         hosts: crate::xcode_judge::settled(&built, crate::xcode_judge::hosts_of(&built.place)),
         built: &built,
     };
+    judged.retain(|item| {
+        item.id
+            .ends_with("/Deque+Collection.swift:225:14-225:15:ArithmeticOperatorReplacement:-")
+    });
+    for item in &judged {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/deque-check.jsonl")
+            .unwrap();
+        let names = |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|&i| trial.tests[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        let times = item
+            .tests
+            .iter()
+            .map(|&i| trial.tests[i].milliseconds)
+            .collect::<Vec<_>>();
+        let short = first_group(&item.tests, |i| trial.tests[i].milliseconds);
+        writeln!(log, "{}", json!({"selected": names(&item.tests), "short": names(&short), "times":times, "outside": item.outside, "number": item.number, "files": built.package.files.len()})).unwrap();
+        let mut groups = vec![item.tests.clone()];
+        groups.extend(item.tests.iter().map(|&i| vec![i]));
+        for (index, group) in groups.iter().enumerate() {
+            for start in trial.starts_of(group, false) {
+                for round in 0..3 {
+                    let mut settings = [NONE, item.number];
+                    if round % 2 != 0 {
+                        settings.reverse();
+                    }
+                    for setting in settings {
+                        let time = Instant::now();
+                        let outcome = trial.one(&start, setting);
+                        writeln!(log, "{}", json!({"round": round, "group": index, "changed": setting == item.number, "elapsed": time.elapsed().as_millis() as u64, "outcome": format!("{outcome:?}")})).unwrap();
+                    }
+                }
+            }
+        }
+        let early = trial.short_failure(item);
+        writeln!(log, "{}", json!({"early": format!("{early:?}")})).unwrap();
+    }
     let judging = Instant::now();
     let doubts = trial.judge_all(&judged, workers, limit);
     results.line(&json!({

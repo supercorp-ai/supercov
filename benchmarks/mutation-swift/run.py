@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import json, os, re, shutil, signal, statistics, subprocess, sys, time
+import glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
 
@@ -133,15 +133,9 @@ def files():
 
 def supercov(at):
     asked = [word for file in files() for word in ("--file", file)]
-    # Vapor's own tests crash now and then, which leaves a tool nothing to
-    # judge by: it starts anew then, here and with Muter, and only the time of
-    # the run that was sound counts.
-    for _ in range(TRIES):
-        fresh("supercov")
-        code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
-        if code == 0:
-            break
-    else:
+    fresh("supercov")
+    code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
+    if code != 0:
         raise SystemExit("supercov failed")
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
@@ -329,9 +323,28 @@ os.makedirs(SRC, exist_ok=True)
 for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{SPEC['repo']}.git"], ["fetch", "-q", "--depth", "1", "origin", SPEC["commit"]], ["checkout", "-q", "FETCH_HEAD"]):
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
-try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
-finally:
-    json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
-print(json.dumps(SUMMARY, indent=1))
+asked = [word for file in files() for word in ("--file", file)]
+run("supercov-diagnostic", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
+shutil.copyfile("/tmp/deque-check.jsonl", os.path.join(OUT, "selection.jsonl"))
+info = json.loads(open("/tmp/deque-check.jsonl").readline())
+print(info,flush=True)
+names=info["selected"]
+assert len(names)==2
+path=os.path.join(SRC,"Sources/DequeModule/Deque/Deque+Collection.swift")
+orig=open(path).readlines()
+assert orig[224].strip()=="return i + 1"
+for stage in ("clean","changed","restored"):
+    source=orig.copy()
+    if stage=="changed":
+        source[224]=source[224].replace("i + 1","i - 1")
+    with open(path,"w") as w:
+        w.writelines(source)
+    if run("build-"+stage, ["swift","build","--build-tests"]):
+        raise SystemExit(1)
+    exe=glob.glob(os.path.join(SRC,".build","debug","*.xctest"))
+    assert len(exe)==1,exe
+    for i,group in enumerate([names,names[::-1],[names[0]],[names[1]]]):
+        for n in range(3 if stage=="changed" else 1):
+            code=run(f"direct-{stage}-{i}-{n}",[exe[0],",".join(group)],timeout=14)
+            if stage!="changed":
+                assert code==0
