@@ -2420,6 +2420,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_malformed_mutation_plan_or_file_list_names_the_bad_file() {
+        let work = Work::new("malformed-plan", "echo '{}'", "echo '{}'");
+        let root = &work.root;
+        let plan = root.join("plan.json");
+        write(&plan, br#"{"mutants":["#).unwrap();
+        let why = crate::swift_judge::planned_files(&plan).unwrap_err();
+        assert!(why.contains(&plan.display().to_string()), "{why}");
+
+        let file = root.join(crate::swift_run::PLANNED);
+        write(&file, br#"[42]"#).unwrap();
+        write(&root.join(MANIFEST), b"").unwrap();
+        let run = Run {
+            home: root,
+            copy: root,
+            from: root,
+            environment: &work.toolchain.environment,
+            mutants: true,
+            leaves: false,
+        };
+        let why = run.ready(&mut vec!["test".into()]).err().unwrap();
+        assert!(why.contains(&file.display().to_string()), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_edit_outside_the_mutation_plan_still_changes_the_build() {
         let work = Work::new("unselected", "", "");
         let mut build = work.build(Package {
