@@ -228,6 +228,35 @@ try {
   measured(project, ['swift', 'test', '--filter', 'FailingTests'], 1);
   assert.deepEqual(outcomes(project), { passed: 0, failed: 1, skipped: 0 });
   assert.deepEqual(testsOf(project, 'Sources/Shop/Prices.swift:105'), ['ShopTests.FailingTests/testCrashes']);
+
+  // A test that stops at a failed check reached the check itself and
+  // nothing beyond it. The same lines do count when the checks pass.
+  const checks = resolve(project, 'Sources/Shop/Checks.swift');
+  writeFileSync(checks, `func remaining(_ wanted: Int, of stock: Int) -> Int {
+    assert(wanted > 0)
+    Swift.precondition(wanted <= stock)
+    return stock - wanted
+}
+func order(_ count: Int) -> Int {
+    let left = remaining(count, of: 1)
+    return left
+}
+`);
+  writeFileSync(failing, `${head}    func testZero() { print(order(0)) }
+    func testTooMany() { print(order(2)) }
+    func testEnough() { print(order(1)) }
+}
+`);
+  for (const [test, last] of [['testZero', 2], ['testTooMany', 3], ['testEnough', 4]]) {
+    measured(project, ['swift', 'test', '--filter', `FailingTests/${test}`], last === 4 ? 0 : 1);
+    const ran = [`ShopTests.FailingTests/${test}`];
+    assert.deepEqual(testsOf(project, 'Sources/Shop/Checks.swift:7'), ran);
+    assert.deepEqual(testsOf(project, 'Sources/Shop/Checks.swift:8'), last === 4 ? ran : []);
+    for (const line of [2, 3, 4]) {
+      assert.deepEqual(testsOf(project, `Sources/Shop/Checks.swift:${line}`), line <= last ? ran : []);
+    }
+  }
+  rmSync(checks);
   rmSync(failing);
 
   // Code that does not compile gives the compiler's own errors.

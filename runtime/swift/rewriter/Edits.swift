@@ -172,29 +172,6 @@ extension ExprSyntax {
   }
 }
 
-/// Whether running a statement can end anywhere but after it.
-final class Leaves: SyntaxVisitor {
-  private var found = false
-  static func check(_ node: some SyntaxProtocol) -> Bool {
-    let finder = Leaves(viewMode: .sourceAccurate)
-    finder.walk(node)
-    return finder.found
-  }
-  private func hit() -> SyntaxVisitorContinueKind { found = true; return .skipChildren }
-  override func visit(_ node: ReturnStmtSyntax) -> SyntaxVisitorContinueKind { hit() }
-  override func visit(_ node: ThrowStmtSyntax) -> SyntaxVisitorContinueKind { hit() }
-  override func visit(_ node: BreakStmtSyntax) -> SyntaxVisitorContinueKind { hit() }
-  override func visit(_ node: ContinueStmtSyntax) -> SyntaxVisitorContinueKind { hit() }
-  override func visit(_ node: FallThroughStmtSyntax) -> SyntaxVisitorContinueKind { hit() }
-  override func visit(_ node: ForStmtSyntax) -> SyntaxVisitorContinueKind { node.tryKeyword != nil ? hit() : .visitChildren }
-  override func visit(_ node: TryExprSyntax) -> SyntaxVisitorContinueKind { node.questionOrExclamationMark == nil ? hit() : .visitChildren }
-  override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
-  override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
-  override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
-  override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
-  override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
-}
-
 /// Whether a loop's body has a `break` that may end the loop. One of a loop or `switch` inside counts too: better one too many.
 final class Breaks: SyntaxVisitor {
   private var found = false

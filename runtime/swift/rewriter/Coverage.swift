@@ -161,13 +161,11 @@ final class Coverage: SyntaxVisitor {
   private var frames: [Frame] = [], bodies: [Frame] = []
 
   /// Probes that are statements of their own, and those of them that others may answer for: code behind
-  /// several conditions, and code after an `if` or a loop that can be left.
+  /// several conditions, and code after a `guard` or a loop without a `break`.
   private var placed: [Int: Lookup?] = [:]
   private var spare: [(id: Int, instead: () -> [Int]?)] = []
-  /// What says that a block ran to its end, that a statement's conditions held, and that they did not.
-  private var ends: [SyntaxIdentifier: () -> [Int]?] = [:]
-  private var held: [SyntaxIdentifier: [Int]] = [:]
-  private var failed: [SyntaxIdentifier: [Int]] = [:]
+  /// A guard succeeding or a loop condition failing also proves the next statement ran.
+  private var continues: [SyntaxIdentifier: [Int]] = [:]
 
   /// Whether the file works with values that cannot be copied.
   private let moves: Bool
@@ -333,90 +331,75 @@ final class Coverage: SyntaxVisitor {
 
   private func block(_ items: CodeBlockItemListSyntax, owner: Syntax) {
     let single = items.count == 1 && value(owner)
-    var current: [Int]? = nil
     /// Whether nothing was run yet that says so, and what said so first.
     var fresh = true, first: By? = nil
-    var passed: SyntaxIdentifier? = nil
     var before: CodeBlockItemSyntax? = nil
     for item in items {
       if case .decl(let decl) = item.item, !decl.is(VariableDeclSyntax.self), !decl.is(IfConfigDeclSyntax.self), !decl.is(MacroExpansionDeclSyntax.self) { continue }
       if case .decl(let decl) = item.item, decl.is(IfConfigDeclSyntax.self) {
         if fresh { first = .inside; fresh = false }
-        if Leaves.check(item) { current = nil; before = item }
+        following(before, nil)
+        before = nil
         continue
       }
       let key = "s:\(item.start)"
-      if current == nil {
-        if single, let expr = item.expression, !expr.isAssignment, !expr.isNever, !expr.isDelegation, !(expr.isBranching && Returns.check(items)) {
-          if expr.isBranching {
-            first = .inside
-            fresh = false
-            statement(item.item.range, .inside)
-            continue
-          }
-          if returns(owner, expr), let group = edits.group(key) {
-            let id = slot()
-            edits.before(item.start, [.begin(group)] + reached(id) + [.text("; return "), .end(group)])
-            current = [id]
-            frames.last?.lookup.direct = false
-          } else if !expr.is(ClosureExprSyntax.self), let group = edits.group("S:\(item.start)") {
-            let id = slot()
-            edits.wrap(expr.range, group, [.text(moves ? "__sc_w(" : "__sc_v(")] + reached(id) + [.text(", ")], [.text(")")])
-            current = [id]
-          }
-        } else if let group = edits.group(key) {
-          let id = slot()
-          edits.before(item.start, [.begin(group)] + hit(id) + [.text("; "), .end(group)])
-          current = [id]
-          placed[id] = frames.last?.lookup
-          if let before { spare.append((id, { [unowned self] in after(before) })) }
+      // Any statement can trap, even a call that does not throw. Its entry
+      // proves nothing about the statement that follows it.
+      var current: [Int]?
+      if single, let expr = item.expression, !expr.isAssignment, !expr.isNever, !expr.isDelegation, !(expr.isBranching && Returns.check(items)) {
+        if expr.isBranching {
+          first = .inside
+          fresh = false
+          statement(item.item.range, .inside)
+          continue
         }
+        if returns(owner, expr), let group = edits.group(key) {
+          let id = slot()
+          edits.before(item.start, [.begin(group)] + reached(id) + [.text("; return "), .end(group)])
+          current = [id]
+          frames.last?.lookup.direct = false
+        } else if !expr.is(ClosureExprSyntax.self), let group = edits.group("S:\(item.start)") {
+          let id = slot()
+          edits.wrap(expr.range, group, [.text(moves ? "__sc_w(" : "__sc_v(")] + reached(id) + [.text(", ")], [.text(")")])
+          current = [id]
+        }
+      } else if let group = edits.group(key) {
+        let id = slot()
+        edits.before(item.start, [.begin(group)] + hit(id) + [.text("; "), .end(group)])
+        current = [id]
+        placed[id] = frames.last?.lookup
       }
       if fresh {
         first = current.map(By.probes)
         fresh = false
         if let current { firsts[owner.id] = current }
       }
-      if let guarded = passed, let current { passes[guarded] = current }
-      passed = nil
       statement(item.item.range, current.map(By.probes))
-      if let loop = item.item.as(WhileStmtSyntax.self) { passes[Syntax(loop).id] = current }
-      if Leaves.check(item) { current = nil }
-      if let guarded = item.item.as(GuardStmtSyntax.self) {
-        // What follows says that the condition held.
-        current = nil
-        passed = Syntax(guarded).id
-      }
-      if current == nil { before = item }
+      following(before, current?.first)
+      before = item
     }
-    if let last = items.last, last.item.is(ReturnStmtSyntax.self) || last.item.is(ThrowStmtSyntax.self) || last.item.is(BreakStmtSyntax.self) || last.item.is(ContinueStmtSyntax.self) || last.expression?.isNever == true {
-      ends[owner.id] = { [] }
-    } else if let current {
-      ends[owner.id] = { current }
-    } else if let before {
-      ends[owner.id] = { [unowned self] in after(before) }
-    }
-    if branches, let guarded = passed, let last = items.last(where: { $0.item.is(GuardStmtSyntax.self) }), let group = edits.group("p:\(last.stop)") {
-      let id = slot()
-      edits.after(last.stop, [.begin(group), .text("; ")] + hit(id) + [.end(group)])
-      passes[guarded] = [id]
-    }
+    following(before, nil)
     entry(owner, items, first)
   }
 
-  /// What says that a statement which can be left was run to its end.
-  private func after(_ item: CodeBlockItemSyntax) -> [Int]? {
-    if let branch = item.expression?.as(IfExprSyntax.self) { return after(branch) }
-    if let loop = item.item.as(WhileStmtSyntax.self) { return Breaks.check(loop.body) ? nil : failed[Syntax(loop).id] }
-    if let guarded = item.item.as(GuardStmtSyntax.self) { return held[Syntax(guarded).id] }
-    return nil
-  }
-  private func after(_ node: IfExprSyntax) -> [Int]? {
-    guard let yes = ends[Syntax(node.body).id]?() else { return nil }
-    switch node.elseBody {
-    case .codeBlock(let block): return ends[Syntax(block).id]?().map { yes + $0 }
-    case .ifExpr(let next): return after(next).map { yes + $0 }
-    case nil: return (firsts[Syntax(node).id] ?? failed[Syntax(node).id]).map { yes + $0 }
+  /// A guard's success and the last condition of a loop without a break
+  /// can be read from the next statement. Where the condition has its own
+  /// probe instead, keep just that one.
+  private func following(_ item: CodeBlockItemSyntax?, _ next: Int?) {
+    guard branches, let item else { return }
+    let key: SyntaxIdentifier
+    if let check = item.item.as(GuardStmtSyntax.self) {
+      key = check.id
+    } else if let loop = item.item.as(WhileStmtSyntax.self), next != nil, !Breaks.check(loop.body) {
+      key = loop.id
+    } else { return }
+    if let next {
+      passes[key] = [next]
+      spare.append((next, { [unowned self] in continues[key] }))
+    } else if let group = edits.group("p:\(item.stop)") {
+      let id = slot()
+      edits.after(item.stop, [.begin(group), .text("; ")] + hit(id) + [.end(group)])
+      passes[key] = [id]
     }
   }
 
@@ -668,7 +651,6 @@ final class Coverage: SyntaxVisitor {
     place(all)
     looked[node.id] = all.entry
     let yes = outcome(all, true), no = outcome(all, false)
-    failed[Syntax(node).id] = no
     if no == nil { addElse(node) }
     later.append { [unowned self] in
       instead(of: node.body, yes)
@@ -691,7 +673,7 @@ final class Coverage: SyntaxVisitor {
     let all = logic(list)
     place(all)
     let yes = outcome(all, true), no = outcome(all, false)
-    held[Syntax(node).id] = yes
+    continues[node.id] = yes
     later.append { [unowned self] in
       instead(of: node.body, no)
       if constant(all) { return }
@@ -703,14 +685,14 @@ final class Coverage: SyntaxVisitor {
     guard branches else { return .visitChildren }
     let list = node.conditions
     // A loop whose body never leaves it ends only when its condition fails.
-    if !Leaves.check(node), passes[Syntax(node).id] != nil, alone(list) {
+    if passes[node.id] != nil, alone(list) {
       later.append { [unowned self] in decision("while", list.range, nil, yes: entered(node.body), no: passes[Syntax(node).id]) }
       return .visitChildren
     }
     let all = logic(list)
     place(all)
     let yes = outcome(all, true), no = outcome(all, false)
-    failed[Syntax(node).id] = no
+    continues[node.id] = no
     later.append { [unowned self] in
       instead(of: node.body, yes)
       if constant(all) { return }
