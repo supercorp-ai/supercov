@@ -1,0 +1,1 @@
+- Ruby coverage now records skipped RSpec declarations and examples blocked by a failing context setup. It also distinguishes expected failures from unexpected passes in pending examples.
