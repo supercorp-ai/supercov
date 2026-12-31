@@ -1,0 +1,1 @@
+- Ruby now keeps the conditions evaluated by each call in deeply recursive predicates and when fibers resume out of order.
