@@ -1275,7 +1275,14 @@ let package = Package(name: "Shop", targets: [.target(name: "Shop"), .testTarget
             ("Sources/checks/main.swift", ""),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\npublic func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n }\npublic func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }\npublic func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n }\n",
+                r#"public func first(_ n: Int) -> Bool { n == 1 }
+public func other(_ n: Int) -> Bool { n == 2 }
+public func serial(_ n: Int) -> Bool { n == 3 }
+public func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n }
+public func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }
+public func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n }
+public func caught(_ n: Int) -> Int { guard n == 6 else { return 0 }; return n }
+"#,
             ),
             (
                 "Tests/ShopTests/ShopTests.swift",
@@ -1296,6 +1303,7 @@ func attempts(_ name: String) throws -> Int {
 final class SerialTests: XCTestCase {
     nonisolated(unsafe) static var ready = false
     func testOne() throws {
+        XCTAssertEqual(caught(6), 6)
         _ = guarded(2)
         _ = shared(4)
         // The first selection fails just once in a different case.
@@ -1342,7 +1350,8 @@ final class SerialTests: XCTestCase {
             "3 RelationalOperatorReplacement: survived",
             "4 RelationalOperatorReplacement: killed",
             "5 RelationalOperatorReplacement: survived",
-            "6 RelationalOperatorReplacement: killed"
+            "6 RelationalOperatorReplacement: killed",
+            "7 RelationalOperatorReplacement: killed"
         ]
     );
     assert!(std::fs::read(tries.root.join("guarded")).unwrap().len() >= 5);
