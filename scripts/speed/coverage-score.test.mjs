@@ -75,6 +75,28 @@ test('geometric mean of ratios, one median per runner, no rounding before the ta
   assert.match(output, /5260.0 ms/);
 });
 
+test('a language average can meet the target while an individual case misses it', () => {
+  const measured = evaluate(samples);
+  const a = { ...measured, cold: { plain: 100, supercov: 105, native: 106 } };
+  const b = { ...measured, project: 'swift-other', edited: { plain: 100, supercov: 105.001, native: 106 } };
+  const c = { ...measured, project: 'limited', language: 'C', blocking: 1 };
+  const d = { ...measured, project: 'provisional', language: 'C', countsChecked: false };
+  const output = report([a, b, c, d, { project: 'excluded', reason: 'failed' }]);
+  assert.match(output, /Language averages \| 2\/2 \| 2\/2 \| 2\/2 \| 2\/2/);
+  assert.match(output, /Languages meeting the target in every included case \| 2\/2 \| 2\/2 \| 1\/2 \| 1\/2/);
+  assert.match(output, /Individual cases \| 4\/4 \| 4\/4 \| 3\/4 \| 3\/4/);
+  assert.match(output, /Cases with checked test totals and no reported limits \| 2\/2 \| 2\/2 \| 1\/2 \| 1\/2/);
+  assert.doesNotMatch(report([c, d]), /0\/0/);
+  assert.doesNotMatch(report([{ project: 'excluded', reason: 'failed' }]), /Language averages|0\/0/);
+});
+
+test('each phase must meet the target in the same case', () => {
+  const a = evaluate(samples);
+  const slow = { plain: 100, supercov: 106, native: 107 };
+  const output = report([{ ...a, cold: slow }, { ...a, project: 'swift-other', warm: slow }]);
+  assert.match(output, /Individual cases \| 1\/2 \| 1\/2 \| 2\/2 \| 0\/2/);
+});
+
 test('quiet runs use suite reports or a separate check of the Go tests', () => {
   const xml = '<testsuite name="X" tests="9" failures="0" errors="0" skipped="2">';
   assert.deepEqual(junitCounts([xml, xml]), [18, 4, 0, 0]);
