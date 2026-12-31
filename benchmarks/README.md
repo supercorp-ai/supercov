@@ -133,3 +133,14 @@ changes. On C and C++, look at the separate uncached Mull run for verdicts
 and the JSON Lines files for each timed round. The report flags Supercov
 results that varied between rounds. Reproduce unexplained differences by
 applying one change at a time and running the same tests without either tool.
+
+### Checking PHP mutation verdicts
+
+The PHP benchmark runs each tool on its usual workload. After timing, it
+checks Supercov's exports against the engine's exact edits and the totals
+from every command. With Infection it matches the path, operator, original
+bytes and entire changed file. Only a unique match with a kill or survival
+on both sides counts toward agreement. Timeouts, errors, changes without
+coverage and duplicate programs have their own counts. The summary lists
+every disagreement and every verdict that varies across rounds. Pest only
+reports totals. Its results cannot be matched edit by edit.

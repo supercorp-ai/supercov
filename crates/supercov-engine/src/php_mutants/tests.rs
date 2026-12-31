@@ -28,7 +28,7 @@ fn php_files(root: &Path, directory: &Path) -> Vec<String> {
 /// Every mutant of the PHP files under `directory`, as
 /// `scripts/infection-parity.php` reads them: which bytes of a file each
 /// replaces with what.
-fn listed_under(root: &Path, directory: &Path) -> Vec<Value> {
+fn listed_under(root: &Path, directory: &Path, with_ids: bool) -> Vec<Value> {
     let files = php_files(root, directory);
     let classes = Classes::of(root, &files);
     let mut listed = Vec::new();
@@ -45,7 +45,7 @@ fn listed_under(root: &Path, directory: &Path) -> Vec<Value> {
                 .filter(|byte| **byte == b'\n')
                 .count()
                 + 1;
-            listed.push(json!({
+            let mut item = json!({
                 "file": file,
                 "line": line,
                 "mutator": mutant.mutator,
@@ -53,7 +53,12 @@ fn listed_under(root: &Path, directory: &Path) -> Vec<Value> {
                 "end": mutant.edit.1,
                 "text": String::from_utf8_lossy(&mutant.text),
                 "shown": described.replacement,
-            }));
+            });
+            if with_ids {
+                // Join each edit to its own verdict in the timed JSONL export.
+                item["id"] = Value::String(described.id(&file, mutant.mutator));
+            }
+            listed.push(item);
         }
     }
     listed
@@ -71,7 +76,7 @@ fn fixture() -> (PathBuf, String) {
 #[test]
 fn the_fixture_s_mutants_are_those_compared_with_infection() {
     let (root, expected) = fixture();
-    let listed = listed_under(&root, &root.join("src"))
+    let listed = listed_under(&root, &root.join("src"), false)
         .iter()
         .map(Value::to_string)
         .collect::<Vec<_>>();
@@ -458,7 +463,7 @@ fn the_mutants_of_named_projects() {
         let (project, directory) = place.split_once(':').unwrap();
         let project = PathBuf::from(project);
         let started = std::time::Instant::now();
-        let listed = listed_under(&project, &project.join(directory));
+        let listed = listed_under(&project, &project.join(directory), true);
         eprintln!(
             "{place}: {} mutants in {:?}",
             listed.len(),
