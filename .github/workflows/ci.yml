@@ -62,6 +62,9 @@ env:
   # crates.io (2026-12-26); it waits up to ten seconds between more.
   CARGO_NET_RETRY: "10"
 
+# A push to main also starts the slow tier and can refresh the caches.
+# Keep this tier to 14 runners (nine across the matrices and five single
+# jobs). The reports run after their tests finish.
 jobs:
   # Which jobs this change can affect (scripts/ci-affected.mjs): on a pull
   # request, the jobs whose tests Self Coverage's map of main says the change
@@ -102,6 +105,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 5
       fail-fast: false
       matrix:
         # Every supported Node, here only: the Compatibility workflow's Node
@@ -209,6 +213,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         # Linux on a pull request; macOS too on a release, main and `full-ci`.
@@ -252,6 +257,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         # Linux on a pull request; every platform on a release, main and
@@ -330,6 +336,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
+      max-parallel: 1
       fail-fast: false
       # Four groups of every script, or as few as hold the affected ones.
       matrix: ${{ fromJSON(needs.plan.outputs.jobs)['engine-integrations'].matrix }}
@@ -457,6 +464,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         # One job per gate, side by side: one after another they were the

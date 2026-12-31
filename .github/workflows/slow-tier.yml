@@ -74,6 +74,8 @@ jobs:
     needs: decide
     if: needs.decide.outputs.self-coverage == 'true'
     uses: ./.github/workflows/self-coverage.yml
+    with:
+      self-coverage-only: ${{ needs.decide.outputs.self-coverage-only == 'true' }}
     permissions:
       contents: read
       actions: read
