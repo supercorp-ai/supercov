@@ -1081,6 +1081,11 @@ rest of their suite run with it, and tests that need everything run as your own
 command runs them. A mutant is late
 when its tests are twice and are not without it.
 
+For a long selection of XCTest cases, Supercov can try a short group
+first. An early failure counts only when the same test fails alone with
+the edit and both the group and the test alone pass without it. Otherwise
+Supercov runs the full selection, even if the short group timed out.
+
 The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
 `!=`, `<` to `>=`), `ConditionalBoundaryReplacement` (`<` to `<=`),
 `ArithmeticOperatorReplacement` (`+` to `-`), `ChangeLogicalConnector` (`&&` to
@@ -1100,8 +1105,11 @@ start of its own. Code that a UI test reaches is judged by your whole command.
 
 `SUPERCOV_STRONG_WORKERS` sets how many mutants run at once. The default is
 half the processors, with at least one worker. On Linux with four to seven
-processors the default is four workers. If a test reaches its smaller
-share of memory, Supercov runs it again alone with the usual allowance
+processors Supercov starts with four. If the suite took under five seconds
+without a mutant and memory permits, a worker busy for two seconds can
+let another start, up to eight in all. An explicit limit keeps the count
+fixed. If a test reaches its smaller share of memory, Supercov runs it
+again alone with the usual allowance
 before deciding the verdict. An app started for its tests takes mutants
 one by one.
 
