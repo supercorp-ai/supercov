@@ -1,34 +1,18 @@
 using System;
 using Settings;
 using Xunit;
-
 namespace Checks;
-
-// Each mutant turns on one flag. Only a callback left by a previous
-// mutant can make the other test fail, in either order.
-static class Listener
-{
-    public static Action Notify;
-}
-
-public class FirstTests
+public class ValueTests
 {
     [Fact]
-    public void First()
+    public void ReadValues()
     {
-        if (!Flags.First()) return;
-        Listener.Notify?.Invoke();
-        Listener.Notify = () => throw new InvalidOperationException("first");
-    }
-}
-
-public class SecondTests
-{
-    [Fact]
-    public void Second()
-    {
-        if (!Flags.Second()) return;
-        Listener.Notify?.Invoke();
-        Listener.Notify = () => throw new InvalidOperationException("second");
+        Assert.Equal("here", Values.Keep("here"));
+        Assert.Equal("selected", Values.Take(null));
+        Assert.Equal("here", Values.Both("here"));
+        Assert.Equal("sometimes", Values.Both(null));
+        Assert.Equal("here", Values.Nested("here", null));
+        Assert.Equal("name", Assert.Throws<ArgumentException>(() => Values.ThrowWithName(null, "name")).Message);
+        Assert.Equal("needed", Assert.Throws<ArgumentException>(() => Values.ThrowWithDefault(null, null)).Message);
     }
 }
