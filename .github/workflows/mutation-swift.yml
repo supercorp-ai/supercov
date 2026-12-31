@@ -1,122 +1,50 @@
-name: Swift coverage and mutation validation
-
-# Swift's own coverage and Muter against Supercov, on the public packages in
-# benchmarks/mutation-swift/projects.json: one package per runner, the tools in
-# turns.
-
+name: Check both Vapor test selections in opposite orders
 on:
-  push:
-    branches: [bench/mutation-swift]
-    paths:
-      - .github/workflows/mutation-swift.yml
-      - benchmarks/mutation-swift/**
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: mutation-swift-${{ github.ref }}
-  cancel-in-progress: true
-
-# See mutation-php.yml: a cache whose download stalls is given up early.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-  # Muter's main: its release 17 does not build on Linux.
-  MUTER_COMMIT: c2125526f0560e35a26f64f118b378ecec387222
-
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    outputs:
-      projects: ${{ steps.projects.outputs.projects }}
-    steps:
-      - uses: actions/checkout@v6
-      - run: python3 -B -m unittest discover -s benchmarks/mutation-swift
-      - id: projects
-        run: echo "projects=$(jq -c keys benchmarks/mutation-swift/projects.json)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: mutation-swift
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov
-          path: target/release/supercov
-          retention-days: 3
-
-  muter:
-    runs-on: ubuntu-24.04
-    container: swift:6.4
-    timeout-minutes: 60
-    steps:
-      - uses: actions/cache@v5
-        id: cache
-        with:
-          path: muter-bin
-          key: muter-${{ env.MUTER_COMMIT }}-swift-6.4
-      - if: ${{ steps.cache.outputs.cache-hit != 'true' }}
-        run: |
-          mkdir -p muter-bin muter && cd muter
-          git init -q
-          git remote add origin https://github.com/muter-mutation-testing/muter.git
-          git fetch -q --depth 1 origin "$MUTER_COMMIT" && git checkout -q FETCH_HEAD
-          swift build -c release --product muter
-          cp "$(swift build -c release --show-bin-path)/muter" ../muter-bin/muter
-      - uses: actions/upload-artifact@v4
-        with:
-          name: muter
-          path: muter-bin/muter
-          retention-days: 3
-
   project:
-    needs: [build, muter]
-    name: ${{ matrix.project }} ${{ matrix.leg }}
+    name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     container: swift:6.4
-    timeout-minutes: 300
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        project: ${{ fromJSON(needs.build.outputs.projects) }}
-        leg: [coverage, mutants]
+        project: [vapor-ab, vapor-ba]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          path: tools
+          name: after
+          path: tools/after
+          run-id: 52963909823
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: after
+          run-id: 52949201615
+          github-token: ${{ github.token }}
+          path: tools/before
       - run: |
           apt-get update -qq
           apt-get install -y -qq python3 zlib1g-dev > /dev/null
-          chmod +x tools/supercov/supercov tools/muter/muter
+          chmod +x tools/*/supercov
           git config --global --add safe.directory '*'
       - run: |
-          { nproc; grep -m1 'model name' /proc/cpuinfo; swift --version; } 2>&1 | tee machine.txt
-          export SUPERCOV_BIN="$PWD/tools/supercov/supercov" MUTER="$PWD/tools/muter/muter" WORK=/work
-          python3 benchmarks/mutation-swift/run.py ${{ matrix.project }} out ${{ matrix.leg }}
+          { nproc; free -h; grep -m1 'model name' /proc/cpuinfo; swift --version; } 2>&1 | tee machine.txt
+          { ulimit -Sc; ulimit -Hc; cat /proc/sys/kernel/core_pattern; } | tee -a machine.txt
+          (ulimit -c 0; python3 -c "import resource as r; print(r.getrlimit(r.RLIMIT_CORE), flush=True); r.setrlimit(r.RLIMIT_CORE, (1,1))" 2>&1 || echo "Cannot set one byte after hard limit zero") | tee -a machine.txt
+          export SUPERCOV_STRONG_KEEP=1 BEFORE="$PWD/tools/before/supercov" SUPERCOV_BIN="$PWD/tools/after/supercov" WORK=/work
+          python3 benchmarks/mutation-swift/run.py ${{ matrix.project }} out
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: ${{ matrix.project }}-${{ matrix.leg }}
+          name: ${{ matrix.project }}
           path: |
             out
             machine.txt
-
-  summary:
-    needs: project
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: results
-      - run: |
-          for summary in results/*/out/summary.json; do
-            echo "### $(jq -r .project "$summary")"
-            echo '```json'
-            cat "$summary"
-            echo '```'
-          done | tee -a "$GITHUB_STEP_SUMMARY"
