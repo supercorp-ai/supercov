@@ -1,0 +1,1 @@
+- C++ debug builds with GCC and Clang can share the code that records hits across template instantiations.

@@ -557,6 +557,27 @@ __SCV_SHARED void __scv_ends(char how) {
 #define __SCV_HIT(n) (__scv_h[n] = 1)
 #define __SCV_X(n) (void)(__scv_h[n] = 1)
 #endif
+
+/* In an unoptimized C++ build each use of a template would emit the
+   read, test and store for every probe. Share the store, including the
+   ones in guarded expressions. The constant-evaluation check stays at
+   the call site so a constant expression never calls the recorder. */
+#if defined(__cplusplus) && defined(__GNUC__) && !defined(__OPTIMIZE__) && !defined(_MSC_VER)
+extern "C++" {
+namespace __scv {
+inline void __scv_hit(unsigned n) {
+    (void)__SCV_HIT(n);
+}
+}
+}
+#undef __SCV_HIT
+#undef __SCV_X
+#define __SCV_HIT(n) ::__scv::__scv_hit(n)
+#define __SCV_X(n) __SCV_HIT(n)
+#define __SCV_WAY_INLINE inline
+#else
+#define __SCV_WAY_INLINE __SCV_ALWAYS
+#endif
 #define __SCV_T(n) ((void)__SCV_HIT(n), __SCV_ON)
 #define __SCV_F(n) ((void)__SCV_HIT(n), __SCV_NO)
 
@@ -634,7 +655,7 @@ namespace __scv {
 #if __SCV_CPP >= 201103L
 constexpr
 #endif
-__SCV_ALWAYS bool way(int n) {
+__SCV_WAY_INLINE bool way(int n) {
     return __SCV_XE(n < 0 ? ~n : n), n >= 0;
 }
 }
