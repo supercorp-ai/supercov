@@ -752,6 +752,11 @@ fn isolated_failure(mut run: impl FnMut(bool) -> Ended) -> Option<String> {
 
 const SHORT_MS: u64 = 50;
 
+/// Only the first extra attempt after two full group timeouts. If it
+/// hangs too, leave the original verdict alone. A failure still needs
+/// all its repeats and controls at their usual deadlines.
+const QUICK_CHECK: Duration = Duration::from_secs(1);
+
 /// A short first group is worth its process only where a long selection
 /// follows it. Keep the plan's order within the group. Charge a millisecond
 /// even to tests that finished within a tick of the clock.
@@ -937,15 +942,17 @@ impl Trial<'_> {
             .into_iter()
             .filter(|start| start.tests.len() > 1 && self.tests[start.tests[0]].is_xctest)
             .flat_map(|start| start.tests)
-            .find_map(|test| self.check_case(mutant, test))
+            .find_map(|test| self.check_case(mutant, test, None))
     }
 
-    fn check_case(&self, mutant: &Judged, test: usize) -> Option<Said> {
+    fn check_case(&self, mutant: &Judged, test: usize, first: Option<Duration>) -> Option<Said> {
         self.starts_of(&[test], false)
             .into_iter()
             .find_map(|start| {
+                let mut deadline = first;
                 let line = isolated_failure(|changed| {
-                    self.one(&start, if changed { mutant.number } else { NONE })
+                    let number = if changed { mutant.number } else { NONE };
+                    self.one_with_limit(&start, number, deadline.take())
                 })?;
                 Some(Said::Killed {
                     line,
@@ -1099,7 +1106,9 @@ impl Trial<'_> {
                     // A control must never become a retry of the changed code.
                     if mutant.number != NONE && self.tests[start.tests[0]].is_xctest {
                         let quick = quick_case(&start.tests, |i| self.tests[i].milliseconds);
-                        if let Some(kill) = quick.and_then(|test| self.check_case(mutant, test)) {
+                        if let Some(kill) =
+                            quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)))
+                        {
                             return kill;
                         }
                     }
@@ -1290,11 +1299,15 @@ impl Trial<'_> {
 
     /// Runs one test process with the mutant of that number on.
     fn one(&self, start: &Start, mutant: u32) -> Ended {
+        self.one_with_limit(start, mutant, None)
+    }
+
+    fn one_with_limit(&self, start: &Start, mutant: u32, deadline: Option<Duration>) -> Ended {
         #[cfg(target_os = "macos")]
         if self.built.launch.project.is_some() {
             return self.one_hosted(start, mutant);
         }
-        let limit = limit(self.factor, self.took(&start.tests));
+        let limit = deadline.unwrap_or_else(|| limit(self.factor, self.took(&start.tests)));
         let (ended, ran) = with_room(&self.room, self.shared, self.memory, |memory| {
             let mut command = Command::new(&start.program);
             command

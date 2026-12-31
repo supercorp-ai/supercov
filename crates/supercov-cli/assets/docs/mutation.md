@@ -1089,7 +1089,9 @@ Supercov runs the full selection, even if the short group timed out.
 An XCTest case can hang before the case that would fail. If the group
 times out twice with the edit and passes unchanged, Supercov can check
 its quickest case alone. It tries this when the group had no short
-first selection and that case originally took at most 50 ms. The case
+first selection and that case originally took at most 50 ms. For a
+Swift package, the first isolated attempt has one second to show a
+failure. The remaining checks use their usual time limits. The case
 must fail five times with the edit and pass ten times without it.
 Otherwise the timeout stands.
 
