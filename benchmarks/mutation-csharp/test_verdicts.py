@@ -3,19 +3,57 @@ import unittest
 from verdicts import COMMENT, compare, edited, replay, stryker_rows, test_counts as counts_of_tests, verdicts
 
 
-ID = "Foo.cs:1:4-1:9:BooleanLiteral:false"
-OTHER = [(("Foo.cs", 1, 4, 1, 9), "Boolean", "false", "Killed")]
+ID = "Foo.cs:1:4-1:8:BooleanLiteral:false"
+PLACE = ("Foo.cs", 1, 4, 1, 8)
+EDITS = {ID: ("true", "false")}
+OTHER = [(PLACE, "true", "false", "Killed", "Boolean")]
 
 
 class Verdicts(unittest.TestCase):
     def test_only_repeat_differs(self):
-        counts, conflicts = compare({ID: "killed"}, {ID: "survived"}, OTHER)
-        self.assertEqual([{"judgedByBoth": 1, "same": n} for n in (1, 0)], counts)
-        self.assertEqual(list(conflicts.values()), [{"again": "survived"}])
+        counts, pairs, ambiguous, conflicts = compare({ID: "killed"}, {ID: "survived"}, OTHER, EDITS)
+        self.assertEqual([{"judgedByBoth": 1, "same": n, "inconclusive": []} for n in (1, 0)], counts)
+        self.assertEqual(0, ambiguous)
+        self.assertEqual([dict(pairs[0], disagreedIn={"again": "survived"})], conflicts)
 
     def test_replay_once_when_both_differ(self):
-        _, conflicts = compare({ID: "survived"}, {ID: "no-coverage"}, OTHER)
-        self.assertEqual(list(conflicts.values()), [{"first": "survived", "again": "no-coverage"}])
+        rows = {ID: "survived"}
+        _, _, _, conflicts = compare(rows, rows, OTHER, EDITS)
+        self.assertEqual([row["disagreedIn"] for row in conflicts], [{"first": "survived", "again": "survived"}])
+
+    def test_one_candidate_at_same_position_still_requires_exact_original_and_replacement(self):
+        rows = {ID: "killed"}
+        for change in (("x", "false"), ("true", "false "), ("true", "!(true)")):
+            with self.assertRaisesRegex(ValueError, "no shared"):
+                compare(rows, rows, OTHER, {ID: change})
+        # The display label is only an identifier, even when it looks like source.
+        rows = {"Foo.cs:1:4-1:8:Other:negated": "killed"}
+        counts, _, _, _ = compare(rows, rows, OTHER, dict.fromkeys(rows, ("true", "false")))
+        self.assertEqual(counts[0]["same"], 1)
+
+    def test_do_not_guess_between_duplicate_edits(self):
+        key = "Foo.cs:1:4-1:8:Other:negated"
+        rows = {ID: "killed", key: "killed"}
+        with self.assertRaisesRegex(ValueError, "no shared"):
+            compare(rows, rows, OTHER, dict.fromkeys(rows, EDITS[ID]))
+        rows = {ID: "killed"}
+        alias = (PLACE, "true", "false", "Killed", "Other")
+        with self.assertRaisesRegex(ValueError, "no shared"):
+            compare(rows, rows, [*OTHER, alias], EDITS)
+        _, pairs, _, _ = compare(rows, rows, [*OTHER, (PLACE, "true", "false", "Ignored", "Other")], EDITS)
+        self.assertEqual(len(pairs), 1)
+
+    def test_unjudged_edits_are_reported_but_never_counted_as_agreement_or_replayed(self):
+        key = "Foo.cs:1:4-1:8:Other:negated"
+        for status, other in [("timeout", "Killed"), ("killed", "Timeout"), ("survived", "NoCoverage"),
+                              ("not-infected", "Survived"), ("no-coverage", "Killed"), ("killed", "CompileError")]:
+            rows = {ID: "killed", key: status}
+            theirs = [*OTHER, (PLACE, "true", "!(true)", other, "Other")]
+            counts, pairs, _, conflicts = compare(rows, rows, theirs, {**EDITS, key: ("true", "!(true)")})
+            self.assertEqual(len(pairs), 2)
+            self.assertEqual(conflicts, [])
+            self.assertEqual(counts, [dict(judgedByBoth=1, same=1, inconclusive=[
+                dict(supercov=status, stryker=other, count=1)])] * 2)
 
     def test_incomplete_or_duplicate_reports_fail(self):
         one = {ID: "killed"}
@@ -25,14 +63,17 @@ class Verdicts(unittest.TestCase):
                 verdicts(data)
         for again, theirs in (({}, OTHER), (one, OTHER * 2), ({ID: "unviable"}, OTHER)):
             with self.assertRaises(ValueError):
-                compare(one, again, theirs)
+                compare(one, again, theirs, EDITS)
+        with self.assertRaisesRegex(ValueError, "missing compiler edits"):
+            compare(one, one, OTHER, {})
 
     def test_locations_skip_only_added_comments(self):
         at = {"start": {"line": 5, "column": 4}, "end": {"line": 6, "column": 10}}
         mutant = dict(location=at, mutatorName="Statement", replacement=";", status="Killed")
-        entry = dict(source=f"  {COMMENT}\n[A]\n\t{COMMENT}\r\n[B]\nx\ny", mutants=[mutant])
+        entry = dict(source=f"  {COMMENT}\n[A]\n\t{COMMENT}\r\n[B]\nabcstart\r\n1234567890", mutants=[mutant])
         mapped, = stryker_rows("a.cs", entry, True)
         self.assertEqual(mapped[0], ("a.cs", 3, 4, 4, 10))
+        self.assertEqual(mapped[1], "start\r\n123456789")
         unchanged, = stryker_rows("a.cs", entry, False)
         self.assertEqual(unchanged[0], ("a.cs", 5, 4, 6, 10))
         at["start"]["line"] = 3
@@ -41,11 +82,13 @@ class Verdicts(unittest.TestCase):
 
     def test_replay_preserves_bom_and_crlf_and_uses_utf16_columns(self):
         data = '\ufeff// C#\r\n"🌱" == x;\r\n'.encode()
-        self.assertEqual(edited(data, ("a.cs", 2, 6, 2, 8), "!="), data.replace(b"==", b"!="))
-        self.assertEqual(edited(b"a\nb", ("a.cs", 1, 1, 2, 2), "c"), b"c")
+        self.assertEqual(edited(data, ("a.cs", 2, 6, 2, 8), "==", "!="), data.replace(b"==", b"!="))
+        self.assertEqual(edited(b"a\nb", ("a.cs", 1, 1, 2, 2), "a\nb", "c"), b"c")
+        with self.assertRaisesRegex(ValueError, "source differs"):
+            edited(data, ("a.cs", 2, 6, 2, 8), "<=", "!=")
         for place in [(0, 1, 1, 1), (2, 6, 2, 6), (2, 3, 2, 7), (2, 1, 2, 99)]:
             with self.assertRaises(ValueError):
-                edited(data, ("a.cs", *place), "!=")
+                edited(data, ("a.cs", *place), "==", "!=")
 
     def test_check_both_rounds_and_report_distinct_discovery_ids(self):
         outcomes = dict(passed=5, skipped=1, failed=0, flaky=0, timedOut=0, unknown=0, unstarted=0, interrupted=0)
