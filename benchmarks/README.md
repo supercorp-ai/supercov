@@ -112,7 +112,21 @@ describe each tool's scope.
 ```sh
 gh workflow run mutation-vs-stryker.yml --ref main -f project=defu -f supercov_ref=main
 gh workflow run mutation-cpp.yml --ref main -f project=cJSON
+gh workflow run mutation-swift.yml --ref main -f shared=true
 ```
+
+On Swift the default run measures each tool's full set of changes in the
+chosen files. Use `shared=true` to time the changes both tools can make.
+The benchmark first collects both reports outside the timed rounds. It
+compares source edits byte for byte, regardless of verdict. Muter can
+disable an operator only for a whole line. If that would also disable a
+shared change, both tools leave it out and the summary counts it.
+
+The tools then take turns from a fresh build, including coverage. Each
+round must report a verdict for every selected edit and no extra edits.
+The `shared seconds` field measures this subset. Keep it separate from
+`mutants seconds`, which measures the default workload. The tools can
+choose different tests for the same edit.
 
 On Python and Rust, `-f timing=true` runs the tools in turns without
 joining verdicts. Use the default mode as well to check the individual
