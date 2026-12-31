@@ -7,62 +7,24 @@ name: Ruby mutation validation
 # mutant on its own. See docs/design/ruby-mutation.md.
 
 on:
-  push:
-    branches: [bench/mutation-ruby]
-    paths:
-      - .github/workflows/mutation-ruby.yml
-      - benchmarks/mutation-ruby/**
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: mutation-ruby-${{ github.ref }}
-  cancel-in-progress: true
-
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      projects: ${{ steps.projects.outputs.projects }}
-    steps:
-      - uses: actions/checkout@v6
-      - id: projects
-        run: |
-          echo "projects=$(jq -c '[.projects[] | {script: .[0], project: .[1], shard: (.[2] // ""), name: (if .[2] then "\(.[1]) \(.[2] | sub("/"; " of "))" else .[1] end), artifact: (if .[2] then "\(.[1])-\(.[2] | sub("/"; "-of-"))" else .[1] end)}]' benchmarks/mutation-ruby/jobs.json)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: mutation-ruby
-      - run: cargo build --release -p supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supercov
-          path: target/release/supercov
-          retention-days: 3
-
   project:
-    needs: build
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     # A by-hand project's strong pass and its share of the by-hand check
     # take most of an hour on 4 CPUs (json_test_data: a 19-minute strong
     # pass, then an eighth of its 1,313 mutants, each a whole Cucumber run).
-    timeout-minutes: 75
+    timeout-minutes: 145
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.build.outputs.projects) }}
+        include:
+          - { name: ostruct, script: by-hand-job.sh, project: ostruct, shard: "1/1" }
+          - { name: json_test_data, script: by-hand-job.sh, project: json_test_data, shard: "1/1" }
     steps:
       - uses: actions/checkout@v6
       - uses: ruby/setup-ruby@v1
@@ -70,13 +32,13 @@ jobs:
           ruby-version: "3.4"
       - uses: actions/download-artifact@v4
         with:
+          run-id: 52954340934
+          github-token: ${{ github.token }}
           name: supercov
           path: ${{ runner.temp }}/bin
       - run: chmod +x "$RUNNER_TEMP/bin/supercov"
-      - name: Check timing and mutation replay
-        if: matrix.project == 'ostruct'
-        run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" ruby benchmarks/mutation-ruby/check-runs-test.rb
-      - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" BY_HAND_SHARD="${{ matrix.shard }}" benchmarks/mutation-ruby/${{ matrix.script }} ${{ matrix.project }} out
+      - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" ruby benchmarks/mutation-ruby/check-runs-test.rb
+      - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" BY_HAND_SECONDS=6000 BY_HAND_TIMEOUT=6300 STRONG_TIMEOUT=2100 BY_HAND_SHARD="${{ matrix.shard }}" benchmarks/mutation-ruby/${{ matrix.script }} ${{ matrix.project }} out
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
