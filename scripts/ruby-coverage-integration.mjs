@@ -165,7 +165,7 @@ try {
   const rspec = supercov(['--', 'rspec'], environment);
   assert.equal(rspec.status, 0, `${rspec.stdout}\n${rspec.stderr}`);
   assert.match(rspec.stdout, /\[coverage\] evidence:/);
-  assert.match(rspec.stderr, /12 test\(s\) across 1 source file\(s\)/);
+  assert.match(rspec.stderr, /13 test\(s\) across 1 source file\(s\)/);
   assert.match(rspec.stderr, /interpreter process\(es\) on Ruby (3\.[3-9]|[4-9])/);
   assertTotals(query(['runs', 'latest'], environment));
   // A run that cannot be moved into the store is said, and none is published.
@@ -173,6 +173,48 @@ try {
   assert.notEqual(unpublished.status, 0, unpublished.stderr);
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, unpublished.stderr);
   assert.doesNotMatch(unpublished.stderr, /panicked/u, unpublished.stderr);
+
+  // RSpec can finish an example without entering its per-example hooks.
+  const cases = resolve(temporary, 'outcomes');
+  mkdirSync(resolve(cases, 'lib'), { recursive: true });
+  writeFileSync(resolve(cases, 'lib/answer.rb'), 'def answer\n  42\nend\n');
+  writeFileSync(resolve(cases, 'outcomes_spec.rb'), `
+require_relative 'lib/answer'
+RSpec.describe 'outcomes' do
+  it 'no body'
+  xit('disabled') { answer }
+  it('metadata', skip: 'later') { answer }
+  it('runtime') { skip 'later' }
+  it('expected failure') { pending 'later'; expect(answer).to eq(1) }
+  it('unexpected success') { pending 'later'; expect(answer).to eq(42) }
+  context 'disabled' do
+    before(:context) { skip 'later' }
+    it('never runs') { answer }
+  end
+  context 'blocked' do
+    before(:context) { raise 'setup failed' }
+    it('never runs') { answer }
+  end
+end
+`);
+  const outcomes = supercov(['--', 'rspec', 'outcomes_spec.rb', '--order', 'defined'], environment, cases);
+  assert.equal(outcomes.status, 1, outcomes.stderr);
+  assert.match(outcomes.stdout, /8 examples, 2 failures, 6 pending/);
+  const example = id => query(['runs', 'latest', 'test', `outcomes_spec.rb[1:${id}]`], environment, cases).tests[0];
+  for (const id of [1, 2, 3, '7:1']) {
+    const skipped = example(id);
+    assert.equal(skipped.outcome, 'skipped');
+    assert.deepEqual(skipped.phases.map(phase => phase.kind), ['test']);
+    assert.deepEqual(skipped.hits, []);
+  }
+  assert.equal(example(4).outcome, 'skipped');
+  assert.deepEqual(example(5).attempts, [{ retry: 0, status: 'failed', expectedStatus: 'failed' }]);
+  assert.deepEqual(example(6).attempts, [{ retry: 0, status: 'passed', expectedStatus: 'failed' }]);
+  const blocked = example('8:1');
+  assert.equal(blocked.outcome, 'failed');
+  assert.deepEqual(blocked.phases.map(phase => phase.kind), ['setup']);
+  const dryRun = supercov(['--', 'rspec', 'outcomes_spec.rb', '--dry-run'], environment, cases);
+  assert.match(dryRun.stderr, /the Ruby run produced no test outcomes/);
 
   // A Ruby script with no test runner is the command's choice, not a
   // Supercov bug: the run says which runners it measures, and keeps no
@@ -276,7 +318,7 @@ end
     // a compile failure takes.
     const skipped = supercov(['--', 'rspec'], { ...environment, SUPERCOV_RUBY_SKIP_PROBES: 'lib/shapes.rb' });
     assert.equal(skipped.status, 0, `${skipped.stdout}\n${skipped.stderr}`);
-    assert.match(skipped.stderr, /12 test\(s\) across 1 source file\(s\)/, 'the suite still runs unmodified');
+    assert.match(skipped.stderr, /13 test\(s\) across 1 source file\(s\)/, 'the suite still runs unmodified');
     const stdlibOnly = query(['runs', 'latest'], environment);
     // Without probes Ruby's own line events decide, and 3.3 has none for one
     // of these lines (declared unmeasured, so it leaves the total).
