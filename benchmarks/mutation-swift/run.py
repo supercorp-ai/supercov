@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import json, os, re, shutil, signal, statistics, subprocess, sys, time
+import glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
 
@@ -329,9 +329,37 @@ os.makedirs(SRC, exist_ok=True)
 for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{SPEC['repo']}.git"], ["fetch", "-q", "--depth", "1", "origin", SPEC["commit"]], ["checkout", "-q", "FETCH_HEAD"]):
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
-try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
-finally:
-    json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
-print(json.dumps(SUMMARY, indent=1))
+asked = [word for file in files() for word in ("--file", file)]
+status=run("supercov-diagnostic", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
+shutil.copyfile("/tmp/file-check.jsonl", os.path.join(OUT, "selection.jsonl"))
+info=next(row for row in map(json.loads,open("/tmp/file-check.jsonl")) if ":186:" in row.get("id",""))
+print(info,flush=True)
+names=info["selected"]
+assert names and not info["outside"]
+if os.path.exists("/tmp/all-files"):
+    raise SystemExit(0)
+path=os.path.join(SRC,"Sources/Vapor/Utilities/FileIO.swift")
+orig=open(path).readlines()
+assert "offset..<(" in orig[185]
+for stage in ("clean","changed","restored"):
+    source=orig.copy()
+    if stage=="changed":
+        source[185]=source[185].replace("offset..<(","offset...(")
+    with open(path,"w") as w:
+        w.writelines(source)
+    if run("build-"+stage, ["swift","build","--build-tests"]):
+        raise SystemExit(1)
+    exe=glob.glob(os.path.join(SRC,".build","debug","*test-runner"))
+    if not exe:
+        exe=glob.glob(os.path.join(SRC,".build","debug","*.xctest"))
+    print(exe,flush=True)
+    for binary in exe:
+        if not binary.lower().split("/")[-1].startswith("vapor"):continue
+        ranges=[n for n in names if "testByteRangeServesExactlyTheRequestedBytes" in n or "testInvalidRangeHeaderDoesNotCrash" in n]
+        assert len(ranges)==2, ranges
+        for n in range(16 if stage=="changed" else 8):
+            for i,group in enumerate([names,ranges,[ranges[0]],[ranges[1]]]):
+                args=[arg for name in group for arg in ("--filter","^"+re.escape(name.split("(")[0])+r"\(")]
+                code=run(f"direct-{stage}-{i}-{n}",[binary,"--testing-library","swift-testing",*args],timeout=45)
+                if stage!="changed" and code!=0:
+                    print("inspect control",i,n,code,flush=True)

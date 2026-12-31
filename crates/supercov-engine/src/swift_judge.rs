@@ -404,6 +404,59 @@ fn run(
         hosts: crate::xcode_judge::settled(&built, crate::xcode_judge::hosts_of(&built.place)),
         built: &built,
     };
+    judged.retain(|item| {
+        item.id
+            .contains("/FileIO.swift:186:35-186:38:SwapRangeOperator:")
+            || item
+                .id
+                .contains("/FileIO.swift:176:21-176:59:RemoveSideEffects:")
+    });
+    for item in &judged {
+        use std::io::Write as _;
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/file-check.jsonl")
+            .unwrap();
+        let names = |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|&i| trial.tests[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        writeln!(log, "{}", json!({"selected": names(&item.tests), "id":item.id, "outside": item.outside, "number": item.number, "files": built.package.files.len()})).unwrap();
+        if !item.id.contains(":186:") {
+            continue;
+        }
+        let mut groups = vec![item.tests.clone()];
+        let ranges = item
+            .tests
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let name = &trial.tests[i].name;
+                name.contains("testByteRangeServesExactlyTheRequestedBytes")
+                    || name.contains("testInvalidRangeHeaderDoesNotCrash")
+            })
+            .collect::<Vec<_>>();
+        groups.push(ranges.clone());
+        groups.extend(ranges.into_iter().map(|i| vec![i]));
+        for round in 0..16 {
+            for (index, group) in groups.iter().enumerate() {
+                for start in trial.starts_of(group, false) {
+                    let mut settings = [NONE, item.number];
+                    if round % 2 != 0 {
+                        settings.reverse();
+                    }
+                    for setting in settings {
+                        let time = Instant::now();
+                        let outcome = trial.one(&start, setting);
+                        writeln!(log, "{}", json!({"round": round, "group": index, "tests": names(&start.tests), "changed": setting == item.number, "elapsed": time.elapsed().as_millis() as u64, "outcome": format!("{outcome:?}")})).unwrap();
+                    }
+                }
+            }
+        }
+    }
     let judging = Instant::now();
     let doubts = trial.judge_all(&judged, workers, limit);
     results.line(&json!({
