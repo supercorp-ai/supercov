@@ -196,6 +196,51 @@ try {
       .sort();
     assert.deepEqual(vectors, ['F--->F', 'TFF->F', 'TFT->T'], 'MC/DC vectors from operand probes');
 
+    // A recursive predicate can go past 64 open evaluations. Two fibers
+    // can finish in the opposite order from a stack of nested calls.
+    const nested = resolve(temporary, 'nested');
+    mkdirSync(resolve(nested, 'lib'), { recursive: true });
+    mkdirSync(resolve(nested, 'test'), { recursive: true });
+    writeFileSync(resolve(nested, 'lib/nested.rb'), `module Nested
+  def self.deep(n)
+    if (n > 0 && deep(n - 1)) || n == 0
+      true
+    else
+      false
+    end
+  end
+
+  def self.interleaved(a, b)
+    if (a && b) || Fiber.yield
+      true
+    else
+      false
+    end
+  end
+end
+`);
+    writeFileSync(resolve(nested, 'test/nested_test.rb'), `require 'minitest/autorun'
+require 'nested'
+class NestedTest < Minitest::Test
+  def test_decisions
+    assert Nested.deep(80)
+    left = Fiber.new { Nested.interleaved(true, false) }
+    right = Fiber.new { Nested.interleaved(false, true) }
+    left.resume
+    right.resume
+    refute left.resume(false)
+    assert right.resume(true)
+  end
+end
+`);
+    const deep = supercov(['--', 'ruby', '-Ilib', 'test/nested_test.rb'], environment, nested);
+    assert.equal(deep.status, 0, deep.stdout + deep.stderr);
+    assert.equal(query(['runs', 'latest'], environment, nested).measurement.complete, true);
+    const nestedVectors = line => query(['runs', 'latest', 'decision', `lib/nested.rb:${line}`], environment, nested)
+      .decisions[0].vectors.map(({ values, outcome }) => [...values, outcome]).sort();
+    assert.deepEqual(nestedVectors(3), [[false, null, true, true], [true, true, null, true]]);
+    assert.deepEqual(nestedVectors(11), [[false, null, true, true], [true, false, false, false]]);
+
     const child = query(['runs', 'latest', 'line', 'lib/shapes.rb:8'], environment);
     assert.match(JSON.stringify(child), /shapes_spec\.rb\[1:10\]/, 'IO.popen child inherits the exact example identity');
 
@@ -636,7 +681,7 @@ try {
       [
         'module Greet',
         '  def self.hi(name)',
-        '    if name.empty? || name == "-"',
+        '    if (name.empty? || name == "-") && name != "+"',
         '      "hi"',
         '    else',
         '      "hi #{name}"',
