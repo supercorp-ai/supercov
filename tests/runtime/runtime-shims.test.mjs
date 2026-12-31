@@ -2137,7 +2137,7 @@ test("npm's own process only notes the commands it runs", { skip: process.platfo
   }
 });
 
-// A worker thread compiles with no cache: Node writes a thread's compiled
+// A worker thread uses no Node compile cache: Node writes a thread's compiled
 // code as the thread ends, and a runner waits for its worker to end (AVA
 // stopped a suite whose workers spent their end renaming cache files on a
 // busy disk). Its process keeps the cache.
@@ -2163,6 +2163,58 @@ require("node:worker_threads").parentPort.postMessage({ dir: getCompileCacheDir(
     // The preload ran in the worker too.
     assert.ok(seen.worker.execArgv.includes(`--import=${registerUrl}`), JSON.stringify(seen));
     assert.equal(seen.worker.dir, null, JSON.stringify(seen));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The run's own script can be saved by Vitest after a file finishes, before
+// its worker ends. Even there Node should have no packages to write at exit.
+test("Vitest threads share only the recorder and write it only on an explicit save", { skip: process.platform === "win32" }, async () => {
+  if (typeof Module.enableCompileCache !== "function")
+    return;
+  const { Worker } = await import("node:worker_threads");
+  const root = mkdtempSync(resolve(tmpdir(), "supercov-vitest-thread-"));
+  try {
+    for (const name of ["v8CoverageHook.cjs", "vitestCache.cjs"])
+      writeFileSync(resolve(root, name), readFileSync(new URL("../../runtime/javascript/" + name, import.meta.url)));
+    const start = `
+      exports.files = {};
+      exports.own = module.own;
+      exports.start = () => module.own?.keepAtExit?.();
+      exports.part = () => {};
+    `;
+    writeFileSync(resolve(root, "processStart.cjs"), start);
+    writeFileSync(resolve(root, "own.cjs"), `/*${"a".repeat(64)} instance*/ ({
+      "./processStart.cjs": function (exports, require, module) { ${start} }
+    })`);
+    const script = resolve(root, "worker.cjs");
+    writeFileSync(script, `
+      const { parentPort, workerData } = require("node:worker_threads");
+      require("./v8CoverageHook.cjs");
+      const { own } = require("./processStart.cjs");
+      if (workerData) require("./vitestCache.cjs").saveCompileCache();
+      parentPort.postMessage([require("node:module").getCompileCacheDir() ?? null, own?.instance, !!own?.keep]);
+    `);
+    const run = (save, overrides = {}) => new Promise((accept, reject) => {
+      const worker = new Worker(script, { workerData: save, execArgv: [], env: {
+        SUPERCOV_COMPILE_CACHE: root, SUPERCOV_INSIDE_VITEST: "1", ...overrides,
+      } });
+      let result;
+      worker.once("error", reject);
+      worker.once("message", value => { result = value; });
+      worker.once("exit", code => code === 0 ? accept(result) : reject(new Error("worker exited " + code)));
+    });
+    const kept = resolve(root, "supercov-vitest-thread");
+    assert.deepEqual(await run(true, { SUPERCOV_INSIDE_VITEST: "0" }), [null, undefined, false]);
+    assert.deepEqual(await run(true, { SUPERCOV_STRONG: "1" }), [null, undefined, false]);
+    assert.deepEqual(await run(false), [null, "instance", true]);
+    assert.ok(!existsSync(kept));
+    for (const generation of [1, 2, 3]) {
+      assert.deepEqual(await run(true), [null, "instance", true]);
+      assert.equal(readFileSync(kept)[64], generation);
+    }
+    assert.deepEqual(await run(true), [null, "instance", false]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

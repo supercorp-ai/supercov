@@ -1116,6 +1116,49 @@ let package = Package(
 )
 "#;
 
+/// A file filter is for the build with mutants only. Switching files on the
+/// next pass must also rebuild callers of code emitted into their module.
+#[test]
+fn a_swift_mutation_build_changes_only_the_planned_files() {
+    if !swift_is_here() {
+        return;
+    }
+    let first = "Sources/Stock/First.swift";
+    let second = "Sources/Stock/Second.swift";
+    let yes = "@_alwaysEmitIntoClient public func yes() -> Bool { true }\n";
+    let no = "@_alwaysEmitIntoClient public func no() -> Bool { false }\n";
+    let project = project(
+        "swift-files",
+        &[
+            ("Package.swift", TESTED),
+            (first, yes),
+            (second, no),
+            (
+                "Tests/StockTests/StockTests.swift",
+                "import Stock\nimport XCTest\nfinal class Both: XCTestCase {\nfunc testBoth() { XCTAssertTrue(yes()); XCTAssertFalse(no()) }\n}\n",
+            ),
+            ("Tests/More-Tests/More.swift", ""),
+        ],
+    );
+    let copies = project.root.join(".supercov/workspaces/workspace");
+    let copy = copies.join(project.root.file_name().unwrap());
+    for (selected, other, original) in [(first, second, no), (second, first, yes)] {
+        project
+            .supercov(&["mutants", "--file", selected, "--", "swift", "test"])
+            .succeeds();
+        let authored = std::fs::read_to_string(copy.join(other)).unwrap();
+        assert_eq!(authored, original);
+        let rewritten = std::fs::read_to_string(copy.join(selected)).unwrap();
+        assert!(rewritten.contains("__sc_m("), "{rewritten}");
+        let listed = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
+        let listed = listed.json();
+        let rows = listed["data"]["mutants"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|row| row["file"] == selected).unwrap();
+        assert_eq!(row["strong"]["status"], "killed", "{listed}");
+    }
+}
+
 /// Every way a mutant can fare: noticed by a test of either library, by a
 /// crash, by never ending, or only by the command as a whole; refused by the
 /// compiler; and missed.
@@ -1187,8 +1230,13 @@ final class StockTests: XCTestCase {
         _ = ready()
     }
     func testRead() { _ = ready() }
-    func testRare() {
-        if ProcessInfo.processInfo.environment["PASS"] == "" { XCTAssertTrue(rare()) }
+    // Coverage names this test. It skips both runs with the switches
+    // present, so neither of them can use it to judge the change.
+    func testRare() throws {
+        if ProcessInfo.processInfo.environment["PASS"] != "" {
+            throw XCTSkip("Only the initial run checks this value")
+        }
+        XCTAssertTrue(rare())
     }
     func testRounds() { XCTAssertEqual(rounds(3), 3) }
     func testInTime() {
@@ -1252,7 +1300,14 @@ final class CFreshTests: XCTestCase {
     // One that a crash showed names the test that ran.
     let last = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
     let last = last.json()["data"]["mutants"].to_string();
-    contains_all(&last, &["StockTests/testLast", "the compiler refused it: "]);
+    contains_all(
+        &last,
+        &[
+            "StockTests/testLast",
+            "the compiler refused it: ",
+            "no test reached it when the tests ran for this pass",
+        ],
+    );
 }
 
 /// Swift Testing can run tests together. One pass then need not expose
@@ -1283,6 +1338,8 @@ public func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }
 public func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n }
 public func caught(_ n: Int) -> Int { guard n == 6 else { return 0 }; return n }
 public func ignored(_ n: Int) -> Int { guard n == 7 else { return 0 }; return n }
+public func advances() -> Bool { true }
+public func complete(_ callback: () -> Void) { callback() }
 "#,
             ),
             (
@@ -1325,6 +1382,30 @@ final class SerialTests: XCTestCase {
     }
 }
 
+// XCTest runs the slow case first. Repeating the same selection
+// would always hide the assertion behind a timeout.
+final class ProgressTests: XCTestCase {
+    func testBlocks() {
+        if !advances() { Thread.sleep(forTimeInterval: 60) }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    func testChecksProgress() throws {
+        if !advances() { _ = try attempts("progress") }
+        XCTAssertTrue(advances())
+    }
+}
+
+// The callback runs during coverage. This one test misses the call on
+// the next run, when the mutation switches are in place but off.
+@Test func checksCompletion() throws {
+    if try attempts("callback") == 2 { return }
+    var called = false
+    complete { called = true }
+    #expect(called)
+}
+
+@Test func ignoresCompletion() { complete {} }
+
 @Test func reachesBoth() {
     _ = shared(4)
     #expect(first(1) != first(2))
@@ -1355,9 +1436,12 @@ final class SerialTests: XCTestCase {
             "5 RelationalOperatorReplacement: survived",
             "6 RelationalOperatorReplacement: killed",
             "7 RelationalOperatorReplacement: killed",
-            "8 RelationalOperatorReplacement: survived"
+            "8 RelationalOperatorReplacement: survived",
+            "9 SwapBooleanLiteral: killed",
+            "10 RemoveSideEffects: killed",
         ]
     );
+    assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
     // Both cases pass with the last guard reversed. Each must run in
     // the group and on its own, whichever test the plan puts first.
     for name in ["one", "two"] {
@@ -1436,6 +1520,8 @@ final class ShopTests: XCTestCase {
         ("spawn#child-signal-guard.status", true),
         ("fs.read_dir#swift-evidence.read-dir", true),
         ("fs.create_dir_all#swift-run.purpose", false),
+        ("fs.read#swift-strong.plan", false),
+        ("fs.read#swift-build.planned", false),
         ("fs.read#swift-judge.plan", true),
         ("fs.open_with#swift-judge.results", true),
         ("fs.read#swift-judge.authored", true),

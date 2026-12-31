@@ -1,0 +1,1 @@
+- Swift mutation testing now adds mutation switches only to files in the test plan. Changing the selection of files starts a fresh mutation build so callers that include code from those files pick up the changes.

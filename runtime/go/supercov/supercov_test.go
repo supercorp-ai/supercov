@@ -143,3 +143,16 @@ func TestWritingThatStopsLeavesTheEvidenceThereWas(t *testing.T) {
 		t.Fatalf("%d bytes became %d", len(written), len(after))
 	}
 }
+
+type outcomeOnly struct{}
+
+func (outcomeOnly) Failed() bool  { return false }
+func (outcomeOnly) Skipped() bool { return true }
+
+func TestResultWithoutACleanupHook(t *testing.T) {
+	Arm(1, nil)
+	Test(outcomeOnly{}, "skip")()
+	if len(records) != 1 || records[0].status != "skipped" {
+		t.Fatalf("got %v", records)
+	}
+}

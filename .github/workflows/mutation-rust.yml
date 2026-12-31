@@ -15,7 +15,7 @@ on:
         required: false
         default: ""
       timing:
-        description: "Only time the two tools in turns on one runner: no verdicts are joined"
+        description: "Time the tools in turns on one runner and check the verdicts for every round"
         type: boolean
         default: false
 
@@ -43,6 +43,7 @@ jobs:
       crates: ${{ steps.plan.outputs.crates }}
     steps:
       - uses: actions/checkout@v6
+      - run: node --test benchmarks/mutation/rust/paired.test.mjs
       - id: plan
         env:
           CRATES: ${{ inputs.crates }}

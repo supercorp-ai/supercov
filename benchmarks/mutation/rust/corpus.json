@@ -22,7 +22,8 @@
       "repo": "https://github.com/KokaKiwi/rust-hex",
       "tag": "v0.4.3",
       "shape": "small library, deny-by-default lints, doctests",
-      "test": "cargo test",
+      "cargoMutantsArgs": "--features serde",
+      "test": "cargo test --features serde",
       "truthShards": 2,
       "supercovShards": 1
     },
@@ -31,7 +32,8 @@
       "repo": "https://github.com/dtolnay/semver",
       "tag": "1.0.27",
       "shape": "library with const code and integration tests",
-      "test": "cargo test",
+      "cargoMutantsArgs": "--features serde",
+      "test": "cargo test --features serde",
       "truthShards": 4,
       "supercovShards": 1
     },
@@ -49,7 +51,8 @@
       "repo": "https://github.com/servo/rust-smallvec",
       "tag": "v1.15.1",
       "shape": "unsafe-heavy collection, many unit tests",
-      "test": "cargo test",
+      "cargoMutantsArgs": "--features arbitrary --exclude src/specialization.rs",
+      "test": "cargo test --features arbitrary",
       "truthShards": 6,
       "supercovShards": 1
     },
