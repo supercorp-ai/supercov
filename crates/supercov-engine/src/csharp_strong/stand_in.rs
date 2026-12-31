@@ -574,6 +574,48 @@ fn a_build_s_mutants_are_those_its_compiler_lists() {
     );
 }
 
+#[test]
+fn a_fallback_must_be_measured_in_every_build_that_lists_the_mutant() {
+    let stage = stage(&["false"], &json!([]), &json!([]));
+    let root = &stage.pass.root;
+    write(&root.join("Shop.cs"), "x ?? 0;");
+    let path = root.join("Shop.cs").display().to_string();
+    let arms = json!([{
+        "kind": "logical-value", "start": 0, "end": 6, "fallback": 5,
+        "arms": [[0, "null", "null"], [1, "value", "not null"]]
+    }, { "kind": "optional-chain", "start": 0, "end": 2, "arms": [] }]);
+    let mut maps = vec![];
+    for (name, branches) in [("0", arms), ("1", json!([]))] {
+        let file = json!({
+            "path": path, "functions": [], "statements": [],
+            "branches": branches, "decisions": [], "limitations": []
+        });
+        stage.builds(name, &json!({"files": [file]}), &[]);
+        let at = root.join("builds").join(name);
+        maps.push((at.join("map.json"), at.join("out")));
+    }
+    let builds = crate::csharp_map::read_maps(&maps).unwrap();
+    let run = stage.directory.join("run");
+    std::fs::create_dir(&run).unwrap();
+    let service = Service::start(root, root, &run).unwrap();
+    let branch = |count: usize, recorded| {
+        let found = json!({ (path.clone()): [[5, 6, 1, 6, 1, 7, "NumberLiteral", "1", false, false, 5, 5]] });
+        for (map, _) in &maps[..count] {
+            write(&map.with_extension("mutants.json"), &found.to_string());
+        }
+        let measured = BTreeMap::from([("Shop.cs".to_owned(), recorded)]);
+        let listed =
+            crate::csharp_mutants::list(&service, root, &builds[..count], &measured).unwrap();
+        listed["Shop.cs"][0].branch.clone()
+    };
+    let id =
+        crate::go_instrumenter::stable_obligation_id("csharp", "Shop.cs", "logical-value", 0, 6);
+    let measured = BTreeSet::from([format!("{id}:null")]);
+    assert_eq!(branch(1, BTreeSet::new()), None);
+    assert_eq!(branch(1, measured.clone()).unwrap().id, id);
+    assert_eq!(branch(2, measured), None);
+}
+
 /// A copy that has none of the files as the project has them now is not
 /// asked for anything.
 #[test]

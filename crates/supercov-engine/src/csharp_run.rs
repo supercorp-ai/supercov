@@ -597,6 +597,10 @@ fn points_of(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> 
         let ids = points.entry(point.file.clone()).or_default();
         ids.insert(point.id.clone());
     });
+    for branch in &manifest.branches {
+        let ids = points.entry(branch.file.clone()).or_default();
+        ids.extend(branch.alternatives.iter().map(|arm| arm.id.clone()));
+    }
     points
 }
 
@@ -659,6 +663,20 @@ mod tests {
             started_at: "2026-01-02T00:00:00Z".into(),
             program: "supercov".into(),
         }
+    }
+
+    #[test]
+    fn the_list_can_use_the_null_arm_that_was_measured() {
+        let manifest = serde_json::from_value(serde_json::json!({
+            "points": [], "decisions": [],
+            "branches": [{
+                "id": "b", "file": "Shop.cs", "line": 1, "column": 1,
+                "kind": "logical-value", "source": "x ?? 0",
+                "alternatives": [{"id": "b:null", "label": "null"}]
+            }]
+        }))
+        .unwrap();
+        assert!(points_of(&manifest)["Shop.cs"].contains("b:null"));
     }
 
     #[test]

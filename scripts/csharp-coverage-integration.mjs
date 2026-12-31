@@ -378,6 +378,23 @@ try {
   const flags = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], callbacks).trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(flags.map(({ strong }) => strong?.status), ['survived', 'survived'], JSON.stringify(flags));
 
+  // The statement ran even when ?? skipped the literal or a nested throw.
+  const coalescing = resolve(temporary, 'coalescing');
+  cpSync(resolve(repository, 'tests/fixtures/csharp-coalesce'), coalescing, { recursive: true });
+  trackFixture(coalescing);
+  const fallback = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], coalescing);
+  assert.equal(fallback.status, 0, fallback.stdout + fallback.stderr);
+  const changes = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], coalescing).trim().split('\n').map((line) => JSON.parse(line));
+  const skipped = changes.filter(({ weak }) => weak.reach === 'not-reached');
+  assert.deepEqual(skipped.map(({ original }) => original).sort(), [
+    '"not selected"', '"unneeded"', '"unused"', 'name ?? "unused"',
+  ]);
+  assert.ok(skipped.every(({ weak, strong }) => weak.code === 'fallback-not-run' && strong?.status === 'no-coverage'));
+  assert.deepEqual(changes.filter(({ strong }) => strong?.status === 'killed').map(({ original }) => original).sort(), [
+    '"needed"', '"selected"', '"sometimes"', 'name ?? "unneeded"', 'value ?? "not selected"', 'value ?? "sometimes"',
+  ]);
+  assert.equal(changes.filter(({ strong }) => strong?.status === 'survived').length, 2);
+
   // The static field forces a new copy for the control run. A named EF Core
   // store must keep rows across contexts in one copy and lose them between copies.
   if (major >= 11) {
