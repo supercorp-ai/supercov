@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalized } from './canonical.mjs';
+import { answerChunks } from './write-answers.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -41,7 +42,9 @@ function fingerprints(path) {
   };
   visit(value, include);
   const tests = Object.fromEntries([...byTest].map(([key, rows]) => [key, digest(rows.sort())]));
-  return { all: digest(value), tests };
+  const all = createHash('sha256');
+  for (const chunk of answerChunks(value)) all.update(chunk);
+  return { all: all.digest('hex'), tests };
 }
 
 // A test can take a random branch and lose a different branch every
