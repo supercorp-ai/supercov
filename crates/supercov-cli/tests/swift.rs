@@ -1327,6 +1327,7 @@ public func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n 
 public func caught(_ n: Int) -> Int { guard n == 6 else { return 0 }; return n }
 public func ignored(_ n: Int) -> Int { guard n == 7 else { return 0 }; return n }
 public func advances() -> Bool { true }
+public func complete(_ callback: () -> Void) { callback() }
 "#,
             ),
             (
@@ -1382,6 +1383,17 @@ final class ProgressTests: XCTestCase {
     }
 }
 
+// The callback runs during coverage. This one test misses the call on
+// the next run, when the mutation switches are in place but off.
+@Test func checksCompletion() throws {
+    if try attempts("callback") == 2 { return }
+    var called = false
+    complete { called = true }
+    #expect(called)
+}
+
+@Test func ignoresCompletion() { complete {} }
+
 @Test func reachesBoth() {
     _ = shared(4)
     #expect(first(1) != first(2))
@@ -1414,6 +1426,7 @@ final class ProgressTests: XCTestCase {
             "7 RelationalOperatorReplacement: killed",
             "8 RelationalOperatorReplacement: survived",
             "9 SwapBooleanLiteral: killed",
+            "10 RemoveSideEffects: killed",
         ]
     );
     assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);

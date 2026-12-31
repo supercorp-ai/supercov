@@ -32,7 +32,7 @@ use crate::fault_process::Launch as _;
 #[cfg(unix)]
 use crate::process_supervision::value_in;
 use crate::strong_driver::{PHASE, STOPPED_AT};
-use crate::strong_plan::Verdict;
+use crate::strong_plan::{Candidate, CandidateReason, Verdict};
 use crate::swift_build::{Built, Package};
 use crate::swift_evidence::{Recorded, XCTEST, read_swift_evidence};
 use crate::swift_map::Text;
@@ -158,12 +158,7 @@ struct PlanTest {
 struct PlanMutant {
     id: String,
     file: String,
-    candidates: Vec<PlanCandidate>,
-}
-
-#[derive(Deserialize)]
-struct PlanCandidate {
-    test: usize,
+    candidates: Vec<Candidate>,
 }
 
 /// Files in the driver's share of the plan. A package can contain many
@@ -340,19 +335,15 @@ fn run(
                 return None;
             }
             let reached = (source.base + mutant.by) as usize;
-            // What runs once in a process is of the test that came first, and
-            // that can be another one than when the run was measured.
-            let mut chosen = (0..tests.len())
-                .filter(|test| recorded.tests[&tests[*test].name].probes.contains(&reached))
+            // A cancellation can take another path the second time. Keep
+            // both the tests that ran the code during coverage and those
+            // that reached its switch here. Only the latter can vouch for
+            // candidates added because the first run had no attribution.
+            let mut ran = tests
+                .iter()
+                .map(|test| recorded.tests[&test.name].probes.contains(&reached))
                 .collect::<Vec<_>>();
-            // The likeliest to notice it first, as the plan has them.
-            let likeliest = planned.candidates.iter();
-            let likeliest = likeliest.filter_map(|candidate| places.get(&candidate.test));
-            let likeliest = likeliest.copied().collect::<Vec<_>>();
-            chosen.sort_by_key(|test| {
-                let place = likeliest.iter().position(|likely| likely == test);
-                place.unwrap_or(usize::MAX)
-            });
+            let chosen = select(&planned.candidates, &places, &mut ran);
             let outside = recorded.outside.contains(&reached);
             if chosen.is_empty() && !outside {
                 if !known.contains_key(id) {
@@ -447,6 +438,34 @@ fn not_placed(package: &Package, file: &str, mutant: &crate::swift_build::Mutant
             Some("the compiler takes no choice between two versions of this code".into()),
         ),
     }
+}
+
+/// Keep the plan's order, then any additional tests from this pass.
+fn select(
+    candidates: &[Candidate],
+    places: &HashMap<usize, usize>,
+    ran: &mut [bool],
+) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    for candidate in candidates {
+        let Some(&test) = places.get(&candidate.test) else {
+            continue;
+        };
+        let direct = matches!(
+            candidate.reason,
+            CandidateReason::Infected | CandidateReason::Unknown
+        );
+        if ran[test] || direct {
+            chosen.push(test);
+            ran[test] = false;
+        }
+    }
+    chosen.extend(
+        ran.iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.then_some(i)),
+    );
+    chosen
 }
 
 /// The tests that passed, each with the plan's number of it.
@@ -1650,6 +1669,22 @@ fn observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_passes_can_identify_a_test_but_only_if_it_ran() {
+        use CandidateReason::{Infected, NotExact, Unattributed, Unknown};
+
+        let candidates = [Unknown, Infected, NotExact, Unattributed, Unknown, Unknown]
+            .into_iter()
+            .enumerate()
+            .map(|(test, reason)| Candidate { test, reason })
+            .collect::<Vec<_>>();
+        let places = HashMap::from([(0, 3), (1, 1), (2, 0), (3, 5), (4, 2)]);
+        let mut ran = [false, false, true, false, true, true];
+        // Test 5 did not pass here. Of the two without their own evidence
+        // only test 3 reached the switch. One more did so outside the plan.
+        assert_eq!(select(&candidates, &places, &mut ran), [3, 1, 5, 2, 4]);
+    }
 
     #[test]
     fn only_a_repeated_failure_with_passing_controls_counts_in_isolation() {

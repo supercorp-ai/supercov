@@ -68,7 +68,7 @@ pub struct PlannedTest {
 }
 
 /// Why a test is one of a mutant's candidates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CandidateReason {
     /// Its own evidence shows the mutant's value differed.
@@ -87,7 +87,7 @@ pub enum CandidateReason {
 }
 
 /// One candidate test of a mutant: an index into the plan's tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub test: usize,
