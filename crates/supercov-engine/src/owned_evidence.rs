@@ -336,6 +336,9 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
             said.entry(*by as u32).or_default().push(*id as u32);
         }
     }
+    if ends.is_empty() && said.is_empty() {
+        return;
+    }
     // Both by the probe's own number: every test asks for each it reached.
     enum Says<'a> {
         Nothing,
@@ -351,26 +354,49 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
     for (probe, (vector, alternative)) in &ends {
         says[*probe as usize] = Says::End(*vector, *alternative);
     }
+    // Tests already hold their probes in order. Only the probes implied
+    // by a hit need sorting. Reuse the two scratch lists between tests.
+    let mut taken = Vec::<u32>::new();
+    let mut kept = Vec::new();
     evidence.tests.iter_mut().for_each(|test| {
-        let probes = std::mem::take(&mut test.probes);
-        let mut taken = Vec::new();
-        let mut kept = Vec::with_capacity(probes.len());
-        probes.into_iter().for_each(|(probe, bits)| {
+        taken.clear();
+        kept.clear();
+        for &(probe, bits) in test.probes.iter() {
             match says.get(probe as usize).unwrap_or(&Says::Nothing) {
                 Says::End(vector, alternative) => {
-                    taken.push((*alternative, ARM_TAKEN));
+                    taken.push(*alternative);
                     test.vectors.push(*vector);
+                    continue;
                 }
-                Says::Also(also) => {
-                    taken.extend(also.iter().map(|also| (*also, ARM_TAKEN)));
-                    kept.push((probe, bits));
-                }
-                Says::Nothing => kept.push((probe, bits)),
+                Says::Also(also) => taken.extend_from_slice(also),
+                Says::Nothing => {}
             }
-        });
-        // An arm's own probe, where it was reached too, gives way to `taken`.
-        kept.append(&mut taken);
-        test.probes = kept.into_iter().collect();
+            kept.push((probe, bits));
+        }
+        if taken.is_empty() {
+            return;
+        }
+        taken.sort_unstable();
+        taken.dedup();
+        // Merge the two ordered lists. An arm implied by a decision
+        // replaces its own probe, even if several ends say it was taken.
+        let mut rest = kept.as_slice();
+        let both = &mut test.probes.0;
+        both.clear();
+        both.reserve(rest.len() + taken.len());
+        for &arm in &taken {
+            let below = rest
+                .iter()
+                .position(|(probe, _)| *probe >= arm)
+                .unwrap_or(rest.len());
+            both.extend_from_slice(&rest[..below]);
+            rest = &rest[below..];
+            if rest.first().is_some_and(|(probe, _)| *probe == arm) {
+                rest = &rest[1..];
+            }
+            both.push((arm, ARM_TAKEN));
+        }
+        both.extend_from_slice(rest);
     });
     for (by, also) in said {
         if evidence
@@ -1349,6 +1375,38 @@ mod tests {
         };
         read_ends(&mut background, &probes);
         assert_eq!(background.global, [0, 0, 2, 0, 0]);
+
+        // Both ends, in reverse arm order. Keep the surrounding bits,
+        // overwrite an arm's own probe, and preserve the order of vectors.
+        let mixed = [(0, 8), (1, 4), (3, 2), (4, 2), (5, 16)];
+        let untouched = [(0, 8), (5, 16)];
+        let mut run = OwnedEvidence {
+            tests: [mixed.as_slice(), &untouched]
+                .map(|hits| OwnedTestEvidence {
+                    probes: hits.iter().copied().collect(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        read_ends(&mut run, &probes);
+        assert_eq!(
+            run.tests[0].probes,
+            Probes::from_iter([(0, 8), (1, 2), (2, 2), (5, 16)])
+        );
+        assert_eq!(
+            run.tests[0]
+                .vectors
+                .iter()
+                .map(|v| v.key)
+                .collect::<Vec<_>>(),
+            [0b01, 0b11]
+        );
+        assert_eq!(run.tests[1].probes, Probes::from_iter(untouched));
+        assert!(run.tests[1].vectors.is_empty());
+        let before = run.tests.clone();
+        read_ends(&mut run, &BTreeMap::new());
+        assert_eq!(run.tests, before);
     }
 
     /// One without a store of its own was reached wherever one that says so
