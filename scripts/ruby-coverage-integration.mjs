@@ -725,6 +725,79 @@ end
     );
   }
 
+  // Probing a call or comparison must leave dispatch to the receiver,
+  // even when it has none of Object's usual methods or redefines them.
+  const values = resolve(temporary, 'values');
+  mkdirSync(resolve(values, 'lib'), { recursive: true });
+  mkdirSync(resolve(values, 'test'), { recursive: true });
+  writeFileSync(resolve(values, 'lib/label.rb'), `class Label
+  def tidy(s)
+    s.strip
+  end
+
+  def small?(n)
+    n < 10
+  end
+end
+`);
+  writeFileSync(resolve(values, 'test/label_test.rb'), `require "minitest/autorun"
+require "label"
+
+class Bare < BasicObject
+  def strip = :tidy
+  def <(n) = n == 10
+end
+
+class Proxy
+  def class = raise("unexpected class lookup")
+  def public_send(...) = raise("unexpected dispatch")
+  def strip = :tidy
+  def <(n) = n == 10
+end
+
+class LabelTest < Minitest::Test
+  def test_bare
+    assert_equal :tidy, Label.new.tidy(Bare.new)
+    assert Label.new.small?(Bare.new)
+  end
+
+  def test_proxy
+    assert_equal :tidy, Label.new.tidy(Proxy.new)
+    assert Label.new.small?(Proxy.new)
+  end
+
+  def test_string_with_its_own_methods
+    text = String.new(" x ")
+    def text.class = raise("unexpected class lookup")
+    def text.public_send(...) = raise("unexpected dispatch")
+    assert_equal "x", Label.new.tidy(text)
+  end
+
+  def test_private_dispatch
+    text = String.new(" x ")
+    class << text
+      private
+      def public_send(...) = raise("unexpected dispatch")
+    end
+    assert_equal "x", Label.new.tidy(text)
+  end
+
+  def test_integer
+    assert Label.new.small?(3)
+  end
+end
+`);
+  const measured = supercov(
+    ['--', 'ruby', '-Ilib', 'test/label_test.rb'],
+    { ...environment, SUPERCOV_MUTANTS: '1' },
+    values,
+  );
+  assert.equal(measured.status, 0, `${measured.stdout}\n${measured.stderr}`);
+  const { mutants } = query(['runs', 'latest', 'mutants', '--limit', '0'], environment, values);
+  const infection = (id) => mutants.find((row) => row.id === id)?.weak.infection;
+  assert.equal(infection('lib/label.rb:3:5-3:12:Send:s.lstrip'), 'unknown');
+  assert.equal(infection('lib/label.rb:7:5-7:11:Send:n == 10'), 'infected');
+
   const signalled = windows
     ? 'a killed child declares what it took with it (Windows has no SIGTERM to keep coverage through)'
     : 'a signalled child keeps its coverage, and a killed one declares what it took with it';
