@@ -19,7 +19,7 @@ on:
         type: string
         default: ""
       timing:
-        description: "Only time the two tools in turns on one runner: no verdicts are joined"
+        description: "Time both tools in turns, compare verdicts and replay disputed edits"
         type: boolean
         default: false
 
@@ -49,6 +49,8 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       variants: ${{ steps.plan.outputs.variants }}
     steps:
+      - uses: actions/checkout@v6
+      - run: python3 -m unittest discover -s benchmarks/mutation-python
       - id: plan
         env:
           PROJECTS: ${{ inputs.projects }}
