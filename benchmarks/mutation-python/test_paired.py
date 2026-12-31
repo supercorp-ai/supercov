@@ -67,6 +67,23 @@ class Paired(unittest.TestCase):
         self.assertEqual(outcome(124, "1 failed")[0], "inconclusive")
         self.assertEqual(outcome(0, "1 passed, 1 skipped in 0.1s"), ("passed", ["1 passed", "1 skipped"]))
 
+    def test_errors_need_a_named_failure_and_the_full_control_count(self):
+        test = "tests/test_file.py::test_a"
+        text = f"FAILED {test} - AssertionError\nERROR other\n1 failed, 2 passed, 1 error"
+        self.assertEqual(outcome(1, text), ("failed with errors", ([test], 4)))
+        for code, log in [(1, text.replace("1 failed", "2 failed")), (2, text), (1, "1 error")]:
+            self.assertEqual(outcome(code, log)[0], "inconclusive")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp).resolve()
+            (src / "f.py").write_text("1")
+            entries = {"a": dict(file="f.py", edit=dict(start=[1, 1], end=[1, 2], text="2"))}
+            for name, count, ok in [(test, 4, True), (test, 3, False), ("other", 4, False)]:
+                row = dict(id="a", supercov="killed", killedBy=name, weak="unknown")
+                def run(label):
+                    return ("passed", [f"{count} passed"]) if "control" in label else outcome(1, text)
+                item, = replay(src, entries, [dict(disputed=[row])], run)
+                self.assertEqual(item["supportsSupercov"], ok)
+
     def test_restore_even_on_exception_and_require_all_repetitions(self):
         data = self.data()
         data["mutmut"]["mutant1"] = "survived"

@@ -134,7 +134,15 @@ def edited(text, edit):
 def outcome(code, log):
     text = re.sub(r"\x1b\[[0-9;]*m", "", log).strip()
     last = text.splitlines()[-1] if text else ""
-    if re.search(r"\b[1-9]\d* errors?\b", last):
+    if errors := re.search(r"\b([1-9]\d*) errors?\b", last):
+        # A fixture error alone cannot prove a detection. A completed
+        # suite can also report explicit failures of other, named tests.
+        names = [line[7:].split(" - ", 1)[0] for line in text.splitlines() if line.startswith("FAILED ")]
+        failed = re.search(r"\b([1-9]\d*) failed\b", last)
+        if (code == 1 and failed and len(names) == int(failed[1])
+                and len(re.findall(r"^ERROR ", text, re.M)) == int(errors[1])):
+            count = sum(map(int, re.findall(r"(\d+) (?:passed|failed|skipped|errors?)\b", last)))
+            return "failed with errors", (names, count)
         return "inconclusive", []
     if code == 0 and re.search(r"\b[1-9]\d* passed\b", last):
         return "passed", re.findall(r"\d+ (?:passed|failed|skipped|subtests passed)", last)
@@ -197,13 +205,18 @@ def replay(src, entries, reports, run):
             finally:
                 target.write_bytes(original)
             require(run(label + "-control") == control, f"failed control after {label}")
+            if status == "failed with errors":
+                names, count = counts
+                if (control[1] != [f"{count} passed"]
+                        or any(item["killedBy"] not in names for item in conflicts[key])):
+                    status = "inconclusive"
             if status == "passed" and counts != control[1]:
                 status = "inconclusive"
             if status == "failed":
                 failures.append(counts)
             observations.append(status)
         consistent = len(set(observations)) == 1 and observations[0] != "inconclusive"
-        detected = observations[0] in {"failed", "import failure"}
+        detected = observations[0] in {"failed", "failed with errors", "import failure"}
         supported = consistent and all(
             (item["supercov"] in DETECTED) == detected and not (detected and item["weak"] in WEAK_NEGATIVE)
             for item in conflicts[key]
