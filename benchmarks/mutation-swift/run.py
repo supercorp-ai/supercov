@@ -14,7 +14,7 @@ the package by hand to see what `swift test` says of it.
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
-import json, os, re, shutil, signal, statistics, subprocess, sys, time
+import glob, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
 
@@ -330,8 +330,40 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
     subprocess.run(["git", *words], cwd=SRC, check=True)
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
-    for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+    counts = ["before", "after", "after", "before"]
+    if NAME=="swift-algorithms":
+        counts = ["after", "before", "before", "after", "after"]
+    reference = {}
+    totals = []
+    matches = []
+    for at, version in enumerate(counts):
+        SUPERCOV = os.environ["BEFORE" if version=="before" else "SUPERCOV_BIN"]
+        rows = supercov(f"{at}-{version}")
+        schedules = []
+        for path in glob.glob(os.path.join(SRC,".supercov","**","results.jsonl"),recursive=True):
+            for line in open(path):
+                entry = json.loads(line)
+                if entry.get("summary"):
+                    schedules.append(entry)
+        outcomes = {r["id"]: (r.get("strong") or {}).get("status") for r in rows}
+        assert len(rows)==len(outcomes) and outcomes and None not in outcomes.values()
+        if not reference:
+            reference = outcomes
+        assert outcomes.keys()==reference.keys()
+        totals.append(ROWS[-1]["bundles"])
+        assert totals[0]==totals[-1] and any(ROWS[-1][k] for k in ("testing","xctest"))
+        delta={key:[reference[key], value] for key,value in outcomes.items() if reference[key]!=value}
+        if NAME=="swift-algorithms" and version=="after":
+            matches.append(outcomes["Sources/Algorithms/MinMax.swift:331:23-331:24:RelationalOperatorReplacement:>="])
+        SUMMARY[at] = {"schedules": schedules, "version": version, "seconds": ROWS[-1]["seconds"], "different":delta,"guard":matches}
+        print(SUMMARY[at],flush=True)
+    if NAME=="swift-algorithms":
+        assert matches==["killed"]*3
+    target = "Sources/Algorithms/MinMax.swift:331:23-331:24:RelationalOperatorReplacement:>="
+    for key, one in SUMMARY.items():
+        if isinstance(key, int):
+            for name, pair in one["different"].items():
+                assert NAME == "swift-algorithms" and name == target and pair == ["killed", "survived"], (name, pair)
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
