@@ -1,0 +1,1 @@
+- Rust coverage reuses the saved list of compiled files without scanning Cargo's target directory again. Each run still checks which conditional code its tests exercised.
