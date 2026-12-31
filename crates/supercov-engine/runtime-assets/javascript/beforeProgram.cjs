@@ -315,8 +315,8 @@ module.exports = async function beforeProgram() {
     // A user's test command may itself be implemented by an installed package.
     // That package can import a VM/container/process SDK without any project-owned
     // module ever crossing the SDK boundary. Every newly loaded export graph is
-    // inspected (once), so capability discovery remains provider- and
-    // runner-neutral.
+    // inspected to the same depth, so discovery does not depend on which
+    // reference to a shared object comes first.
     //
     // The walk reads an object's first 200 own keys. `Reflect.ownKeys` lists all
     // of them, a string per index first: an exported Buffer or table of tens of
@@ -345,16 +345,19 @@ module.exports = async function beforeProgram() {
         }
         return Reflect.ownKeys(object);
     }
-    const exportedValues = new WeakSet();
+    const exportedDepth = new WeakMap();
     function inspectExports(value, depth = 0) {
-        if (((!value || typeof value !== "object") && typeof value !== "function") ||
-            depth > 2)
+        const callable = typeof value === "function";
+        // Only a function can itself be a builder. At the last level
+        // there are no children to inspect or remember for other objects.
+        if (!callable && (depth === 2 || value === null || typeof value !== "object"))
             return;
         const object = value;
-        if (exportedValues.has(object))
+        const previous = exportedDepth.get(object);
+        if (previous !== undefined && previous <= depth)
             return;
-        exportedValues.add(object);
-        if (typeof value === "function") {
+        exportedDepth.set(object, depth);
+        if (callable && previous === undefined) {
             const build = Object.getOwnPropertyDescriptor(value, "build");
             if (build && typeof build.value === "function" && build.writable)
                 part("./launchSupervisor.cjs").patchBuilder(value);

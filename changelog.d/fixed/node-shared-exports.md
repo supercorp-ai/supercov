@@ -1,0 +1,1 @@
+- Node.js can now find a workspace builder through a shared CommonJS export even when a deeper reference comes first. This keeps the measured run's cache separate in both property orders.
