@@ -696,6 +696,17 @@ fn reach(mutant: &CandidateMutant, records: &Records<'_>) -> Option<(Status, Rea
             "no test ran its statement",
         ));
     }
+    // C# records which arm of ?? ran, even when both share one statement.
+    if let Some(branch) = &mutant.branch
+        && branch.id.starts_with("csharp:logical-value:")
+        && !records.hit(&format!("{}:null", branch.id))
+    {
+        return Some(verdict_of(
+            Status::NotReached,
+            "fallback-not-run",
+            "no test evaluated the right operand of ??",
+        ));
+    }
     match mutant.function.as_deref() {
         Some(function) if !records.hit(function) => Some(verdict_of(
             Status::NotReached,
@@ -1024,7 +1035,12 @@ fn conditional_value(mutant: &CandidateMutant, records: &Records<'_>) -> (Status
             format!("{original} always {forced}"),
         );
     }
-    if let Some(branch) = &mutant.branch {
+    // A C# fallback says only that the expression ran, not what it returned.
+    if let Some(branch) = mutant
+        .branch
+        .as_ref()
+        .filter(|b| !b.id.starts_with("csharp:"))
+    {
         let Some(outcomes) = records.logicals(&branch.id) else {
             return verdict_of(
                 Status::NotReached,
@@ -2146,6 +2162,27 @@ mod tests {
     const NOT_REACHED: Status = Status::NotReached;
     const NOT_INFECTED: Status = Status::NotInfected;
     const UNKNOWN: Status = Status::Unknown;
+
+    #[test]
+    fn csharp_reaches_a_fallback_only_when_the_left_side_was_null() {
+        let mut literal = mutant("StringLiteral", "empty", r#""default""#);
+        literal.branch = Some(BranchLink {
+            id: "csharp:logical-value:site".into(),
+            role: BranchRole::Right,
+            operator: "??".into(),
+        });
+        let mut records = ran();
+        expect(&literal, &records, NOT_REACHED, "fallback-not-run");
+        records
+            .hits
+            .insert("csharp:logical-value:site:value".into());
+        expect(&literal, &records, NOT_REACHED, "fallback-not-run");
+        records.hits.insert("csharp:logical-value:site:null".into());
+        expect(&literal, &records, INFECTED, "reached");
+        let mut condition = mutant("ConditionalExpression", "true", "a > b");
+        condition.branch = literal.branch;
+        expect(&condition, &records, UNKNOWN, "no-record");
+    }
 
     #[test]
     fn reach_comes_from_the_statement_and_the_function() {
