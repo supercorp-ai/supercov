@@ -45,9 +45,13 @@ function installCompileCache(directory, strong = false) {
         if (typeof code !== "string" || (options !== undefined && (options === null || typeof options !== "object")) ||
             !(code.includes(MARK) || (strong && code.startsWith("'use strict';async (__vite_ssr_exports__,"))))
             return Reflect.apply(original, this, arguments);
+        // A byte per code unit suffices for most modules. Keep both bytes
+        // otherwise, even for an unpaired surrogate. The separator tells
+        // the two encodings apart when their bytes would be identical.
+        const wide = /[^\x00-\xff]/.test(code);
         const key = createHash("sha256")
-            .update(code, "utf16le")
-            .update("\0")
+            .update(code, wide ? "utf16le" : "latin1")
+            .update(wide ? "\0" : "\x01")
             .update(JSON.stringify([options?.filename, options?.lineOffset, options?.columnOffset]))
             .digest("hex");
         const file = resolve(directory, key);
