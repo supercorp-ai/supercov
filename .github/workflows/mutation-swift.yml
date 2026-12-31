@@ -1,4 +1,4 @@
-name: Check Swift Collections statements in the recorded process
+name: Check Swift Collections statements including crashed processes
 on:
   workflow_dispatch:
 permissions:
@@ -35,9 +35,11 @@ jobs:
           result="$PWD/out"
           cd "$source"
           for n in 1 2 3;do
+            mkdir /tmp/sc-visited
             "$bin" -- swift test >"$result/test-$n.log" 2>&1 || { grep -m 8 'error:' "$result/test-$n.log"; exit 1; }
             "$bin" runs report --format lcov --output "$result/coverage-$n.lcov"
-            grep -oE 'SC_SEEN_[0-9]+_END' "$result/test-$n.log" | cut -d_ -f3 | sort -nu >"$result/visits-$n"
+            mv /tmp/sc-visited "/tmp/sc-visited-$n"
+            ls "/tmp/sc-visited-$n" | sort -nu >"$result/visits-$n"
             for check in 67 68 69 70;do grep -qx "$check" "$result/visits-$n";done
           done
       - uses: actions/upload-artifact@v4

@@ -299,7 +299,7 @@ for key, (name, number) in enumerate(places):
     line = lines[index]
     tag = f"__scCheckBody{key}"
     marker = f"_ = {tag}; "
-    declarations.setdefault(path, []).append(f'@usableFromInline internal let {tag}: Void = Swift.print("SC_SEEN_{key}_END")')
+    declarations.setdefault(path, ["import Glibc"]).append(f'@usableFromInline internal let {tag}: Void = {{ _ = Glibc.mkdir("/tmp/sc-visited/{key}", 0o700) }}()')
     if key in (21, 25, 27, 33, 36, 43, 48, 51):
         assert line.endswith("{")
         lines[index] = line + " " + marker
