@@ -23,7 +23,7 @@ const { Script } = getBuiltinModule("node:vm");
 const { createCachedData, runInThisContext } = Script.prototype;
 // A worker thread cannot change its directory, and Node marks the function
 // there. `node:worker_threads` would say too, at the cost of loading it.
-const inWorkerThread = () => process.chdir.disabled === true;
+const inWorkerThread = process.chdir.disabled === true;
 // Node runs --require before linking --import. Enable the run's compile
 // cache here so each test process can reuse the preload itself as well as
 // the packages it imports. Node validates the code against the source.
@@ -41,7 +41,7 @@ const enableNodeCompileCache = (function (directory) {
         return;
     // A Vitest worker can read the single script of our own code from
     // this run without enabling Node's package cache for the thread.
-    if (inWorkerThread())
+    if (inWorkerThread)
         return process.env.SUPERCOV_INSIDE_VITEST === "1" &&
             process.env.SUPERCOV_STRONG !== "1" ? directory : undefined;
     // A container can use a different user and module paths. Its code
@@ -98,7 +98,7 @@ const ownFiles = (function (directory, ofRun) {
     // has a digest of the rest. With it is the run's collector, which is no
     // part of the code.
     const [identity, instance] = text.slice(2, text.indexOf("*/")).split(" ");
-    const kind = inWorkerThread() ? "vitest-thread" : kindOfProcess();
+    const kind = inWorkerThread ? "vitest-thread" : kindOfProcess();
     const kept = `${directory}${sep}supercov-${kind}`;
     let generation = 0;
     let cachedData;
@@ -149,7 +149,7 @@ const ownFiles = (function (directory, ofRun) {
         keepAtExit() {
             // Vitest saves the code when its work is done. Leave the thread
             // free to end without writing anything on the way out.
-            if (inWorkerThread())
+            if (inWorkerThread)
                 return;
             process.removeListener("exit", supercovWrites);
             process.once("exit", supercovWrites);
