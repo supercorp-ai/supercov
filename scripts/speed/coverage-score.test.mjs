@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareSamples } from './compare-samples.mjs';
-import { failedCommands, goPackages, goResults, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
+import { allPages } from './query-pages.mjs';
+import { failedCommands, goPackages, goResults, goSaved, goTopLevel, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
 const samples = [...kinds, 'second'].flatMap((kind) =>
@@ -108,6 +109,43 @@ test('quiet runs use suite reports or a separate check of the Go tests', () => {
   assert.match(score('go-a', '', samples, (id) => id.endsWith('native') ? 'ok b' : 'ok a').reason, /Go packages/);
 });
 
+test('a size limit can split saved Go outcomes across uneven pages', () => {
+  const tests = [{ id: '.::TestA' }, { id: '.::TestB' }, { id: '.::TestC' }];
+  const page = (offset, batch) => ({
+    data: { tests: batch },
+    pagination: { offset, total: 3, returned: batch.length, hasMore: !offset, nextOffset: offset ? null : 1 },
+  });
+  assert.deepEqual(allPages('tests', (offset) =>
+    page(offset, offset ? tests.slice(offset) : tests.slice(0, 1))).data.tests, tests);
+  assert.throws(() => allPages('tests', (offset) => page(offset, offset ? tests.slice(0, 2) : tests.slice(0, 1))));
+  assert.throws(() => allPages('tests', () => page(0, [])));
+});
+
+test('each saved Go test agrees with the full package, name and outcome from plain Go', () => {
+  const listing = [['p/v2', 'TestA'], ['p/v2/q', 'TestA'], ['p/v2/q', 'FuzzX']].map(([Package, name]) =>
+    JSON.stringify({ Package, Action: 'output', Output: name + '\n' })).join('\n');
+  const top = goTopLevel([
+    ['p/v2', 'TestAInternal', 'fail'],
+    ['p/v2', 'TestA', 'fail'], ['p/v2', 'TestA/child', 'fail'],
+    ['p/v2/q', 'TestA', 'skip'], ['p/v2/q', 'FuzzX', 'pass'], ['p/v2/q', 'FuzzX/seed#0', 'pass'],
+  ], 'p/v2', listing);
+  const tests = [
+    { id: 'q::TestA', name: 'TestA', outcome: 'skipped' },
+    { id: '.::TestA', name: 'TestA', outcome: 'failed' },
+    { id: 'q::FuzzX', name: 'FuzzX', outcome: 'passed' },
+    { id: 'go::background', name: 'background', outcome: 'failed' },
+  ];
+  assert.deepEqual(goSaved(tests), top);
+  assert.notDeepEqual(goSaved(tests.slice(1)), top);
+  assert.notDeepEqual(goSaved([...tests, tests[0]]), top);
+  assert.notDeepEqual(goSaved([{ ...tests[0], outcome: 'failed' }, { ...tests[1], outcome: 'skipped' }, tests[2]]), top);
+  assert.throws(() => goTopLevel([['p/v20/q', 'TestA', 'skip']], 'p/v2', listing), /package/);
+  const twice = Array(2).fill(['p/v2', 'TestA', 'fail']);
+  assert.throws(() => goTopLevel(twice, 'p/v2', listing), /twice/);
+  assert.throws(() => goTopLevel([], 'p/v2', listing), /did not report/);
+  assert.throws(() => goTopLevel([], 'p/v2', listing + '\n' + listing), /twice/);
+});
+
 test('Testify names retain pointer aliasing, arguments, outcomes and duplicates', () => {
   const tests = (Test, Action = 'pass', Package = 'github.com/stretchr/testify/assert') =>
     goResults(JSON.stringify({ Test, Action, Package }));
@@ -127,7 +165,8 @@ test('Testify names retain pointer aliasing, arguments, outcomes and duplicates'
 
 test('checking individual Go results separately does not imply totals in timed logs', () => {
   const go = score('go-a', '', samples, logs(() => 'ok a'));
-  const output = report([{ ...go, goTestCount: 7 }]);
+  const output = report([{ ...go, goTestCount: 7, goSavedTestCount: 4 }]);
+  assert.match(output, /go-a \(4\)/);
   assert.match(output, /Test totals checked in every timed run/);
   assert.match(output, /Go \| 1 .* \| 0\/1 \|/);
   assert.match(output, /go-a \(7\)/);
