@@ -1,0 +1,1 @@
+- Supercov compares the files in its working copy in one pass to find what the test command wrote.

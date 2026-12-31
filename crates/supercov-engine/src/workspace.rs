@@ -2770,11 +2770,13 @@ fn swap_in_copy<Operations: WorkspaceOperations>(
     result
 }
 
+type OutputFile = (PathBuf, (u64, SystemTime));
+
 /// The state of every regular file in the mirror the moment before the
 /// wrapped command starts: relative path to (length, modified time). Cheap to
 /// take (stat only) and precise enough to attribute changes to the command.
 pub struct WorkspaceOutputBaseline {
-    entries: BTreeMap<PathBuf, (u64, SystemTime)>,
+    entries: Vec<OutputFile>,
     /// The same of each package the copy has beside the project's.
     beside: Vec<(Whole, WorkspaceOutputBaseline)>,
 }
@@ -2797,34 +2799,33 @@ pub struct CommandOutputSync {
 fn walk_output_files(
     workspace: &Path,
     directory: &Path,
-    entries: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
+    entries: &mut Vec<OutputFile>,
 ) -> Result<(), WorkspaceError> {
     // fault-site: workspace.walk-output-files.read-dir
     let mut listed = fs::read_dir(directory)
         .map_err(|error| io_error(directory, error))?
+        .map(|entry| entry.map(|file| file.file_name()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| io_error(directory, error))?;
     // What Composer installs is a dependency as much as what npm does.
-    let loads = listed
-        .iter()
-        .any(|entry| entry.file_name() == "autoload.php");
+    let loads = listed.iter().any(|name| name == "autoload.php");
     if loads && crate::php_project::installed_by_composer(directory) {
         return Ok(());
     }
     // By name, so a walk meets what it cannot read in the same order on
     // every platform.
-    listed.sort_by_key(fs::DirEntry::file_name);
-    for entry in listed {
-        let path = entry.path();
-        let name = entry.file_name();
-        let relative = path.strip_prefix(workspace);
-        let relative = relative
-            .expect("a walked path is in the workspace")
-            .to_owned();
+    // Visiting a directory's children together, in this order, also
+    // puts the files in Path order (component by component).
+    listed.sort_unstable();
+    let parent = directory
+        .strip_prefix(workspace)
+        .expect("a walked path is in the workspace");
+    for name in listed {
+        let path = directory.join(&name);
         // Supercov's generated state never flows back, `.git` is not a
         // command output, and symlinks (the node_modules link above all) point
         // at the real project already.
-        if relative.components().count() == 1
+        if parent.as_os_str().is_empty()
             && matches!(name.to_str(), Some(".supercov") | Some(".git"))
         {
             continue;
@@ -2841,7 +2842,7 @@ fn walk_output_files(
             walk_output_files(workspace, &path, entries)?;
         } else if metadata.is_file() {
             let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
-            entries.insert(relative, (metadata.len(), modified));
+            entries.push((parent.join(name), (metadata.len(), modified)));
         }
     }
     Ok(())
@@ -2850,7 +2851,7 @@ fn walk_output_files(
 pub fn workspace_output_baseline(
     workspace: &Path,
 ) -> Result<WorkspaceOutputBaseline, WorkspaceError> {
-    let mut entries = BTreeMap::new();
+    let mut entries = Vec::new();
     walk_output_files(workspace, workspace, &mut entries)?;
     Ok(WorkspaceOutputBaseline {
         entries,
@@ -3499,7 +3500,7 @@ fn sync_outputs(
     protected: &BTreeSet<PathBuf>,
 ) -> Result<CommandOutputSync, WorkspaceError> {
     let build_notes = |relative: &Path| records.join(relative).is_file();
-    let mut current = BTreeMap::new();
+    let mut current = Vec::new();
     walk_output_files(workspace, workspace, &mut current)?;
     let mut sync = CommandOutputSync::default();
     // A file the command built FROM an instrumented source carries the
@@ -3524,8 +3525,16 @@ fn sync_outputs(
     let mut gradle_projects = BTreeMap::new();
     let swift_builds = crate::swift_build::Outputs::of(workspace);
     let mut dotnet_builds = crate::csharp_project::Builds::of(workspace);
+    // Both walks are in path order. Compare them once, keeping the
+    // missing paths for the deletion report after writeback.
+    let mut before = baseline.entries.iter().peekable();
+    let mut missing = Vec::new();
     for (relative, state) in &current {
-        if baseline.entries.get(relative) == Some(state)
+        while let Some((path, _)) = before.next_if(|(path, _)| path < relative) {
+            missing.push(path);
+        }
+        let previous = before.next_if(|(path, _)| path == relative);
+        if previous.is_some_and(|(_, original)| original == state)
             || run_state(relative)
             || build_notes(relative)
         {
@@ -3672,13 +3681,10 @@ fn sync_outputs(
         sync.synced += 1;
         sync.synced_paths.push(relative.clone());
     }
-    for relative in baseline.entries.keys() {
+    for relative in missing.into_iter().chain(before.map(|(path, _)| path)) {
         // Only what the project still has is worth a line: a rebuilt `.next`
         // that never left the workspace "deleted" files nobody can find.
-        if !current.contains_key(relative)
-            && fs::symlink_metadata(root.join(relative)).is_ok()
-            && !build_notes(relative)
-        {
+        if fs::symlink_metadata(root.join(relative)).is_ok() && !build_notes(relative) {
             sync.deleted_in_workspace.push(relative.clone());
         }
     }
@@ -6398,6 +6404,30 @@ mod tests {
     }
 
     #[test]
+    fn writeback_matches_files_across_additions_and_deletions_in_path_order() {
+        let (root, workspace) = writeback_fixture("path-order");
+        let removed = ["a", "src/a", "src/z", "src-other", "z"];
+        for file in removed {
+            fs::write(workspace.join(file), "old").unwrap();
+            fs::write(root.join(file), "old").unwrap();
+        }
+        fs::write(workspace.join("src.txt"), "old").unwrap();
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        for file in removed {
+            fs::remove_file(workspace.join(file)).unwrap();
+        }
+        let changed = ["b", "src/new", "src.txt"];
+        for file in changed {
+            fs::write(workspace.join(file), "changed").unwrap();
+        }
+        let sync = sync_command_outputs(&root, &workspace, &baseline, &BTreeSet::new()).unwrap();
+        assert_eq!(sync.synced_paths, changed.map(PathBuf::from));
+        assert_eq!(sync.deleted_in_workspace, removed.map(PathBuf::from));
+        assert_eq!(fs::read(root.join("src/app.ts")).unwrap(), b"original\n");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn workspace_deletions_are_reported_but_never_propagated() {
         let (root, workspace) = writeback_fixture("deletions");
         fs::write(workspace.join("stale.txt"), "old\n").unwrap();
@@ -8099,8 +8129,18 @@ mod tests {
         let (root, workspace) = writeback_fixture("fifo");
         fifo(&workspace.join("src/pipe"));
         let baseline = workspace_output_baseline(&workspace).unwrap();
-        assert!(baseline.entries.contains_key(Path::new("src/app.ts")));
-        assert!(!baseline.entries.contains_key(Path::new("src/pipe")));
+        assert!(
+            baseline
+                .entries
+                .iter()
+                .any(|(path, _)| path == Path::new("src/app.ts"))
+        );
+        assert!(
+            !baseline
+                .entries
+                .iter()
+                .any(|(path, _)| path == Path::new("src/pipe"))
+        );
         assert!(matches!(
             validate_writeback_destination(&root, Path::new("src/app.ts/inside")),
             Err(WorkspaceError::Io { .. })
