@@ -83,6 +83,8 @@ pub struct DartPlace<'a> {
 /// Part of what is inserted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Piece {
+    /// Capture the current test inside a synchronous body.
+    Scope,
     Text(Cow<'static, str>),
     /// Writes a number, as a statement.
     Hit(u64),
@@ -121,6 +123,8 @@ enum Side {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Edit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<usize>,
     at: usize,
     /// Where the source goes on: past `at` where what is written replaces it.
     until: usize,
@@ -270,6 +274,8 @@ struct Collector<'s, 't> {
     held: u32,
     /// The number of each statement asked about, by where it begins.
     statements: HashMap<usize, u64>,
+    /// The start of the synchronous function whose own probes these are.
+    scope: Option<usize>,
     slot: Slot,
     /// Whether what is read is an `assert`'s: its condition is there to hold,
     /// not to branch.
@@ -587,6 +593,7 @@ impl<'s, 't> Collector<'s, 't> {
             library: Vec::new(),
             held: 0,
             statements: HashMap::new(),
+            scope: None,
             slot: Slot::Library,
             asserting: false,
             locals: Vec::new(),
@@ -739,6 +746,7 @@ impl<'s, 't> Collector<'s, 't> {
         let place = self.edits.len();
         let order = place as i64;
         self.edits.push(Edit {
+            scope: self.scope,
             at: start,
             until: start,
             side: Side::Before,
@@ -747,6 +755,7 @@ impl<'s, 't> Collector<'s, 't> {
             pieces: before,
         });
         self.edits.push(Edit {
+            scope: self.scope,
             at: end,
             until: end,
             side: behind,
@@ -760,6 +769,7 @@ impl<'s, 't> Collector<'s, 't> {
     /// Writes `pieces` between what is there, or in its place.
     fn insert(&mut self, (at, until): (usize, usize), pieces: Vec<Piece>) {
         self.edits.push(Edit {
+            scope: self.scope,
             at,
             until,
             side: Side::Here,
@@ -1168,8 +1178,21 @@ impl<'s, 't> Collector<'s, 't> {
         signature
             .into_iter()
             .for_each(|signature| self.declare(signature));
+        // A closure gets its own test on invocation, even inside another
+        // synchronous function. A generator or async body can resume in a
+        // later test, so keep its zone lookup at every probe.
+        let outside_scope = self.scope.take();
         match children(body).first() {
             Some(block) if block.kind() == "block" => {
+                // A late local's initializer can run in another zone on
+                // its first read, even when declared in synchronous code.
+                if block.start_byte() == body.start_byte()
+                    && !self.source[block.byte_range()].contains("late")
+                {
+                    let start = block.start_byte() + 1;
+                    self.scope = Some(start);
+                    self.insert((start, start), vec![Piece::Scope]);
+                }
                 let entered = self.block(*block, true).expect("a number was asked for");
                 self.point(at, PointKind::Function, name, entered);
             }
@@ -1182,6 +1205,7 @@ impl<'s, 't> Collector<'s, 't> {
             _ => {}
         }
         let locals;
+        self.scope = outside_scope;
         (self.slot, self.asserting, locals) = outside;
         self.locals.truncate(locals);
     }
@@ -2499,16 +2523,33 @@ impl DartFileObligations {
         } = *place;
         let mut declared = BTreeSet::new();
         let import = format!("import {runtime} as _$s;");
-        let mut written = self.write(source, &import, |piece, written| {
+        // Avoid adding a local to small methods or shadowing an existing
+        // name. Count only probes that can use the captured key.
+        let mut uses = HashMap::<usize, usize>::new();
+        if !source.contains("_$entry") {
+            for edit in &self.edits {
+                if let Some(scope) = edit.scope {
+                    *uses.entry(scope).or_default() += edit
+                        .pieces
+                        .iter()
+                        .filter(|piece| matches!(piece, Piece::Hit(_) | Piece::Check(_)))
+                        .count();
+                }
+            }
+        }
+        let mut written = self.write(source, &import, |piece, scope, written| {
             use std::fmt::Write;
+            let local = scope.and_then(|start| uses.get(&start)).is_some_and(|n| *n >= 6);
+            let key = if local { "_$entry.key" } else { "_$s.e" };
             let done = match piece {
+                Piece::Scope => written.write_str(if local { "final _$entry=_$s.scope;" } else { "" }),
                 Piece::Text(text) => written.write_str(text),
                 Piece::Hit(number) => {
                     declared.insert(*number);
                     let all = numbers + number;
                     write!(
                         written,
-                        "if(!_$s.identical(_${file}_{number},_$s.e))_${file}_{number}=_$s.h({all});"
+                        "if(!_$s.identical(_${file}_{number},{key}))_${file}_{number}=_$s.h({all});"
                     )
                 }
                 Piece::Check(number) => {
@@ -2516,7 +2557,7 @@ impl DartFileObligations {
                     let all = numbers + number;
                     write!(
                         written,
-                        "(_$s.identical(_${file}_{number},_$s.e)||_$s.b(_${file}_{number}=_$s.h({all})))"
+                        "(_$s.identical(_${file}_{number},{key})||_$s.b(_${file}_{number}=_$s.h({all})))"
                     )
                 }
                 Piece::Number(number) => write!(written, "{}", numbers + number),
@@ -2549,7 +2590,7 @@ impl DartFileObligations {
         &self,
         source: &str,
         import: &str,
-        mut write: impl FnMut(&Piece, &mut String),
+        mut write: impl FnMut(&Piece, Option<usize>, &mut String),
     ) -> String {
         let mut written = String::with_capacity(source.len() * 3);
         let mut at = 0;
@@ -2563,7 +2604,7 @@ impl DartFileObligations {
             at = edit.until;
             edit.pieces
                 .iter()
-                .for_each(|piece| write(piece, &mut written));
+                .for_each(|piece| write(piece, edit.scope, &mut written));
         }
         written.push_str(&source[at..]);
         written
@@ -2586,8 +2627,9 @@ mod tests {
     /// statement and `<1?>` as an expression, `S` is the runtime, and `m0`
     /// holds something.
     fn copy_of(found: &DartFileObligations, source: &str) -> String {
-        found.write(source, "", |piece, written| {
+        found.write(source, "", |piece, _, written| {
             written.push_str(&match piece {
+                Piece::Scope => String::new(),
                 Piece::Text(text) => text.replace("_$s", "S"),
                 Piece::Hit(number) => format!("<{number}>"),
                 Piece::Check(number) => format!("<{number}?>"),
@@ -2659,6 +2701,41 @@ mod tests {
             ]
             .map(|(branch, outcome)| (branch.to_owned(), outcome))
         );
+    }
+
+    #[test]
+    fn only_a_synchronous_body_reuses_its_own_test_key() {
+        let copy = |s: &str| {
+            read(s).render(
+                s,
+                &DartPlace {
+                    file: 1,
+                    numbers: 0,
+                    runtime: "'r'",
+                },
+            )
+        };
+        let calls = "a(); b(); c(); d(); e(); f();";
+        let sync = copy(&format!("f(){{{calls}}}"));
+        assert!(sync.contains("{final _$entry=_$s.scope;if("), "{sync}");
+        assert_eq!(sync.matches("_$entry.key").count(), 6);
+        for prefix in ["async", "async*", "sync*"] {
+            let code = copy(&format!("f() {prefix} {{{calls}}}"));
+            assert!(!code.contains("_$entry"), "{code}");
+        }
+        let nested = copy(&format!(
+            "f() {{{calls} a(() => b()); a(() async {{{calls}}}); a(() {{{calls}}});}}"
+        ));
+        assert_eq!(nested.matches("final _$entry=").count(), 2, "{nested}");
+        assert!(nested.matches(",_$s.e)").count() >= 7, "{nested}");
+        let lazy = copy(&format!(
+            "f() {{{calls} late final n = a() ? b() : c(); return () => n;}}"
+        ));
+        assert!(!lazy.contains("_$entry"), "{lazy}");
+        let shadowed = copy(&format!("f(_$entry) {{{calls}}}"));
+        assert!(!shadowed.contains("_$entry.key"));
+        let small = copy("f() {a(); b();}");
+        assert!(!small.contains("_$entry"));
     }
 
     #[test]
@@ -4010,7 +4087,7 @@ var _$3_1='',_$3_2='',_$3_7='';
         let part = read("part of 'a.dart'; f() {}");
         assert_eq!(part.part_of.as_deref(), Some("a.dart"));
         assert_eq!(
-            part.write("part of 'a.dart'; f() {}", "I;", |_, _| {}),
+            part.write("part of 'a.dart'; f() {}", "I;", |_, _, _| {}),
             "part of 'a.dart'; f() {}"
         );
         assert_eq!(read("part of a.b; f() {}").part_of.as_deref(), Some("a.b"));
