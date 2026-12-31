@@ -1,4 +1,4 @@
-name: Check a file range edit in plain Swift with parallel and serial tests
+name: Check when Vapor calls its stream completion tests
 on:
   workflow_dispatch:
 permissions:
@@ -25,4 +25,36 @@ jobs:
         if: always()
         with:
           name: direct
+          path: out
+  trace:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+    runs-on: ubuntu-24.04
+    container: swift:6.4
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.version }}
+          path: tools
+          run-id: 52949201615
+          github-token: ${{ github.token }}
+      - run: |
+          apt-get update -qq
+          apt-get install -y -qq python3 zlib1g-dev > /dev/null
+          git config --global --add safe.directory '*'
+      - run: |
+          ulimit -c 0
+          chmod +x tools/supercov
+          export WORK=/work SUPERCOV_BIN="$PWD/tools/supercov"
+          python3 benchmarks/mutation-swift/run.py vapor out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.version }}
           path: out

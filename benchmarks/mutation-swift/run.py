@@ -64,32 +64,47 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 from pathlib import Path
 names = ['VaporTests.FileTests/testStreamFileContentHeadersOnlyFirstByte()', 'VaporTests.FileTests/testOpenEndedAndSuffixRangesServeExactBytes()', 'VaporTests.FileTests/testByteRangeServesExactlyTheRequestedBytes()', 'VaporTests.FileTests/testCancelledFileStreamClosesHandle()', 'VaporTests.FileTests/testApplicationFileMiddlewareOptions()', 'VaporTests.FileTests/testPercentDecodedFilePath()', 'VaporTests.FileTests/testApplicationFileMiddlewarePublicDirectory()', 'VaporTests.FileTests/testPercentDecodedRelativePath()', 'VaporTests.FileTests/testDefaultFileRelative()', 'VaporTests.FileTests/testDefaultFileAbsolute()', 'VaporTests.FileTests/testApplicationFileMiddlewareConditionalETag()', 'VaporTests.FileTests/testSimpleETagHeaders()', 'VaporTests.FileTests/testApplicationFileMiddlewareSharedETagCache()', 'VaporTests.FileTests/testStreamFile()', 'VaporTests.FileTests/testAdvancedETagHeaders()', 'VaporTests.FileTests/testRangePastEndOfFileIsClamped()', 'VaporTests.FileTests/testFileMiddlewareOnlyServesGetAndHead()', 'VaporTests.FileETagHashCacheTests/testConfiguredCapacityIsUsed()', 'VaporTests.StreamingBodyTests/testStreamCompletionRunsOnceOnClientDisconnect()', 'VaporTests.HTTPCompressionTests/revalidateFile(advanced:)', 'VaporTests.FileTests/testFileMiddlewareRangePastEndOfFile()', 'VaporTests.FileTests/testStreamFileContentHeaderTail()', 'VaporTests.FileTests/testStreamFileContentHeadersWithin()', 'VaporTests.FileTests/testStreamFileConnectionClose()', 'VaporTests.FileTests/testFileResponseAdvertisesAcceptRanges()', 'VaporTests.FileTests/testStreamFileContentHeaderStart()', 'VaporTests.StreamingBodyTests/testClientAbortMidFileStreamDoesNotBreakServer()', 'VaporTests.FileTests/testAdvancedETagHashIsCached()', 'VaporTests.FileTests/testInvalidRangeHeaderDoesNotCrash()']
-single = [n for n in names if 'testInvalidRangeHeaderDoesNotCrash' in n]
-other = [n for n in names if 'testByteRangeServesExactlyTheRequestedBytes' in n]
-assert len(names)==29 and len(single)==len(other)==1
-source=Path(SRC)/"Sources/Vapor/Utilities/FileIO.swift"
-original=source.read_text().splitlines(keepends=True)
-assert original[185].count("offset..<(")==1
-for stage in ("clean","changed","restored"):
-    lines=original.copy()
-    if stage=="changed":
-        lines[185]=lines[185].replace("offset..<(","offset...(")
+path = "Sources/Vapor/Utilities/FileIO.swift"
+if "SUPERCOV_BIN" in os.environ:
+    binary = os.environ["SUPERCOV_BIN"]
+    for i in range(10):
+        if run(f"coverage-{i}", [binary, "--", "swift", "test"], timeout=1100) == 0:
+            for n in (176, 186, 193, 196):
+                cmd = [binary, "runs", "latest", "line", f"{path}:{n}", "--json"]
+                query = subprocess.run(cmd, cwd=SRC, text=True, capture_output=True)
+                if query.returncode != 0:
+                    print(query.stderr, flush=True)
+                else:
+                    Path(OUT, f"line-{n}-{i}.json").write_text(query.stdout)
+    assert len(list(Path(OUT).glob("line-193-*.json"))) >= 5
+    sys.exit(0)
+
+cases = [[n for n in names if part in n] for part in ("testClientAbortMid", "testStreamCompletionRunsOnce", "testCancelledFileStream")]
+assert all(len(c)==1 for c in cases)
+a, d, c = cases
+groups = [("all",a+d+c),("abort",a),("disconnect",d),("cancel",c),("ac",a+c),("ad",a+d),("dc",d+c)]
+source = Path(SRC, path)
+base = source.read_text().splitlines(keepends=True)
+assert base[192].strip() == base[175].strip() == 'try await onCompleted(.failure(error))'
+for stage, reps in (("clean",3),("remove",5),("trace",20),("restored",3)):
+    lines=base.copy()
+    if stage=="remove":
+        lines[192]="\n"
+    if stage=="trace":
+        for n in (176,193,196):
+            lines[n-1]=lines[n-1].replace('try await onCompleted',f'print("marker-{n}")\n                    try await onCompleted')
     source.write_text("".join(lines))
     assert run("build-"+stage, ["swift","build","--build-tests"])==0
     folder=Path(subprocess.check_output(["swift","build","--show-bin-path"],cwd=SRC,text=True).strip())
     exe=folder/"VaporTests-test-runner"
     assert exe.is_file()
-    groups=[('all',names,False),('serial',names,True),('two',single+other,False),('invalid',single,False),('bytes',other,False)]
-    for i in range(16 if stage=="changed" else 8):
-        for label,selected,serial in (groups if i%2==0 else groups[::-1]):
+    for i in range(reps):
+        for label,selected in (groups if i%2==0 else groups[::-1]):
+            if stage=="trace" and len(selected)>1:
+                continue
             filters=[arg for name in selected for arg in ("--filter","^"+re.escape(name.split("(")[0])+r"\(")]
             args=[str(exe),"--testing-library","swift-testing"]
-            if serial:args+=["--no-parallel"]
-            code=run(f"{stage}-{label}-{i}",[*args,*filters],timeout=45)
-            count=ROWS[-1]['testing']
-            if stage!="changed":
-                assert code==0 and count==len(selected),(label,count,code)
-            elif code in (0,1):
-                assert count==len(selected),(label,count,code)
-            else:
-                assert isinstance(code,int) and code<0,(label,count,code)
+            code=run(f"{stage}-{label}-{i}",[*args,*filters],timeout=18 if i==0 else 6)
+            if code in (0,1):
+                assert ROWS[-1]['testing']==len(selected),(label,code)
+assert source.read_text()=="".join(base)
