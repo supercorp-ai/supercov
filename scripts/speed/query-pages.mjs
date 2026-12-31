@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 
 // The CLI caps a JSON reply by bytes, even with --limit 0. Read by
 // the offset in each reply, since the number of items can vary.
-export function allPages(field, query) {
+export function allPages(field, query, exportAll) {
   const first = query(0);
   if (!first.pagination) return first;
   const { total } = first.pagination;
-  const items = [];
+  let items = [];
   let page = first;
   for (;;) {
     assert.equal(page.pagination.offset, items.length);
@@ -16,6 +16,14 @@ export function allPages(field, query) {
     if (!page.pagination.hasMore) break;
     assert.ok(page.pagination.returned > 0);
     assert.equal(page.pagination.nextOffset, items.length);
+    if (page === first && exportAll) {
+      const rows = exportAll();
+      if (rows !== undefined) {
+        assert.deepEqual(rows.slice(0, items.length), items);
+        items = rows;
+        break;
+      }
+    }
     page = query(page.pagination.nextOffset);
   }
   assert.equal(items.length, total);

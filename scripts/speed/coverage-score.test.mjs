@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareSamples } from './compare-samples.mjs';
 import { allPages } from './query-pages.mjs';
+import { allMutants } from './mutant-pages.mjs';
 import { failedCommands, goPackages, goResults, goSaved, goTopLevel, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
@@ -119,6 +120,35 @@ test('a size limit can split saved Go outcomes across uneven pages', () => {
     page(offset, offset ? tests.slice(offset) : tests.slice(0, 1))).data.tests, tests);
   assert.throws(() => allPages('tests', (offset) => page(offset, offset ? tests.slice(0, 2) : tests.slice(0, 1))));
   assert.throws(() => allPages('tests', () => page(0, [])));
+});
+
+test('the quick export keeps every mutant and the summary of the paged listing', () => {
+  const rows = [{ id: 'a', status: 'survived' }, { id: 'b' }, { id: 'c' }];
+  const offsets = [];
+  const query = args => {
+    const offset = args.includes('--offset') ? Number(args.at(-1)) : 0;
+    offsets.push(offset);
+    return {
+      data: { summary: { total: 3 }, mutants: [rows[offset]] },
+      pagination: { offset, total: 3, returned: 1, hasMore: offset < 2, nextOffset: offset + 1 },
+    };
+  };
+  const paged = allMutants(query);
+  assert.deepEqual(offsets.splice(0), [0, 1, 2]);
+  assert.deepEqual(allMutants(query, () => rows), paged);
+  assert.deepEqual(offsets.splice(0), [0]);
+  assert.deepEqual(allMutants(query, () => undefined), paged);
+  assert.deepEqual(offsets, [0, 1, 2]);
+  assert.throws(() => allMutants(query, () => rows.slice(0, 2)));
+  assert.throws(() => allMutants(query, () => [rows[0], rows[1], rows[1]]));
+  assert.throws(() => allMutants(query, () => [{ id: 'a', status: 'killed' }, ...rows.slice(1)]));
+});
+
+test('one page of mutants needs no export', () => {
+  const page = { data: { mutants: [] }, pagination: { offset: 0, total: 0, returned: 0, hasMore: false } };
+  assert.deepEqual(allMutants(() => page, () => assert.fail('unexpected export')), { ...page, pagination: { ...page.pagination, limit: 0 } });
+  const failure = { failed: 'mutants', status: 1 };
+  assert.equal(allMutants(() => failure, () => assert.fail('unexpected export')), failure);
 });
 
 test('each saved Go test agrees with the full package, name and outcome from plain Go', () => {
