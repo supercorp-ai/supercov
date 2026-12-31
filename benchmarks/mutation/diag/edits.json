@@ -1,0 +1,12 @@
+[
+  {
+    "file": "src/router/smart-router/router.ts",
+    "id": "src/router/smart-router/router.ts:6:27-6:29:ArrayDeclaration:[\"Stryker was here\"]",
+    "start": 246,
+    "end": 248,
+    "before": "[]",
+    "after": "[\"Stryker was here\"]",
+    "reference": "Killed",
+    "supercov": "Survived"
+  }
+]
