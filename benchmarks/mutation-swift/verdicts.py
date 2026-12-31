@@ -136,18 +136,41 @@ def compare_round(at, report, rows, added, disputes):
     }
 
 
+def test_totals(text):
+    """Count each bundle once. XCTest prints the same tests under nested suites too."""
+    xctest = re.findall(r"^Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\n\s*Executed (\d+) tests?, with", text, re.M)
+    testing = re.findall(r"Test run with (\d+) tests?\b", text)
+    sizes = [sorted(map(int, counts)) for counts in (xctest, testing)]
+    return {"xctest": sum(sizes[0]), "testing": sum(sizes[1]), "bundles": sizes}
+
+
+def verify_counts(plain, checked):
+    def totals(row):
+        return row.get("xctest", 0), row.get("testing", 0), row.get("bundles")
+
+    if not any(totals(plain)[:2]):
+        raise ValueError("plain Swift run reported no test totals")
+    for row in checked:
+        if row["code"] == 0 and totals(row) != totals(plain):
+            raise ValueError(f'{row["label"]} reported {totals(row)} tests, expected {totals(plain)}')
+
+
+def verify_coverage(rows):
+    timed = [row for row in rows if re.fullmatch(r"(plain|llvm-cov|supercov)-(first|again|edit)-\d+(-\d+)?", row["label"])]
+    plain = next((row for row in timed if row["label"].startswith("plain-") and row["code"] == 0), None)
+    if plain is None:
+        raise ValueError("no successful plain Swift run")
+    for row in timed:
+        if row["code"] != 0:
+            raise ValueError(f'{row["label"]} failed with {row["code"]}')
+    verify_counts(plain, timed)
+
+
 def verify_tests(rows):
     """The successful Supercov runs must include the same tests as the plain replay."""
-    def totals(row):
-        return row.get("xctest", 0), row.get("testing", 0)
-
-    plain, = [totals(row) for row in rows if row["label"] == "hand-plain" and row["code"] == 0]
-    if not any(plain):
-        raise ValueError("plain Swift run reported no test totals")
-    for row in rows:
-        checked = row["label"].startswith("supercov-mutants-") or re.fullmatch(r"hand-[0-9]+-test-[0-9]+", row["label"])
-        if checked and row["code"] == 0 and totals(row) != plain:
-            raise ValueError(f'{row["label"]} reported {totals(row)} tests, expected {plain}')
+    plain, = [row for row in rows if row["label"] == "hand-plain" and row["code"] == 0]
+    verify_counts(plain, (row for row in rows if row["label"].startswith("supercov-mutants-")
+                          or re.fullmatch(r"hand-[0-9]+-test-[0-9]+", row["label"])))
 
 
 def snapshot(report, rows, added):

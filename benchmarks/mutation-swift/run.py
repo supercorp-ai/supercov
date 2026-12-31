@@ -16,7 +16,7 @@ each is timed (default 3), WORK where the packages go.
 """
 import json, os, re, shutil, signal, statistics, subprocess, sys, time
 
-from verdicts import Source, compare_round, original, repeated, snapshot, verify_tests
+from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -45,10 +45,7 @@ def run(label, cmd, cwd=SRC, env=None, timeout=None):
             code = "timeout"
     row = {"label": label, "seconds": round(time.monotonic() - start, 2), "code": code}
     text = said(label)
-    for key, pattern in (("xctest", r"Executed (\d+) tests?, with"), ("testing", r"Test run with (\d+) tests?")):
-        found = re.findall(pattern, text)
-        if found:
-            row[key] = max(map(int, found))
+    row.update(test_totals(text))
     ROWS.append(row)
     json.dump(ROWS, open(os.path.join(OUT, "rows.json"), "w"), indent=1)
     print(json.dumps(row), flush=True)
@@ -102,6 +99,7 @@ def coverage():
         for way in in_turn(ways, at + 1):
             run(f"{way}-edit-{at}", commands[way])
         edit(None)
+    verify_coverage(ROWS)
     SUMMARY["coverage"] = {step: {way: median(f"{way}-{step}") for way in ways} for step in ("first", "again", "edit")}
 
 

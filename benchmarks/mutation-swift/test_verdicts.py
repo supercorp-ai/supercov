@@ -1,6 +1,6 @@
 import unittest
 
-from verdicts import Source, compare_round, repeated, snapshot, verify_tests
+from verdicts import Source, compare_round, repeated, snapshot, test_totals as count_tests, verify_coverage, verify_tests
 
 
 class SwiftVerdicts(unittest.TestCase):
@@ -116,3 +116,30 @@ class SwiftVerdicts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hand-1-test-0"):
             verify_tests([timed, plain, dict(plain, label="hand-1-test-0", xctest=1)])
         verify_tests([timed, plain, dict(plain, label="hand-1-test-0", xctest=1, code=1)])
+
+    def test_counts_only_the_top_level_suite_of_each_bundle(self):
+        text = """Test Suite 'ExampleTests' passed at 12:00
+    Executed 2 tests, with 0 failures
+Test Suite 'All tests' passed at 12:00
+    Executed 3 tests, with 0 failures
+Test Suite 'All tests' passed at 12:01
+    Executed 1 test, with 0 failures
+✔ Test run with 2 tests in 1 suite passed.
+✔ Test run with 1 test passed."""
+        self.assertEqual(count_tests(text), {"xctest": 4, "testing": 3, "bundles": [[1, 3], [1, 2]]})
+        selected = text.replace("All tests", "Selected tests")
+        self.assertEqual(count_tests(selected), count_tests(text))
+
+    def test_coverage_compares_bundle_sizes_even_when_the_total_matches(self):
+        plain = dict(label="plain-first-0", code=0, **count_tests("Test run with 2 tests\nTest run with 3 tests"))
+        native = dict(label="llvm-cov-again-0-0", code=0, **count_tests("Test run with 3 tests\nTest run with 2 tests"))
+        changed = dict(label="supercov-edit-1", code=0, **count_tests("Test run with 5 tests"))
+        verify_coverage([native, plain, dict(label="lines", code=0)])
+        with self.assertRaisesRegex(ValueError, "supercov-edit-1"):
+            verify_coverage([plain, native, changed])
+        with self.assertRaisesRegex(ValueError, "llvm-cov-again-0-0"):
+            verify_coverage([plain, dict(native, **count_tests("Test run with 3 tests"))])
+        with self.assertRaisesRegex(ValueError, "no successful plain"):
+            verify_coverage([native, dict(plain, code=1)])
+        with self.assertRaisesRegex(ValueError, "llvm-cov-again-0-0 failed"):
+            verify_coverage([plain, dict(native, code=1)])
