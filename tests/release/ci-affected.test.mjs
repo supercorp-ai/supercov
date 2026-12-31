@@ -60,6 +60,22 @@ test('the changed files give their tests, and a removed file none', () => {
   );
 });
 
+test('only parts with Swift integration tests ask for the pinned compiler', async () => {
+  const { nextestFilter } = await import('../../scripts/ci-affected.mjs');
+  const listing = {
+    'rust-suites': {
+      'supercov::swift': { 'binary-name': 'swift', kind: 'test', cwd: '/repo/crates/supercov-cli', testcases: { package_build: {}, skip: { ignored: true } } },
+      'supercov-engine': { 'binary-name': 'supercov_engine', kind: 'lib', cwd: '/repo/crates/supercov-engine', testcases: { 'swift::tests::unit': {} } },
+    },
+  };
+  const selection = { names: ['swift::tests::unit', 'skip'], changed: [] };
+  assert.equal(nextestFilter(selection, listing, '/repo').swift, false);
+  const timing = new Map([['package_build', 500], ['swift::tests::unit', 500]]);
+  const parts = [1, 2].map((part) => nextestFilter(selection, listing, '/repo', { all: true, part, parts: 2, timing }));
+  assert.equal(parts.filter((p) => p.swift).length, 1);
+  for (const p of parts) assert.equal(p.swift, p.expression.includes('binary_id(supercov::swift)'));
+});
+
 test('tests are dealt into parts of about equal seconds, the same way in every job', async () => {
   const { deal, nextestFilter, partsFor } = await import('../../scripts/ci-affected.mjs');
   const items = [5, 1, 9, 3, 3, 7, 2].map((cost, index) => ({ key: `t${index}`, cost }));

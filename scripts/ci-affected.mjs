@@ -709,7 +709,7 @@ export function nextestFilter(selection, listing, root = repository, { part = 1,
       ? `binary_id(${binary})`
       : `(binary_id(${binary}) & (${names.sort().map((name) => `test(=${name})`).join(' | ')}))`);
   }
-  return { expression: terms.join(' | '), picked: mine.length, of: chosen.length };
+  return { expression: terms.join(' | '), picked: mine.length, of: chosen.length, swift: byBinary.has('supercov::swift') };
 }
 
 /** The tests of one slice of a partial Self Coverage run, dealt by seconds. */
@@ -790,7 +790,8 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
   } else if (command === 'nextest') {
     const all = rest.includes('--all');
     const [selectionPath, listingPath, part = '1', parts = '1'] = rest.filter((word) => word !== '--all');
-    const { expression, picked, of } = nextestFilter(JSON.parse(readFileSync(selectionPath, 'utf8')), JSON.parse(readFileSync(listingPath, 'utf8')), repository, { part: Number(part), parts: Number(parts), all });
+    const { expression, picked, of, swift } = nextestFilter(JSON.parse(readFileSync(selectionPath, 'utf8')), JSON.parse(readFileSync(listingPath, 'utf8')), repository, { part: Number(part), parts: Number(parts), all });
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `swift=${swift}\n`);
     const config = resolve(repository, '.config/nextest.toml');
     const out = process.env.NEXTEST_CONFIG_OUT ? resolve(process.env.NEXTEST_CONFIG_OUT) : config;
     if (out !== config) writeFileSync(out, readFileSync(config, 'utf8'));

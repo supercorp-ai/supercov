@@ -150,9 +150,18 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           name: affected-selection-ci
-      - run: |
+      - id: tests
+        run: |
           cargo nextest list --workspace --message-format json > "$RUNNER_TEMP/tests.json"
           CI_TEST_SECONDS="$PWD/test-seconds.tsv" node scripts/ci-affected.mjs nextest selection.json "$RUNNER_TEMP/tests.json" ${{ matrix.part }} "$PARTS" ${{ env.AFFECTED != 'true' && '--all' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
+      # The runner's Swift 6.4.4 crashes in swift-package during builds.
+      # Use the same toolchain as Self Coverage on parts running Swift.
+      - if: steps.tests.outputs.swift == 'true'
+        uses: ./.github/actions/swift-toolchain
+      - if: steps.tests.outputs.swift == 'true'
+        run: |
+          swift --version
+          echo "SUPERCOV_REQUIRE_SWIFT=1" >> "$GITHUB_ENV"
       # Formatting and clippy are the same on every Node: the lint job's.
       # A test that fails runs once more: one that then passes is flaky, and
       # is named (below, and on the tracking issue) rather than failing the
