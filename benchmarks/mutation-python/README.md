@@ -73,8 +73,10 @@ failure during import can count as a run without starting a test.
 The report lists each round's pairs of statuses and every edit with a
 disputed detection, a weak result contradicted by a detection, or a
 Supercov detection that changed between rounds. For each such edit, the
-benchmark applies the exact source change three times in the checkout
-without mutmut's configuration. Each time it runs the original pytest
+benchmark applies the exact source change in the checkout without mutmut's
+configuration. It runs each edit three times, or 24 times if Supercov's
+own detection varied between rounds. The sample size is fixed before
+running the edit. Each time it runs the original pytest
 suite, restores the file and reruns the unmodified suite. These checks are
 outside the timings. Each command has a fresh bytecode cache path.
 
@@ -83,7 +85,7 @@ argument in cachetools replaces a predictable eviction with a random one.
 The benchmark reports a variable result separately from verified agreement
 only when plain pytest both passes and fails, each failure names just the
 test Supercov reported, and no weak result rules out detection. See
-`variableTest` and the three observations per edit in `agreement.json`.
+`variableTest` and every observation for each edit in `agreement.json`.
 A variable result has `supportsSupercov` set to false.
 
 Missing or duplicate results, failed controls, an inconclusive replay

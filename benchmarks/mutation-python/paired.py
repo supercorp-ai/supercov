@@ -186,7 +186,10 @@ def replay(src, entries, reports, run):
         original = target.read_bytes()
         changed = edited(original.decode("utf-8"), row["edit"]).encode("utf-8")
         observations, failures = [], []
-        for attempt in range(3):
+        # Fix the sample size before seeing a single direct outcome. Three
+        # draws often miss one side of a randomized detection.
+        detections = {item["supercov"] in DETECTED for item in conflicts[key]}
+        for attempt in range(24 if len(detections) > 1 else 3):
             label = f"edit-{index}-{attempt}"
             try:
                 target.write_bytes(changed)

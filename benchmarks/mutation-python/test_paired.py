@@ -105,3 +105,27 @@ class Paired(unittest.TestCase):
         self.assertIsNone(variable_test([row], observations, [[test, "other"], [test]]))
         self.assertIsNone(variable_test([row], ["failed", "inconclusive", "failed"], names))
         self.assertIsNone(variable_test([row], ["passed"] * 3, []))
+
+    def test_varying_timed_detection_uses_a_fixed_larger_direct_sample(self):
+        rows = [dict(id="a", weak="unknown", supercov=status, killedBy=test)
+                for status, test in [("survived", None), ("killed", "test_choice")]]
+        reports = [{"disputed": [row]} for row in rows]
+        entry = dict(file="f.py", edit=dict(start=[1, 1], end=[1, 2], text="2"))
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp).resolve()
+            (src / "f.py").write_text("1")
+            def run(label):
+                if "control" in label or label == "edit-0-4":
+                    return "passed", ["1 passed"]
+                return "failed", ["test_choice"]
+            item, = replay(src, {"a": entry}, reports, run)
+            self.assertEqual(len(item["observations"]), 24)
+            self.assertEqual(item["observations"].count("passed"), 1)
+            self.assertFalse(item["supportsSupercov"])
+            self.assertEqual(item["variableTest"], "test_choice")
+            def always_fails(label):
+                return ("passed", ["1 passed"]) if "control" in label else ("failed", ["test_choice"])
+            item, = replay(src, {"a": entry}, reports, always_fails)
+            self.assertEqual(item["observations"], ["failed"] * 24)
+            self.assertFalse(item["supportsSupercov"])
+            self.assertIsNone(item["variableTest"])
