@@ -1761,9 +1761,10 @@ module Supercov
       left
     end
 
-    # `&.`: the receiver decides which alternative ran.
+    # `&.` skips the call only for nil itself. Asking the receiver
+    # would invoke a user-defined nil? or fail on a BasicObject.
     def n(key, value)
-      Supercov.hit(value.nil? ? key + 1 : key)
+      Supercov.hit(nil.equal?(value) ? key + 1 : key)
       value
     end
 
