@@ -1255,6 +1255,82 @@ final class CFreshTests: XCTestCase {
     contains_all(&last, &["StockTests/testLast", "the compiler refused it: "]);
 }
 
+/// Swift Testing can run tests together. One pass then need not expose
+/// the change. Nor is one failure on a later pass enough to convict it.
+#[test]
+fn a_swift_testing_group_that_passes_once_gets_another_turn() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-group-replay",
+        &[
+            (
+                "Package.swift",
+                r#"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(name: "Shop", targets: [.target(name: "Shop"), .testTarget(name: "ShopTests", dependencies: ["Shop"])])
+"#,
+            ),
+            ("Sources/checks/main.swift", ""),
+            (
+                "Sources/Shop/Price.swift",
+                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\n",
+            ),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import Foundation
+import Testing
+import XCTest
+import Shop
+
+func attempts(_ name: String) throws -> Int {
+    let path = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!).appendingPathComponent(name)
+    let text = (try? String(contentsOf: path, encoding: .utf8)) ?? ""
+    try (text + "x").write(to: path, atomically: true, encoding: .utf8)
+    return text.count + 1
+}
+
+// XCTest runs these in sequence. A passing pair needs no replay.
+final class SerialTests: XCTestCase {
+    func testOne() throws {
+        if !serial(3) { _ = try attempts("serial") }
+    }
+    func testTwo() { XCTAssertNotEqual(serial(3), serial(4)) }
+}
+
+@Test func reachesBoth() {
+    #expect(first(1) != first(2))
+    #expect(other(1) != other(2))
+}
+
+@Test func checksBoth() throws {
+    if !first(1) { let n = try attempts("first"); #expect(n == 1) }
+    if !other(2) { let n = try attempts("other"); #expect(n != 2) }
+}
+"#,
+            ),
+        ],
+    );
+    let tries = Project::empty("swift-group-tries");
+    let path = tries.root.display().to_string();
+    project
+        .supercov_with(&["mutants", "--", "swift", "test"], &[("TRIES", &path)])
+        .succeeds();
+    assert_eq!(
+        fared(&project),
+        [
+            "1 RelationalOperatorReplacement: killed",
+            "2 RelationalOperatorReplacement: survived",
+            "3 RelationalOperatorReplacement: survived"
+        ]
+    );
+    assert_eq!(std::fs::read(tries.root.join("serial")).unwrap(), b"x");
+    for name in ["first", "other"] {
+        assert!(std::fs::read(tries.root.join(name)).unwrap().len() >= 5);
+    }
+}
+
 /// A test that fails now and then notices nothing by it, and what it does
 /// notice has to come back every time. A pass that a step of its own fails, or
 /// whose command never gets to its tests, says so for every mutant.
