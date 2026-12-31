@@ -1345,6 +1345,15 @@ mod tests {
     }
 
     #[test]
+    fn a_process_gone_before_the_next_look_keeps_its_last_reading() {
+        let missing = i32::MAX as u32;
+        let mut load = Load::default();
+        load.busy.insert(missing, 1.5);
+        assert_eq!(load.take(), 0.0);
+        assert_eq!(load.finish(missing, &Said::Stopped), 1.5);
+    }
+
+    #[test]
     fn a_running_process_can_be_measured_between_replies() {
         let pid = std::process::id();
         let mut load = Load::default();
