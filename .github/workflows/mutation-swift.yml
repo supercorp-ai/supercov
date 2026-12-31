@@ -1,4 +1,4 @@
-name: Check Swift Collections statements including crashed processes
+name: Check Swift statements with separate guard and return markers
 on:
   workflow_dispatch:
 permissions:
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52849448834
+          run-id: 52885707344
           name: supercov
           path: tools
       - run: |
@@ -38,6 +38,7 @@ jobs:
             mkdir /tmp/sc-visited
             "$bin" -- swift test >"$result/test-$n.log" 2>&1 || { grep -m 8 'error:' "$result/test-$n.log"; exit 1; }
             "$bin" runs report --format lcov --output "$result/coverage-$n.lcov"
+            "$bin" runs latest line Sources/RopeModule/Rope/Basics/Rope+Builder.swift:148 --json > "$result/guard-$n.json"
             mv /tmp/sc-visited "/tmp/sc-visited-$n"
             ls "/tmp/sc-visited-$n" | sort -nu >"$result/visits-$n"
             for check in 67 68 69 70;do grep -qx "$check" "$result/visits-$n";done

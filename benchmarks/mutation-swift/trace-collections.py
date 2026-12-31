@@ -307,7 +307,13 @@ for key, (name, number) in enumerate(places):
         lines[index] = marker + "return " + line.strip()
     elif key == 10:
         lines[index] = line.replace("node.read { ", "node.read { " + marker + "return ")
-    elif key in (23, 24, 35, 40):
+    elif key == 40:
+        # Keep marker 40 on the return. The guard and the closure share its line.
+        for extra in (71, 72):
+            declarations[path].append(f'@usableFromInline internal let __scCheckBody{extra}: Void = {{ _ = Glibc.mkdir("/tmp/sc-visited/{extra}", 0o700) }}()')
+        assert line.strip() == "guard leaf.forEachWhile({ body($0, nil) }) else { return false }"
+        lines[index] = "_ = __scCheckBody71; guard leaf.forEachWhile({ _ = __scCheckBody72; return body($0, nil) }) else { " + marker + "return false }"
+    elif key in (23, 24, 35):
         assert "return false" in line
         lines[index] = line.replace("return false",marker + "return false")
     else:
