@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { answerPaths, fixtureScope } from './answer-paths.mjs';
 import { answerOrder } from './answer-order.mjs';
+import { readAnswers } from './canonical.mjs';
 import { answerChunks } from './write-answers.mjs';
 
 test('large answers keep every byte of the single-string representation', () => {
@@ -14,6 +15,30 @@ test('large answers keep every byte of the single-string representation', () => 
   const chunks = [...answerChunks(answers)];
   assert.ok(chunks.length > 2);
   assert.equal(chunks.join(''), JSON.stringify(answers, null, 1) + '\n');
+});
+
+test('the reader preserves nested records, escape sequences and numeric keys at chunk boundaries', () => {
+  const record = {
+    text: 'a newline\n"🧪"\u2028brackets [ } { ] and an escaped quote \\"',
+    id: 'python-phase:0123456789abcdef',
+    sub: { 'file"1': ['\\', 1, null, false, 0] },
+    hit: 'x'.repeat(70000),
+  };
+  const expected = { ...record, id: 'python-phase:ID' };
+  const answers = { empty: {}, evidence: { 'a.jsonl': [record, [], [record], true, null, '}', 0], other: {} } };
+  const chunks = [...answerChunks(answers)];
+  assert.ok(chunks.length > 2);
+  assert.deepEqual(readAnswers(Buffer.from(chunks.join(''))), {
+    empty: {}, evidence: { 'a.jsonl': [expected, [], [expected], true, null, '}', 0], other: {} },
+  });
+  const sparse = '{"a":{"b":{"10":[[2]],"2":{"z":4},"0":1,"__proto__":[3]}}}';
+  assert.deepEqual(readAnswers(Buffer.from(sparse)), JSON.parse(sparse));
+});
+
+test('bad syntax within or between records fails the comparison', () => {
+  for (const records of ['[{"id":}]', '[{} {}]', '[{}', '[[],]', '[{]]', '["unterminated]']) {
+    assert.throws(() => readAnswers(Buffer.from(`{"evidence":{"file":${records}}}`)), SyntaxError);
+  }
 });
 
 test('decision values, condition order, source positions and probe table indexes are significant', () => {

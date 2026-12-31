@@ -2,27 +2,46 @@
 // at random are named by what they stand for, and independent records sorted:
 //   node scripts/speed/canonical-answers.mjs a.json b.json
 // Exits 0 when equal; otherwise prints the first differences.
-import { canonical } from './canonical.mjs';
-import { writeFileSync } from 'node:fs';
+import { normalized } from './canonical.mjs';
+import { answerChunks } from './write-answers.mjs';
+import { writeFile } from 'node:fs/promises';
 
 const withoutEvidence = process.argv.includes('--without-evidence');
 const [a, b] = process.argv.slice(2).filter((argument) => !argument.startsWith('--'));
-const left = canonical(a, withoutEvidence);
-const right = canonical(b, withoutEvidence);
-if (left === right) {
-  console.log(`IDENTICAL (canonical): ${a} ${b}`);
-  process.exit(0);
+const left = normalized(a, withoutEvidence);
+const right = normalized(b, withoutEvidence);
+
+// A chunk can end between the name of a field and its value.
+function* lines(value) {
+  let tail = '';
+  for (const chunk of answerChunks(value)) {
+    const parts = chunk.split('\n');
+    parts[0] = tail + parts[0];
+    tail = parts.pop();
+    yield* parts;
+  }
+  if (tail) yield tail;
 }
-writeFileSync(`${a}.canonical`, left);
-writeFileSync(`${b}.canonical`, right);
-const l = left.split('\n');
-const r = right.split('\n');
-let shown = 0;
-for (let index = 0; index < Math.max(l.length, r.length) && shown < 40; index += 1) {
-  if (l[index] !== r[index]) {
-    console.log(`${index}: - ${l[index]}\n${index}: + ${r[index]}`);
-    shown += 1;
+
+const l = lines(left);
+const r = lines(right);
+let shown = 0, leftCount = 0, rightCount = 0;
+for (let index = 0; ; index++) {
+  const x = l.next();
+  const y = r.next();
+  if (x.done && y.done) break;
+  if (!x.done) leftCount++;
+  if (!y.done) rightCount++;
+  if (shown < 40 && x.value !== y.value) {
+    console.log(`${index}: - ${x.value}\n${index}: + ${y.value}`);
+    shown++;
   }
 }
-console.log(`DIFFER (canonical): ${l.length} vs ${r.length} lines`);
-process.exit(1);
+if (!shown) {
+  console.log(`IDENTICAL (canonical): ${a} ${b}`);
+} else {
+  await writeFile(`${a}.canonical`, answerChunks(left));
+  await writeFile(`${b}.canonical`, answerChunks(right));
+  console.log(`DIFFER (canonical): ${leftCount} vs ${rightCount} lines`);
+  process.exitCode = 1;
+}
