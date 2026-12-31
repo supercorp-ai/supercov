@@ -68,6 +68,15 @@ class Compare(unittest.TestCase):
         with self.assertRaises(ValueError):
             infection("repo", report)
 
+    def test_only_comparable_times_get_a_ratio_and_it_uses_unrounded_totals(self):
+        records = [dict(tool=tool, step=step, round=0, exit=0, seconds=seconds)
+                   for tool, seconds in (("supercov", 0.02), ("infection", 0.06))
+                   for step in ("coverage", "mutants")]
+        self.assertEqual(timings(records, "infection", 1)["infection"]["timesSupercov"], 3)
+        limited = timings(records, "infection", 1, compare_speed=False)
+        self.assertNotIn("timesSupercov", limited["infection"])
+        self.assertIn("rounds", limited["infection"])
+
     def test_bad_exit_or_partial_timing_fails(self):
         records = [dict(tool=tool, step=step, round=0, exit=0, seconds=2)
                    for tool in ("supercov", "infection") for step in ("coverage", "mutants")]

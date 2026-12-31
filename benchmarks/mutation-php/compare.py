@@ -16,7 +16,7 @@ def rows(path):
         return [json.loads(line) for line in stream]
 
 
-def timings(records, tool, rounds):
+def timings(records, tool, rounds, *, compare_speed=True):
     steps = {"supercov": ("coverage", "mutants")}
     if tool == "infection":
         steps["infection"] = steps["supercov"]
@@ -35,14 +35,16 @@ def timings(records, tool, rounds):
     if rounds < 1 or times.keys() != wanted:
         raise ValueError(f"missing timed steps: {wanted - times.keys()}")
     results = {}
+    medians = {}
     for name, names in steps.items():
         by_step = {step: [times[name, i, step] for i in range(rounds)] for step in names}
         totals = [sum(pair) for pair in zip(*by_step.values())]
-        results[name] = {"median": round(median(totals), 1), "rounds": [round(t, 1) for t in totals],
+        medians[name] = median(totals)
+        results[name] = {"median": round(medians[name], 1), "rounds": [round(t, 1) for t in totals],
                          **{step: round(median(ts), 1) for step, ts in by_step.items()}}
     for name, result in results.items():
-        if name != "supercov":
-            result["timesSupercov"] = round(result["median"] / results["supercov"]["median"], 1)
+        if compare_speed and name != "supercov":
+            result["timesSupercov"] = round(medians[name] / medians["supercov"], 1)
     return results
 
 
@@ -179,7 +181,10 @@ def pest(text, count):
 
 
 def compare(project, tool, out, rounds):
-    seconds = timings(rows(out / "times.jsonl"), tool, rounds)
+    # See docs/mutation.md. PHPUnit uses sebastian/diff itself and can
+    # already have the original class loaded before Infection replaces it.
+    limit = "PHPUnit can run the original sebastian/diff code under Infection." if project == "diff" else None
+    seconds = timings(rows(out / "times.jsonl"), tool, rounds, compare_speed=limit is None)
     edits = indexed(rows(out / "edits.jsonl"))
     count = tests(log(out / "plain.log"))
     samples = defaultdict(list)
@@ -213,7 +218,8 @@ def compare(project, tool, out, rounds):
                     raise ValueError("Pest mutant count changed between runs")
                 pest_total = total
         reports.append(result)
-    return {"project": project, "seconds": seconds, "tests": count, "rounds": reports,
+    return {"project": project, **({"comparisonLimit": limit} if limit else {}),
+            "seconds": seconds, "tests": count, "rounds": reports,
             "changed": {name: changed(trials) for name, trials in samples.items()}}
 
 

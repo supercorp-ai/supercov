@@ -144,3 +144,7 @@ on both sides counts toward agreement. Timeouts, errors, changes without
 coverage and duplicate programs have their own counts. The summary lists
 every disagreement and every verdict that varies across rounds. Pest only
 reports totals. Its results cannot be matched edit by edit.
+
+The summary keeps the raw times for sebastian/diff and omits the speed
+ratio. PHPUnit can load its own copy of this package before Infection
+applies a change, so a passing test may have run the original code.
