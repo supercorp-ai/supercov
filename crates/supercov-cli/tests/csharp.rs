@@ -377,8 +377,8 @@ fn a_csharp_run_s_mutants_are_tried() {
         ),
         (
             "28:84-28:93:StringLiteral:empty",
-            "survived",
-            "no test evaluates it",
+            "no-coverage",
+            "fallback-not-run",
         ),
     ] {
         let found = judged.get(id);
