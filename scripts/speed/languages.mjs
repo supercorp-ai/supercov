@@ -8,7 +8,7 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
-import { failedCommands, goResults, junitCounts, median, score } from './coverage-score.mjs';
+import { failedCommands, goResults, goSaved, goTopLevel, junitCounts, median, score } from './coverage-score.mjs';
 import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -757,7 +757,7 @@ function shell(cwd, command, label, mayFail = false) {
   });
   const seconds = Number(process.hrtime.bigint() - started) / 1e9;
   writeFileSync(join(output, 'logs', `${label}.log`), `$ ${command}\nexit ${result.status}\n${result.stdout}${result.stderr}`);
-  const run = { seconds, status: result.status, text: result.stdout + result.stderr };
+  const run = { seconds, status: result.status, stdout: result.stdout, text: result.stdout + result.stderr };
   if (!mayFail) checkExit(run, label);
   return run;
 }
@@ -909,6 +909,8 @@ function timed(directory, command, kind, round, variant) {
   return run;
 }
 
+const verifyGo = process.env.SPEED_SCORE && name.startsWith('go-');
+const savedGo = new Map();
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const before = configured(kind, plainDir, project.configure);
@@ -938,6 +940,15 @@ function measure(variant, round, kind) {
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
   // And what each test ran, which the workflow compares across binaries.
   shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
+  if (verifyGo) {
+    // Read each run before the next cold checkout discards it. Keep this
+    // query outside both the measured command and the first query.
+    const label = `${kind}-${round}-${variant}-outcomes`;
+    const { stdout } = shell(dir, `${binary.path} runs ${run} test '' --limit 0 --json`, label);
+    const { data } = JSON.parse(stdout);
+    assert.equal(data.run, run);
+    savedGo.set(label, goSaved(data.tests));
+  }
   record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery, checkout: basename(rootOf(variant)) });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
     // Two of each binary: what differs between them is the suite's own
@@ -986,14 +997,20 @@ if (project.edit) {
 }
 
 let goTestCount;
-if (process.env.SPEED_SCORE && name.startsWith('go-')) {
+let goSavedTestCount;
+if (verifyGo) {
   const outcomes = (directory, command, label) => {
     const { text } = shell(directory, command.replace('go test', 'go test -json'), `verify-${label}`);
     return goResults(text);
   };
   const expected = outcomes(plainDir, project.test, 'plain');
   goTestCount = expected.length;
-  assert.ok(expected.length, 'go test -json reported no test results');
+  const modulePath = shell(plainDir, 'go list -m', 'verify-module').stdout.trim();
+  const top = goTopLevel(expected, modulePath);
+  goSavedTestCount = top.length;
+  assert.ok(top.length, 'go test -json reported no top-level results');
+  assert.equal(savedGo.size, binaries.length * (firstRounds + 1 + rounds + (project.edit ? rounds : 0)));
+  for (const [label, saved] of savedGo) assert.deepEqual(saved, top, `${label} differ from plain Go`);
   assert.deepEqual(outcomes(native, project.native, 'native'), expected, 'native Go tests differ from plain');
   for (const { label, path, args } of binaries) {
     assert.deepEqual(outcomes(dirs[label], `${path} ${args} -- ${project.test}`, label), expected, `${label} Go tests differ from plain`);
@@ -1108,7 +1125,7 @@ if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMM
 if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
-  if (goTestCount) row.goTestCount = goTestCount;
+  if (goTestCount) Object.assign(row, { goTestCount, goSavedTestCount });
   if (!row.reason && labels.includes('before')) {
     const single = rounds === 1 || process.env.SPEED_FULL_ANSWERS === '1';
     const comparison = compareSamples(join(output, 'answers'), single);

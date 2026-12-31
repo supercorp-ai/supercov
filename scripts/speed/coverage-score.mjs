@@ -109,6 +109,21 @@ export function goResults(text) {
   return results.sort();
 }
 
+// The Go recorder keeps a top-level test and its subtests together.
+// Distinguish same-named tests across packages. The background record
+// holds unattributed probes and has no corresponding go test event.
+export function goTopLevel(results, modulePath) {
+  return results.filter(([, name]) => !name.includes('/')).map(([pkg, name, action]) => {
+    const directory = pkg === modulePath ? '.' : pkg.slice(modulePath.length + 1);
+    if (pkg !== modulePath && !pkg.startsWith(modulePath + '/')) throw new Error(`unexpected Go package ${pkg}`);
+    return [`${directory}::${name}`, name, { pass: 'passed', fail: 'failed', skip: 'skipped' }[action]];
+  }).sort();
+}
+
+export function goSaved(tests) {
+  return tests.filter(({ id }) => id !== 'go::background').map(({ id, name, outcome }) => [id, name, outcome]).sort();
+}
+
 export const kinds = ['cold', 'warm', 'edited'];
 export const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
