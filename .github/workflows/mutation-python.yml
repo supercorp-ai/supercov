@@ -1,273 +1,51 @@
-name: Python mutation
-
-# Supercov's Python mutants measured against mutmut 3.8.1 on six public
-# projects (benchmarks/mutation-python/README.md): each tool's verdicts and
-# time on the same runners, mutmut's full kill matrix as the ground truth,
-# the cost of a measured run and of its value probes, and the same passes
-# under other interpreters and launchers, which must agree with 3.12's.
-
+name: Check a named pytest failure in the presence of fixture errors
 on:
-  push:
-    branches: [release/mutation-python]
-    paths:
-      - .github/workflows/mutation-python.yml
-      - benchmarks/mutation-python/**
   workflow_dispatch:
-    inputs:
-      projects:
-        description: "Space-separated projects to run (empty: all six)"
-        type: string
-        default: ""
-      timing:
-        description: "Time both tools in turns, compare verdicts and replay disputed edits"
-        type: boolean
-        default: false
-
 permissions:
   contents: read
-
-concurrency:
-  group: mutation-python-${{ github.ref }}
-  cancel-in-progress: true
-
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
-env:
-  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  actions: read
 jobs:
-  # Each job's matrix, kept to the projects asked for.
-  plan:
+  replay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      supercov: ${{ steps.plan.outputs.supercov }}
-      projects: ${{ steps.plan.outputs.projects }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      variants: ${{ steps.plan.outputs.variants }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [archived]
     steps:
       - uses: actions/checkout@v6
-      - run: python3 -m unittest discover -s benchmarks/mutation-python
-      - id: plan
-        env:
-          PROJECTS: ${{ inputs.projects }}
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: supercov
+          path: ${{ runner.temp }}/bin
+          run-id: 52994910502
+          github-token: ${{ github.token }}
+      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
+      - if: matrix.mode == 'archived'
+        uses: actions/download-artifact@v4
+        with:
+          name: paired-humanize
+          path: archive
+          run-id: 52994910502
+          github-token: ${{ github.token }}
+      - if: matrix.mode == 'archived'
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
-          everything = ["python-slugify", "cachetools", "parse", "humanize", "markupsafe", "semver"]
-          asked = os.environ.get("PROJECTS", "").split() or everything
-          projects = [project for project in everything if project in asked]
-          # mutmut's kill matrix in shards of under ten minutes each.
-          shards = {"python-slugify": 4, "cachetools": 8, "parse": 1, "humanize": 10, "markupsafe": 1, "semver": 4}
-          supercov = [{"project": p, "runner": "pytest", "values": v} for p in projects for v in ("", "values")]
-          if "cachetools" in projects:
-              supercov += [{"project": "cachetools", "runner": "unittest", "values": v} for v in ("", "values")]
-          matrix = [{"project": p, "shard": f"{k}/{shards[p]}"} for p in projects for k in range(1, shards[p] + 1)]
-          # Other interpreters and launchers, on a C extension and a suite of
-          # parametrized tests and doctests.
-          variants = [
-              {"project": p, "variant": name, "python": python, "installer": installer, "launcher": launcher}
-              for p in projects if p in ("markupsafe", "semver")
-              for name, python, installer, launcher in (
-                  ("py3.10", "3.10", "uv", ""),
-                  ("py3.13", "3.13", "uv", ""),
-                  ("pip-script", "3.12", "pip", "script"),
-                  ("uv-run", "3.12", "uv", "uv"),
-                  ("poetry-run", "3.12", "uv", "poetry"),
-              )
-          ]
-          for name, value in (("projects", projects), ("supercov", supercov), ("matrix", matrix), ("variants", variants or [{"project": "none"}])):
-              print(f"{name}={json.dumps({'include': value} if name != 'projects' else value)}")
-          PY
-
-  build:
-    runs-on: ubuntu-24.04
-    # A branch's first release build has no cache of its own to start from.
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: mutation-python
-      - run: cargo build --release -p supercov
+          set -eu
+          cp -R archive out
+          mkdir archived-logs
+          mv out/*.log out/agreement.json archived-logs/
+          dir="$RUNNER_TEMP/project"
+          benchmarks/mutation-python/setup.sh humanize "$dir"
+          PATH="$dir/.venv/bin:$PATH" python benchmarks/mutation-python/paired.py out 5 "$dir/src"
+          cmp archive/times.jsonl out/times.jsonl
+      - if: matrix.mode == 'fresh'
+        run: benchmarks/mutation-python/paired.sh humanize "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/bin/supercov" out 5
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: supercov
-          path: target/release/supercov
-          retention-days: 3
-
-  paired:
-    if: ${{ inputs.timing }}
-    needs: [plan, build]
-    name: In turns ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        project: ${{ fromJSON(needs.plan.outputs.projects) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/download-artifact@v4
-        with:
-          name: supercov
-          path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
-      - run: benchmarks/mutation-python/paired.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/bin/supercov" out 5
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: paired-${{ matrix.project }}
+          name: humanize-${{ matrix.mode }}
           path: out
-
-  supercov:
-    if: ${{ !inputs.timing }}
-    needs: [plan, build]
-    name: Supercov ${{ matrix.project }} ${{ matrix.runner }} ${{ matrix.values }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.supercov) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/download-artifact@v4
-        with:
-          name: supercov
-          path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
-      - run: benchmarks/mutation-python/setup.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus"
-      - run: benchmarks/mutation-python/run-supercov.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus" ${{ matrix.runner }} "$RUNNER_TEMP/bin/supercov" out ${{ matrix.values }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: supercov-${{ matrix.project }}-${{ matrix.runner }}${{ matrix.values && '-values' || '' }}
-          path: out
-
-  overhead:
-    if: ${{ !inputs.timing }}
-    needs: [plan, build]
-    name: Overhead ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        project: ${{ fromJSON(needs.plan.outputs.projects) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/download-artifact@v4
-        with:
-          name: supercov
-          path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
-      - run: benchmarks/mutation-python/setup.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus"
-      - run: |
-          mkdir -p out
-          benchmarks/mutation-python/overhead.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus" "$RUNNER_TEMP/bin/supercov" | tee out/overhead.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: overhead-${{ matrix.project }}
-          path: out
-
-  mutmut:
-    if: ${{ !inputs.timing }}
-    needs: plan
-    name: mutmut ${{ matrix.project }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        project: ${{ fromJSON(needs.plan.outputs.projects) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: benchmarks/mutation-python/setup.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus"
-      - run: benchmarks/mutation-python/run-mutmut.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus" out
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: mutmut-${{ matrix.project }}
-          path: out
-
-  matrix:
-    if: ${{ !inputs.timing }}
-    needs: plan
-    name: Kill matrix ${{ matrix.project }} ${{ matrix.shard }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - run: benchmarks/mutation-python/setup.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus"
-      - run: |
-          corpus="$RUNNER_TEMP/corpus"
-          benchmarks/mutation-python/mutmut-config.sh ${{ matrix.project }} "$corpus/src"
-          "$corpus/.venv/bin/python" benchmarks/mutation-python/generate.py "$corpus/src"
-          mkdir -p out
-          "$corpus/.venv/bin/python" benchmarks/mutation-python/kill_matrix.py "$corpus" --jobs "$(nproc)" --max-seconds 450 --baseline-runs 2 --shard ${{ matrix.shard }} --out "$PWD/out/kill-matrix.jsonl"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: matrix-${{ matrix.project }}-${{ strategy.job-index }}
-          path: out
-
-  variants:
-    needs: [plan, build]
-    if: ${{ !inputs.timing && fromJSON(needs.plan.outputs.variants).include[0].project != 'none' }}
-    name: Supercov ${{ matrix.project }} ${{ matrix.variant }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.variants) }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - if: matrix.launcher == 'poetry'
-        run: uv tool install -q "poetry==2.2.1"
-      - uses: actions/download-artifact@v4
-        with:
-          name: supercov
-          path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov"
-      - run: benchmarks/mutation-python/setup.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus"
-        env:
-          PYTHON_VERSION: ${{ matrix.python }}
-          INSTALLER: ${{ matrix.installer }}
-      - run: benchmarks/mutation-python/run-supercov.sh ${{ matrix.project }} "$RUNNER_TEMP/corpus" pytest "$RUNNER_TEMP/bin/supercov" out
-        env:
-          LAUNCHER: ${{ matrix.launcher }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: supercov-${{ matrix.project }}-pytest-${{ matrix.variant }}
-          path: out
-
-  compare:
-    needs: [supercov, overhead, mutmut, matrix, variants]
-    if: ${{ !cancelled() && !inputs.timing }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/download-artifact@v4
-        with:
-          path: results
-      - run: benchmarks/mutation-python/compare-all.sh results "$RUNNER_TEMP/corpus" summary | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: summary
-          path: summary
+          retention-days: 5
