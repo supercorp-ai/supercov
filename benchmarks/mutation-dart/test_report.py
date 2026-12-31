@@ -3,8 +3,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from report import compare, read_stage, report
+from report import check_baseline, check_edit, compare, measured_tests, read_stage, report
 
+BASELINE = dict(testFiles=["test/request_test.dart"], failures=[], excludedTestFiles={})
+LOG = "[supercov] Dart coverage: 12 test(s) across 3 source file(s)\n"
 FILE = "lib/src/request.dart"
 REFERENCE = dict(file=FILE, line=63, column=35, original="_onHijack != null",
                  operator="equality", description="!= → ==", status="killed")
@@ -13,6 +15,31 @@ CANDIDATE = dict(file=FILE, span={"start": [63, 25], "end": [63, 42]}, mutator="
 
 
 class ReportTest(unittest.TestCase):
+    def test_rejects_an_incomplete_baseline_even_when_mutant_exits_successfully(self):
+        check_baseline({"baseline": BASELINE})
+        for row in [{}, dict(baseline={}), dict(baseline=dict(BASELINE, testFiles=[])),
+                    dict(baseline=dict(BASELINE, failures=[dict(preExisting=True)])),
+                    dict(baseline=dict(BASELINE, excludedTestFiles={"test/a.dart": "failed"}))]:
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "baseline"):
+                check_baseline(row)
+
+    def test_only_one_completed_measurement_counts(self):
+        self.assertEqual(measured_tests("start\n" + LOG), 12)
+        for log in ["", LOG.replace("12", "0"), LOG * 2]:
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "test count"):
+                measured_tests(log)
+
+    def test_comment_edit_repeats_each_tools_own_mutations(self):
+        change = dict(REFERENCE, key="op1")
+        edit = dict(mutant=[change], supercov=[CANDIDATE], tests=12)
+        clean = dict(edit, mutant=[dict(change, key="other", file="other.dart"), change])
+        check_edit(clean, edit, FILE)
+        for changed in [dict(tests=11), dict(mutant=[dict(change, key="op2")]),
+                        dict(mutant=[change, change]), dict(mutant=[REFERENCE]),
+                        dict(supercov=[dict(CANDIDATE, id="other")]), dict(supercov=[])]:
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                check_edit(clean, dict(edit, **changed), FILE)
+
     def test_operator_inside_the_expression(self):
         for status, verdict in [("killed", "agree"), ("survived", "different"), ("invalid", "undecided")]:
             result = compare([dict(REFERENCE, status=status)], [CANDIDATE])
@@ -41,19 +68,40 @@ class ReportTest(unittest.TestCase):
             out = Path(folder)
             times = [dict(stage="edit", tool=tool, file=FILE, seconds=2) for tool in ("supercov", "mutant")]
             (out / "edit-mutant").mkdir()
-            (out / "edit-mutant" / "report.json").write_text(json.dumps(dict(summary=dict(total=1), mutants=[REFERENCE])))
+            (out / "edit-mutant" / "report.json").write_text(json.dumps(
+                dict(baseline=BASELINE, summary=dict(total=1), mutants=[REFERENCE])))
+            (out / "edit-supercov.log").write_text(LOG)
             (out / "edit-supercov.jsonl").write_text(json.dumps(CANDIDATE) + "\n" + json.dumps(dict(file="other", strong=None)))
             for count in (1, 2):
                 summary = dict(mutants=count, commandExitCode=1, error=0, notRun={})
                 (out / "edit-supercov.stdout").write_text(json.dumps(dict(summary=summary)))
                 if count == 1:
-                    line = read_stage(out, "edit", times)
+                    line, _ = read_stage(out, "edit", times)
                     self.assertIn("1.00×", line)
                     # A kill and timeout both detect a change but are not identical.
                     self.assertIn("| 1 | 1 | 0 | 1 | 0 | 0 | 0 / 0 |", line)
                 else:
                     with self.assertRaises(ValueError):
                         read_stage(out, "edit", times)
+
+    def test_matching_verdicts_cannot_hide_a_dropped_baseline_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            times = [dict(stage="clean", tool=tool, file=None, seconds=2) for tool in ("supercov", "mutant")]
+            (out / "clean-supercov.log").write_text(LOG)
+            (out / "clean-supercov.stdout").write_text(json.dumps(dict(summary=dict(mutants=1, error=0, notRun={}))))
+            (out / "clean-supercov.jsonl").write_text(json.dumps(dict(CANDIDATE, strong=dict(status="killed"))))
+            (out / "clean-mutant").mkdir()
+            path = out / "clean-mutant/report.json"
+            baseline = dict(BASELINE, excludedTestFiles={"test/event.dart": "fails on baseline"})
+            path.write_text(json.dumps(dict(baseline=baseline, summary=dict(total=1), mutants=[REFERENCE])))
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                read_stage(out, "clean", times)
+            for status in ("pending", "skipped"):
+                path.write_text(json.dumps(dict(baseline=BASELINE, summary=dict(total=1),
+                                                mutants=[dict(REFERENCE, status=status)])))
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    read_stage(out, "clean", times)
 
     def test_failed_or_missing_timing_cannot_be_ranked(self):
         with tempfile.TemporaryDirectory() as folder:

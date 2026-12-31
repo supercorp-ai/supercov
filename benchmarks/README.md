@@ -115,6 +115,12 @@ gh workflow run mutation-cpp.yml --ref main -f project=cJSON
 gh workflow run mutation-swift.yml --ref main -f shared=true
 ```
 
+On Dart and Flutter, the report rejects timings when mutant's baseline
+has failing tests or excluded test files. The edit appends a comment to
+one file. Supercov must report the same nonzero test count in both runs,
+and each tool must repeat its own set of changes in that file. The report
+compares verdicts only for changes with a unique match in both directions.
+
 On Swift the default run measures each tool's full set of changes in the
 chosen files. Use `shared=true` to time the changes both tools can make.
 The benchmark first collects both reports outside the timed rounds. It
