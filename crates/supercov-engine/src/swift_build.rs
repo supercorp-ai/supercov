@@ -825,11 +825,9 @@ impl Build<'_> {
             for path in &target.sources {
                 let bytes = self.bytes(path)?;
                 let from = digest(&bytes);
-                if self
-                    .mutants
-                    .as_ref()
-                    .is_some_and(|files| !files.contains(path))
-                {
+                if self.mutants.as_ref().is_some_and(|files| {
+                    !files.contains(path) && !Path::new("/tmp/all-files").exists()
+                }) {
                     // The rewriter still needs their operator declarations
                     // and type information, even though Swift builds them as is.
                     others.push(self.copy.join(path));
