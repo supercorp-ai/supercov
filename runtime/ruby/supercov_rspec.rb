@@ -110,21 +110,43 @@ module Supercov
 
     def self.finish(example)
       state = @state.delete(example)
-      return unless state
+      result = example.execution_result
+      phases = if state
+        ran_phases(state, result)
+      elsif ::RSpec.configuration.dry_run?
+        return
+      elsif result.status == :pending
+        # A declaration without a body, xit or a skipped context goes
+        # straight to finish. No setup or teardown ran for this example.
+        [["call", "skipped", false]]
+      elsif result.status == :failed
+        # A failing before(:context) blocks every example in the group.
+        [["setup", "failed", false]]
+      else
+        return
+      end
 
       identity = identity(example)
-      status = example.execution_result.status
+      title = example.full_description rescue nil
+      @runtime.outcome(identity[:worker], identity[:test], identity[:retry], phases, RUNNER, source_file(example), tags(example), title)
+      @runtime.switch(nil) if state
+    end
+
+    def self.ran_phases(state, result)
+      # A pending example that fails keeps its exception separately.
+      # If the assertion succeeds, RSpec raises to flag the unexpected pass.
+      fixed = result.pending_fixed? && result.exception.is_a?(::RSpec::Core::Pending::PendingExampleFixedError)
+      xfail = fixed || (result.status == :pending && !result.pending_exception.nil?)
       call_outcome =
-        case status
+        case result.status
         when :passed then "passed"
         when :pending then "skipped"
         else "failed"
         end
-      xfail = example.execution_result.pending_fixed? || (status == :pending && !example.execution_result.exception.nil?)
-      tags = tags(example)
-      title = example.full_description rescue nil
-      phases = %w[setup call teardown].map do |phase|
-        outcome = if state[:failed][phase]
+      %w[setup call teardown].map do |phase|
+        outcome = if fixed && phase == "call"
+          "passed"
+        elsif state[:failed][phase]
           "failed"
         elsif phase == "call"
           call_outcome
@@ -133,8 +155,6 @@ module Supercov
         end
         [phase, outcome, xfail]
       end
-      @runtime.outcome(identity[:worker], identity[:test], identity[:retry], phases, RUNNER, source_file(example), tags, title)
-      @runtime.switch(nil)
     end
   end
 end

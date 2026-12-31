@@ -148,6 +148,8 @@ const files = {
     steps
   end
 
+  def self.answer(receiver) = receiver&.answer
+
   def self.upcased(list) = list&.map { |item| item.upcase }
 end
 `,
@@ -546,6 +548,19 @@ class ZooTest < Minitest::Test
     assert_raises(NoMethodError) { Edges.begin_splat(nil) }
     assert_equal [], Edges.begin_splat([1], [])
     assert_raises(TypeError) { Edges.begin_next([nil]) }
+  end
+
+  def test_safe_navigation
+    receiver = Object.new
+    reads = 0
+    receiver.define_singleton_method(:nil?) { reads += 1; true }
+    def receiver.answer = 42
+    assert_equal 42, Flow.answer(receiver)
+    assert_equal 0, reads
+    assert_nil Flow.answer(nil)
+    bare = BasicObject.new
+    def bare.answer = 43
+    assert_equal 43, Flow.answer(bare)
   end
 
   def test_more

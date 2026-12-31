@@ -165,7 +165,7 @@ try {
   const rspec = supercov(['--', 'rspec'], environment);
   assert.equal(rspec.status, 0, `${rspec.stdout}\n${rspec.stderr}`);
   assert.match(rspec.stdout, /\[coverage\] evidence:/);
-  assert.match(rspec.stderr, /12 test\(s\) across 1 source file\(s\)/);
+  assert.match(rspec.stderr, /13 test\(s\) across 1 source file\(s\)/);
   assert.match(rspec.stderr, /interpreter process\(es\) on Ruby (3\.[3-9]|[4-9])/);
   assertTotals(query(['runs', 'latest'], environment));
   // A run that cannot be moved into the store is said, and none is published.
@@ -173,6 +173,48 @@ try {
   assert.notEqual(unpublished.status, 0, unpublished.stderr);
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, unpublished.stderr);
   assert.doesNotMatch(unpublished.stderr, /panicked/u, unpublished.stderr);
+
+  // RSpec can finish an example without entering its per-example hooks.
+  const cases = resolve(temporary, 'outcomes');
+  mkdirSync(resolve(cases, 'lib'), { recursive: true });
+  writeFileSync(resolve(cases, 'lib/answer.rb'), 'def answer\n  42\nend\n');
+  writeFileSync(resolve(cases, 'outcomes_spec.rb'), `
+require_relative 'lib/answer'
+RSpec.describe 'outcomes' do
+  it 'no body'
+  xit('disabled') { answer }
+  it('metadata', skip: 'later') { answer }
+  it('runtime') { skip 'later' }
+  it('expected failure') { pending 'later'; expect(answer).to eq(1) }
+  it('unexpected success') { pending 'later'; expect(answer).to eq(42) }
+  context 'disabled' do
+    before(:context) { skip 'later' }
+    it('never runs') { answer }
+  end
+  context 'blocked' do
+    before(:context) { raise 'setup failed' }
+    it('never runs') { answer }
+  end
+end
+`);
+  const outcomes = supercov(['--', 'rspec', 'outcomes_spec.rb', '--order', 'defined'], environment, cases);
+  assert.equal(outcomes.status, 1, outcomes.stderr);
+  assert.match(outcomes.stdout, /8 examples, 2 failures, 6 pending/);
+  const example = id => query(['runs', 'latest', 'test', `outcomes_spec.rb[1:${id}]`], environment, cases).tests[0];
+  for (const id of [1, 2, 3, '7:1']) {
+    const skipped = example(id);
+    assert.equal(skipped.outcome, 'skipped');
+    assert.deepEqual(skipped.phases.map(phase => phase.kind), ['test']);
+    assert.deepEqual(skipped.hits, []);
+  }
+  assert.equal(example(4).outcome, 'skipped');
+  assert.deepEqual(example(5).attempts, [{ retry: 0, status: 'failed', expectedStatus: 'failed' }]);
+  assert.deepEqual(example(6).attempts, [{ retry: 0, status: 'passed', expectedStatus: 'failed' }]);
+  const blocked = example('8:1');
+  assert.equal(blocked.outcome, 'failed');
+  assert.deepEqual(blocked.phases.map(phase => phase.kind), ['setup']);
+  const dryRun = supercov(['--', 'rspec', 'outcomes_spec.rb', '--dry-run'], environment, cases);
+  assert.match(dryRun.stderr, /the Ruby run produced no test outcomes/);
 
   // A Ruby script with no test runner is the command's choice, not a
   // Supercov bug: the run says which runners it measures, and keeps no
@@ -276,7 +318,7 @@ end
     // a compile failure takes.
     const skipped = supercov(['--', 'rspec'], { ...environment, SUPERCOV_RUBY_SKIP_PROBES: 'lib/shapes.rb' });
     assert.equal(skipped.status, 0, `${skipped.stdout}\n${skipped.stderr}`);
-    assert.match(skipped.stderr, /12 test\(s\) across 1 source file\(s\)/, 'the suite still runs unmodified');
+    assert.match(skipped.stderr, /13 test\(s\) across 1 source file\(s\)/, 'the suite still runs unmodified');
     const stdlibOnly = query(['runs', 'latest'], environment);
     // Without probes Ruby's own line events decide, and 3.3 has none for one
     // of these lines (declared unmeasured, so it leaves the total).
@@ -724,6 +766,79 @@ end
       `what only a Ractor ran must be declared unrecorded: ${JSON.stringify(ractorSummary.measurement)}`,
     );
   }
+
+  // Probing a call or comparison must leave dispatch to the receiver,
+  // even when it has none of Object's usual methods or redefines them.
+  const values = resolve(temporary, 'values');
+  mkdirSync(resolve(values, 'lib'), { recursive: true });
+  mkdirSync(resolve(values, 'test'), { recursive: true });
+  writeFileSync(resolve(values, 'lib/label.rb'), `class Label
+  def tidy(s)
+    s.strip
+  end
+
+  def small?(n)
+    n < 10
+  end
+end
+`);
+  writeFileSync(resolve(values, 'test/label_test.rb'), `require "minitest/autorun"
+require "label"
+
+class Bare < BasicObject
+  def strip = :tidy
+  def <(n) = n == 10
+end
+
+class Proxy
+  def class = raise("unexpected class lookup")
+  def public_send(...) = raise("unexpected dispatch")
+  def strip = :tidy
+  def <(n) = n == 10
+end
+
+class LabelTest < Minitest::Test
+  def test_bare
+    assert_equal :tidy, Label.new.tidy(Bare.new)
+    assert Label.new.small?(Bare.new)
+  end
+
+  def test_proxy
+    assert_equal :tidy, Label.new.tidy(Proxy.new)
+    assert Label.new.small?(Proxy.new)
+  end
+
+  def test_string_with_its_own_methods
+    text = String.new(" x ")
+    def text.class = raise("unexpected class lookup")
+    def text.public_send(...) = raise("unexpected dispatch")
+    assert_equal "x", Label.new.tidy(text)
+  end
+
+  def test_private_dispatch
+    text = String.new(" x ")
+    class << text
+      private
+      def public_send(...) = raise("unexpected dispatch")
+    end
+    assert_equal "x", Label.new.tidy(text)
+  end
+
+  def test_integer
+    assert Label.new.small?(3)
+  end
+end
+`);
+  const measured = supercov(
+    ['--', 'ruby', '-Ilib', 'test/label_test.rb'],
+    { ...environment, SUPERCOV_MUTANTS: '1' },
+    values,
+  );
+  assert.equal(measured.status, 0, `${measured.stdout}\n${measured.stderr}`);
+  const { mutants } = query(['runs', 'latest', 'mutants', '--limit', '0'], environment, values);
+  const infection = (id) => mutants.find((row) => row.id === id)?.weak.infection;
+  assert.equal(infection('lib/label.rb:3:5-3:12:Send:s.lstrip'), 'unknown');
+  assert.equal(infection('lib/label.rb:7:5-7:11:Send:n == 10'), 'infected');
 
   const signalled = windows
     ? 'a killed child declares what it took with it (Windows has no SIGTERM to keep coverage through)'
