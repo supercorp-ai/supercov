@@ -10,26 +10,13 @@ corpus=$2
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
-repository=$(cd "$here/../.." && pwd)
-
-roots() {
-  case "$1" in
-    python-slugify) echo "slugify slugify ." ;;
-    cachetools) echo "src/cachetools src/cachetools src" ;;
-    parse) echo "parse parse ." ;;
-    humanize) echo "src/humanize src/humanize src" ;;
-    markupsafe) echo "src/markupsafe src/markupsafe src" ;;
-    semver) echo "src/semver src/semver src" ;;
-  esac
-}
 
 echo "| Project | Pass | Mutants | Both detect | Both leave | Matrix detects, Supercov not | Supercov detects, matrix not | Errors | Weak not-infected or not-reached the matrix detects |"
 echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
 for project in python-slugify cachetools parse humanize markupsafe semver; do
   dir="$corpus/$project"
   "$here/setup.sh" "$project" "$dir" > /dev/null
-  read -r sources _ module_root <<< "$(roots "$project")"
-  (cd "$dir/src" && find "$sources" -name '*.py' | sort | xargs "$dir/.venv/bin/python" "$repository/scripts/mutmut-parity.py" --root . --module-root "$module_root") > "$out/ids-$project.jsonl"
+  "$here/ids.sh" "$project" "$dir" > "$out/ids-$project.jsonl" || exit 1
   cat "$results"/matrix-"$project"-*/kill-matrix.jsonl > "$out/matrix-$project.jsonl" 2> /dev/null
   for pass in "$results"/supercov-"$project"-*; do
     name=$(basename "$pass")
