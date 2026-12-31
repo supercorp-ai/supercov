@@ -897,7 +897,7 @@ impl Project<'_> {
         pass: &Pass,
         number: usize,
         place: &mut Option<Running>,
-        load: &Load,
+        load: &Mutex<Load>,
     ) -> Option<(Found, u64)> {
         let mutant = &pass.plan.mutants[number - 1];
         let choice = &self.choices[number];
@@ -936,7 +936,10 @@ impl Project<'_> {
                 "do": "run", "mutant": number, "cases": order, "cuts": cuts,
                 "turns": turns.saturating_add(1_000_000), "known": known, "fresh": fresh, "single": is_alone, "brief": running.is_used,
             });
+            let pid = running.worker.pid();
+            held(load).busy.insert(pid, running.processor);
             let said = running.worker.ask(&work, limit, &|| pass.stopped());
+            running.processor = held(load).finish(pid, &said);
             let answer = match said {
                 Said::Stopped => return None,
                 Said::Answer(answer) => answer,
@@ -959,8 +962,6 @@ impl Project<'_> {
                     return Some((Found::Killed(None, Some(why)), 1));
                 }
             };
-            load.add(answer.processor - running.processor);
-            running.processor = answer.processor;
             // Service discovery can see types from other copies of the
             // application in this process. Even a repeat with a new copy
             // can then fail to resolve a service that is registered.
@@ -1118,7 +1119,7 @@ impl Queue {
     }
 
     fn run(&self, pass: &Pass, projects: &[Project]) {
-        let load = Load::default();
+        let load = Mutex::new(Load::default());
         let work = || {
             let mut place = None;
             let mut last = None;
@@ -1171,12 +1172,12 @@ impl Queue {
             let mut idle = 0;
             while running.iter().any(|worker| !worker.is_finished()) {
                 std::thread::sleep(Duration::from_millis(50));
-                if seen.elapsed() < LOOK {
+                if !should_measure(is_asked, seen.elapsed()) {
                     continue;
                 }
                 // Tests that wait for a timer leave the machine idle: there
                 // is one more process for as long as they do.
-                let cores = load.take() / seen.elapsed().as_secs_f64();
+                let cores = held(&load).take() / seen.elapsed().as_secs_f64();
                 seen = Instant::now();
                 idle = idle_looks(idle, cores, first);
                 running.retain(|worker| !worker.is_finished());
@@ -1194,6 +1195,11 @@ impl Queue {
 
 /// How often it is looked at whether the machine is idle.
 const LOOK: Duration = Duration::from_secs(2);
+
+/// With a fixed worker count, a reading cannot change the schedule.
+fn should_measure(is_asked: bool, elapsed: Duration) -> bool {
+    !is_asked && elapsed >= LOOK
+}
 
 /// How many processes there are at most, of `first` to begin with: no other
 /// where somebody asked for a number.
@@ -1217,15 +1223,50 @@ fn is_one_more(idle: u32, running: usize, most: usize, waiting: usize) -> bool {
 
 /// Seconds of processor time that the tests took since it was last asked.
 #[derive(Default)]
-struct Load(Mutex<f64>);
+struct Load {
+    finished: f64,
+    /// Processor seconds already counted for each process still trying a mutant.
+    busy: HashMap<u32, f64>,
+}
 
 impl Load {
-    fn add(&self, seconds: f64) {
-        *held(&self.0) += seconds.max(0.0);
+    fn finish(&mut self, pid: u32, said: &Said) -> f64 {
+        let counted = self.busy.remove(&pid).unwrap();
+        let Said::Answer(answer) = said else {
+            return counted;
+        };
+        let used = answer.processor.max(counted);
+        self.finished += used - counted;
+        used
     }
 
-    fn take(&self) -> f64 {
-        std::mem::take(&mut held(&self.0))
+    fn take(&mut self) -> f64 {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        // A whole suite can take longer than two looks. Counting only
+        // replies would have a busy machine start still more processes.
+        let pids = self
+            .busy
+            .keys()
+            .copied()
+            .map(Pid::from_u32)
+            .collect::<Vec<_>>();
+        let mut system = System::new();
+        let kind = ProcessRefreshKind::nothing().with_cpu().without_tasks();
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, kind);
+        self.elapsed(|pid| {
+            let process = system.process(Pid::from_u32(pid))?;
+            Some(process.accumulated_cpu_time() as f64 / 1000.0)
+        })
+    }
+
+    fn elapsed(&mut self, read: impl Fn(u32) -> Option<f64>) -> f64 {
+        let mut seconds = std::mem::take(&mut self.finished);
+        for (&pid, counted) in &mut self.busy {
+            let used = read(pid).unwrap_or_default().max(*counted);
+            seconds += used - *counted;
+            *counted = used;
+        }
+        seconds
     }
 }
 
@@ -1285,7 +1326,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_worker_counts_even_before_its_first_reply() {
+        let mut load = Load {
+            finished: 0.5,
+            busy: HashMap::from([(1, 0.0), (2, 1.0)]),
+        };
+        assert_eq!(load.elapsed(|_| Some(1.5)), 2.5);
+        assert_eq!(load.elapsed(|pid| (pid == 1).then_some(1.0)), 0.0);
+        assert_eq!(load.elapsed(|_| Some(2.0)), 1.0);
+        let reply = Said::Answer(serde_json::from_value(json!({"processor": 2.25})).unwrap());
+        assert_eq!(load.finish(1, &reply), 2.25);
+        load.busy.insert(1, 2.5);
+        assert_eq!(load.finish(1, &reply), 2.5);
+        assert_eq!(load.finish(2, &Said::Stopped), 2.0);
+        assert!(load.busy.is_empty());
+        assert_eq!(load.elapsed(|_| None), 0.25);
+        assert_eq!(load.elapsed(|_| Some(2.0)), 0.0);
+    }
+
+    #[test]
+    fn a_running_process_can_be_measured_between_replies() {
+        let pid = std::process::id();
+        let mut load = Load::default();
+        load.busy.insert(pid, 0.0);
+        let sample = load.take();
+        assert_eq!(load.busy[&pid], sample);
+        // A reply rounded down by the worker cannot undo a reading.
+        let reply = Said::Answer(serde_json::from_value(json!({"processor": 0.0})).unwrap());
+        assert_eq!(load.finish(pid, &reply), sample);
+        assert_eq!(load.elapsed(|_| None), 0.0);
+    }
+
+    #[test]
     fn an_idle_machine_has_more_processes() {
+        assert!(!should_measure(true, LOOK));
+        assert!(!should_measure(false, Duration::ZERO));
+        assert!(should_measure(false, LOOK));
         assert_eq!([true, false].map(|asked| most_processes(4, asked)), [4, 12]);
         assert_eq!([2.0, 3.5].map(|cores| idle_looks(1, cores, 4)), [2, 0]);
         for (idle, running, most, waiting, expected) in [

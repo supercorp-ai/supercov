@@ -709,7 +709,7 @@ fn tried(arms: &str, all: bool, alone: bool, stopped: bool) -> Tried {
         stage.stop();
     }
     let mut place = None;
-    let found = project.try_one(&pass, 1, &mut place, &Load::default());
+    let found = project.try_one(&pass, 1, &mut place, &Mutex::new(Load::default()));
     Tried {
         found,
         is_kept: place.is_some(),
@@ -823,7 +823,7 @@ fn a_control_failure_is_checked_in_a_new_process_and_stays_with_its_mutant() {
     );
     let pass = stage.pass();
     let tests = stage.tests();
-    let load = Load::default();
+    let load = Mutex::new(Load::default());
     let project = project(
         &tests,
         2,
