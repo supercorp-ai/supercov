@@ -54,6 +54,9 @@ env:
   # crates.io (2026-12-26); it waits up to ten seconds between more.
   CARGO_NET_RETRY: "10"
 
+# The matrices run side by side. Share 24 runners on a push to main,
+# with one more for the nightly check of released binaries. Give the
+# largest suites more room, especially the filesystem tests.
 jobs:
   # Each test step has a limit of its own, about twice its slowest run:
   # a hang fails there, in minutes, with the step named, instead of
@@ -82,6 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         node: [22, 24, 25]
@@ -119,6 +123,7 @@ jobs:
     # Four bounded attempts at the browsers' packages, then the fixtures.
     timeout-minutes: 60
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -180,6 +185,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         browser: [chromium, firefox, webkit]
@@ -215,6 +221,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).filesystems.os }}
@@ -252,6 +259,7 @@ jobs:
     # by side: its longest test (about 7 minutes) is the floor.
     timeout-minutes: 45
     strategy:
+      max-parallel: 6
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).filesystems.os }}
@@ -323,6 +331,7 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.9' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 45
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).python.os }}
@@ -385,6 +394,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).ruby.os }}
@@ -431,6 +441,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).php.os }}
@@ -469,6 +480,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).dart.os }}
@@ -507,6 +519,7 @@ jobs:
     runs-on: ${{ matrix.compiler == 'gcc-9' && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).cpp.os }}
@@ -596,6 +609,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).rust.os }}
@@ -644,6 +658,7 @@ jobs:
     runs-on: ${{ (matrix.os == 'macos-latest' && matrix.go == '1.22') && 'macos-15' || matrix.os }}
     timeout-minutes: 45
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).go.os }}
@@ -707,6 +722,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).jvm.os }}
@@ -813,6 +829,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).csharp.os }}
@@ -854,6 +871,7 @@ jobs:
     runs-on: ${{ (matrix.os == 'macos-latest' && matrix.swift == '6.4.3') && 'xcode-27' || (matrix.os == 'ubuntu-latest' && matrix.swift != '6.4.3') && 'ubuntu-24.04' || matrix.os }}
     timeout-minutes: 90
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         os: ${{ inputs.os && fromJSON(inputs.os) || fromJSON(needs.plan.outputs.jobs).swift.os }}
@@ -904,6 +922,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:

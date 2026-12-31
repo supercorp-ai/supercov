@@ -26,6 +26,9 @@ on:
   # The slow tier's measurement of a pull request, and its nightly one.
   workflow_call:
     inputs:
+      self-coverage-only:
+        type: boolean
+        default: false
       macos:
         type: boolean
         default: false
@@ -224,6 +227,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
+      # A pull request that runs no compatibility suites has room for
+      # all 24 slices. Otherwise they share six runners.
+      max-parallel: ${{ inputs.self-coverage-only && 24 || 6 }}
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.platforms.outputs.os) }}
