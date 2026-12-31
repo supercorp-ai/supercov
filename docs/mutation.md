@@ -1086,6 +1086,13 @@ first. An early failure counts only when the same test fails alone with
 the edit and both the group and the test alone pass without it. Otherwise
 Supercov runs the full selection, even if the short group timed out.
 
+An XCTest case can hang before the case that would fail. If the group
+times out twice with the edit and passes unchanged, Supercov can check
+its quickest case alone. It tries this when the group had no short
+first selection and that case originally took at most 50 ms. The case
+must fail five times with the edit and pass ten times without it.
+Otherwise the timeout stands.
+
 A change to a Swift `guard` condition can let an invalid value through.
 An earlier XCTest case can hide the resulting failure by changing the
 state of the process. When the selection passes, Supercov also runs
