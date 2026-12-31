@@ -45,21 +45,36 @@ jobs:
           key: mutation-php
       - run: python3 -B -m unittest discover -s benchmarks/mutation-php
       - run: cargo build --release -p supercov
-      - name: Build the PHP edit list exporter from the same commit
-        run: |
-          cargo test --release -p supercov-engine --lib --no-run --message-format json > "$RUNNER_TEMP/build.jsonl"
-          exporter=$(jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable' "$RUNNER_TEMP/build.jsonl")
-          cp "$exporter" target/release/export-php-edits
       - uses: actions/upload-artifact@v4
         with:
           name: supercov
-          path: |
-            target/release/supercov
-            target/release/export-php-edits
+          path: target/release/supercov
+          retention-days: 3
+
+  # Only the timed binary needs release optimization. Build the edit
+  # exporter independently so it does not delay the start of the rounds.
+  edits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Build the PHP edit list exporter from the same commit
+        run: |
+          cargo test -p supercov-engine --lib --no-run --message-format json > "$RUNNER_TEMP/build.jsonl"
+          exporter=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build.jsonl")
+          cp "$exporter" "$RUNNER_TEMP/export-php-edits"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: export-php-edits
+          path: ${{ runner.temp }}/export-php-edits
           retention-days: 3
 
   project:
-    needs: build
+    needs: [build, edits]
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -84,6 +99,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: supercov
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: export-php-edits
           path: ${{ runner.temp }}/bin
       - run: chmod +x "$RUNNER_TEMP/bin/supercov" "$RUNNER_TEMP/bin/export-php-edits"
       - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" benchmarks/mutation-php/run-job.sh ${{ matrix.project }} out ${{ matrix.rounds }}
