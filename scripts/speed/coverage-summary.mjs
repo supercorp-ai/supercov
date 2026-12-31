@@ -9,6 +9,15 @@ const target = 1.05;
 const mean = (values) => Math.exp(values.reduce((sum, n) => sum + Math.log(n), 0) / values.length);
 const ratio = (value) => value > target && Number(value.toFixed(3)) === target ? '>1.050×' : `${value.toFixed(3)}×`;
 
+const withinTarget = (row, kind) => row[kind].supercov / row[kind].plain <= target;
+
+function counts(label, rows, passes) {
+  const count = (test) => `${rows.filter(test).length}/${rows.length}`;
+  const phases = kinds.map((kind) => count((row) => passes(row, kind)));
+  const all = count((row) => kinds.every((kind) => passes(row, kind)));
+  return `| ${label} | ${phases.join(' | ')} | ${all} |`;
+}
+
 export function report(rows) {
   const valid = rows.filter((row) => !row.reason);
   const missing = rows.filter((row) => row.reason);
@@ -22,12 +31,29 @@ export function report(rows) {
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   const languages = [...new Set(valid.map((row) => row.language))].sort();
-  for (const language of languages) {
-    const group = valid.filter((row) => row.language === language);
-    const ratios = kinds.map((kind) => mean(group.map((row) => row[kind].supercov / row[kind].plain)));
-    const wins = group.filter(({ warm }) => warm.supercov < warm.native).length;
-    const checks = group.filter((row) => row.countsChecked).length;
-    lines.push(`| ${language} | ${group.length} | ${ratios.map(ratio).join(' | ')} | ${ratios[1] <= target ? 'Yes' : 'No'} | ${wins}/${group.length} | ${checks}/${group.length} |`);
+  const groups = languages.map((language) => {
+    const cases = valid.filter((row) => row.language === language);
+    const averages = Object.fromEntries(kinds.map((kind) =>
+      [kind, mean(cases.map((row) => row[kind].supercov / row[kind].plain))]));
+    return { language, cases, averages };
+  });
+  for (const { language, cases, averages } of groups) {
+    const wins = cases.filter(({ warm }) => warm.supercov < warm.native).length;
+    const checks = cases.filter((row) => row.countsChecked).length;
+    const times = kinds.map((kind) => ratio(averages[kind])).join(' | ');
+    lines.push(`| ${language} | ${cases.length} | ${times} | ${averages.warm <= target ? 'Yes' : 'No'} | ${wins}/${cases.length} | ${checks}/${cases.length} |`);
+  }
+  if (groups.length) {
+    lines.push('', `### Runs at or below ${target}× plain test time`, '',
+      'The last column counts the same languages or cases meeting the target on the first run, on repeat and after an edit.', '',
+      '| Measure | First | Repeat | After an edit | All three |',
+      '| --- | ---: | ---: | ---: | ---: |',
+      counts('Language averages', groups, (group, kind) => group.averages[kind] <= target),
+      counts('Languages meeting the target in every included case', groups,
+        (group, kind) => group.cases.every((row) => withinTarget(row, kind))),
+      counts('Individual cases', valid, withinTarget));
+    const verified = valid.filter((row) => row.countsChecked && row.blocking === 0);
+    if (verified.length) lines.push(counts('Cases with checked test totals and no reported limits', verified, withinTarget));
   }
   const paired = valid.filter((row) => row.answers);
   if (paired.length) {

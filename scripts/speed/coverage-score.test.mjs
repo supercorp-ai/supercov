@@ -75,6 +75,28 @@ test('geometric mean of ratios, one median per runner, no rounding before the ta
   assert.match(output, /5260.0 ms/);
 });
 
+test('a language average can meet the target while an individual case misses it', () => {
+  const measured = evaluate(samples);
+  const a = { ...measured, cold: { plain: 100, supercov: 105, native: 106 } };
+  const b = { ...measured, project: 'swift-other', edited: { plain: 100, supercov: 105.001, native: 106 } };
+  const c = { ...measured, project: 'limited', language: 'C', blocking: 1 };
+  const d = { ...measured, project: 'provisional', language: 'C', countsChecked: false };
+  const output = report([a, b, c, d, { project: 'excluded', reason: 'failed' }]);
+  assert.match(output, /Language averages \| 2\/2 \| 2\/2 \| 2\/2 \| 2\/2/);
+  assert.match(output, /Languages meeting the target in every included case \| 2\/2 \| 2\/2 \| 1\/2 \| 1\/2/);
+  assert.match(output, /Individual cases \| 4\/4 \| 4\/4 \| 3\/4 \| 3\/4/);
+  assert.match(output, /Cases with checked test totals and no reported limits \| 2\/2 \| 2\/2 \| 1\/2 \| 1\/2/);
+  assert.doesNotMatch(report([c, d]), /0\/0/);
+  assert.doesNotMatch(report([{ project: 'excluded', reason: 'failed' }]), /Language averages|0\/0/);
+});
+
+test('each phase must meet the target in the same case', () => {
+  const a = evaluate(samples);
+  const slow = { plain: 100, supercov: 106, native: 107 };
+  const output = report([{ ...a, cold: slow }, { ...a, project: 'swift-other', warm: slow }]);
+  assert.match(output, /Individual cases \| 1\/2 \| 1\/2 \| 2\/2 \| 0\/2/);
+});
+
 test('quiet runs use suite reports or a separate check of the Go tests', () => {
   const xml = '<testsuite name="X" tests="9" failures="0" errors="0" skipped="2">';
   assert.deepEqual(junitCounts([xml, xml]), [18, 4, 0, 0]);
@@ -223,6 +245,49 @@ test('one variable test cannot hide a repeatable change to another', (t) => {
     ];
     const evidence = { 'results/00000000/mcdc.json': records };
     writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+  }
+  assert.equal(compareSamples(dir, false), 'different');
+});
+
+test('a changing hit cannot hide a consistent loss in the same test', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const keep = (kind) => !(after && changed === kind);
+      const side = name.endsWith('-2') ? 'left' : 'right';
+      const hits = [name, side, 'shared-with-browser'];
+      if (keep('hit')) hits.push('branch');
+      const vectors = [{ outcome: false, values: [false, null] }];
+      if (keep('decision')) vectors.push({ outcome: true, values: [true, false] });
+      const runtime = [
+        { hits, decisions: [{ id: 'if', vectors }] },
+        { hits: ['shared'], logicals: [{ id: 'or', vectors: keep('logical') ? [{ right: false }] : [] }] },
+      ];
+      if (after) runtime.reverse();
+      const browser = [{ hits: keep('browser') ? ['shared-with-browser'] : [] }];
+      const record = {
+        test: 'example', status: keep('status') ? 'passed' : 'skipped',
+        attribution: keep('attribution') ? 'exact' : 'run-wide', runtime, browser,
+      };
+      const evidence = { [`results/${name}/mcdc.json`]: [record] };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const kind of ['hit', 'decision', 'logical', 'status', 'attribution', 'browser']) {
+    assert.equal(check(kind), 'different', kind);
+  }
+});
+
+test('a new hit in every run is visible even if a duplicate test varies', (t) => {
+  const dir = samplesDirectory(t);
+  for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+    const rows = [{ test: 'example', hits: [name] }, { test: 'example', hits: ['shared'] }];
+    if (name.startsWith('supercov')) rows[1].hits.push('new');
+    if (name.endsWith('-2')) rows.reverse();
+    writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence: { 'tap.mcdc.jsonl': rows } }));
   }
   assert.equal(compareSamples(dir, false), 'different');
 });

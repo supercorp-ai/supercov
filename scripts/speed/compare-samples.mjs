@@ -4,6 +4,8 @@
 // copies have to coexist in memory.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalized } from './canonical.mjs';
@@ -11,14 +13,7 @@ import { normalized } from './canonical.mjs';
 const script = fileURLToPath(import.meta.url);
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-function fingerprints(path) {
-  const value = normalized(path);
-  const byTest = new Map();
-  const include = (identity, record) => {
-    const key = digest(identity);
-    if (!byTest.has(key)) byTest.set(key, []);
-    byTest.get(key).push(digest(record));
-  };
+function visit(value, include) {
   for (const [file, records] of Object.entries(value.evidence ?? {})) {
     if (file.startsWith('server/attempts/') && file.endsWith('.jsonl')) {
       // The first scope owns the journal, even where individual hits
@@ -34,18 +29,73 @@ function fingerprints(path) {
       }
     }
   }
+}
+
+function fingerprints(path) {
+  const value = normalized(path);
+  const byTest = new Map();
+  const include = (identity, record) => {
+    const key = digest(identity);
+    if (!byTest.has(key)) byTest.set(key, []);
+    byTest.get(key).push(digest(record));
+  };
+  visit(value, include);
   const tests = Object.fromEntries([...byTest].map(([key, rows]) => [key, digest(rows.sort())]));
   return { all: digest(value), tests };
 }
 
+// A test can take a random branch and lose a different branch every
+// time. Inspect the individual observations only for tests that vary.
+// Keep one export in memory at a time, then read one test at a time.
+function saveRecords(path, directory, sample) {
+  const keys = new Set(JSON.parse(readFileSync(0, 'utf8')));
+  visit(normalized(path), (identity, record) => {
+    if (identity[0] !== 'result') return;
+    const key = digest(identity);
+    if (keys.has(key)) appendFileSync(join(directory, key), JSON.stringify([sample, record]) + '\n');
+  });
+}
+
+function differentObservation(lines) {
+  const seen = new Map();
+  for (const line of lines) {
+    const [sample, record] = JSON.parse(line);
+    const include = (...parts) => {
+      const key = JSON.stringify(parts);
+      seen.set(key, (seen.get(key) ?? 0) | sample);
+    };
+    for (const field of ['status', 'expectedStatus', 'attribution', 'role']) include(field, record[field]);
+    const inspect = (source, trace) => {
+      for (const hit of trace.hits ?? []) include(source, 'hit', hit);
+      for (const kind of ['decisions', 'logicals']) {
+        for (const entry of trace[kind] ?? []) {
+          for (const vector of entry.vectors ?? []) include(source, kind, entry.id, vector);
+        }
+      }
+    };
+    inspect('result', record);
+    for (const source of ['runtime', 'browser']) {
+      for (const trace of record[source] ?? []) inspect(source, trace);
+    }
+  }
+  // Bits 1 and 2 are the two original samples, 4 and 8 the two new
+  // ones. Duplicate attempts and repeated hits only set a bit once.
+  for (const mask of seen.values()) {
+    if (mask === 3 || mask === 12) return true;
+  }
+  return false;
+}
+
 if (process.argv[1] === script) {
-  process.stdout.write(JSON.stringify(fingerprints(process.argv[2])));
+  if (process.argv[3]) saveRecords(process.argv[2], process.argv[3], Number(process.argv[4]));
+  else process.stdout.write(JSON.stringify(fingerprints(process.argv[2])));
 }
 
 export function compareSamples(directory, single) {
-  const sample = (label) => JSON.parse(execFileSync(process.execPath, [
-    '--max-old-space-size=6144', script, join(directory, label + '.json'),
-  ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+  const command = (label) => ['--max-old-space-size=6144', script, join(directory, label + '.json')];
+  const sample = (label) => JSON.parse(execFileSync(process.execPath, command(label), {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  }));
   const a = sample('before');
   const b = sample('supercov');
   if (single) return a.all === b.all ? 'single match' : 'single difference';
@@ -56,10 +106,28 @@ export function compareSamples(directory, single) {
   }
   // An unrelated test can vary even when another changed both times.
   const tests = new Set([...Object.keys(a.tests), ...Object.keys(b.tests)]);
+  const variable = [];
   for (const key of tests) {
     if (a.tests[key] === nextA.tests[key] && b.tests[key] === nextB.tests[key] && a.tests[key] !== b.tests[key]) {
       return 'different';
     }
+    // One identical pair across builds rules out a consistent difference.
+    const before = [a.tests[key], nextA.tests[key]];
+    if (!before.includes(b.tests[key]) && !before.includes(nextB.tests[key])) variable.push(key);
   }
-  return 'variable';
+  if (!variable.length) return 'variable';
+  const scratch = mkdtempSync(join(tmpdir(), 'supercov-samples-'));
+  try {
+    const input = JSON.stringify(variable);
+    for (const [i, label] of ['before', 'before-2', 'supercov', 'supercov-2'].entries()) {
+      execFileSync(process.execPath, [...command(label), scratch, String(1 << i)], { input });
+    }
+    for (const key of readdirSync(scratch)) {
+      const lines = readFileSync(join(scratch, key), 'utf8').trimEnd().split('\n');
+      if (differentObservation(lines)) return 'different';
+    }
+    return 'variable';
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }

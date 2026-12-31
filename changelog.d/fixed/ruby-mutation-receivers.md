@@ -1,0 +1,1 @@
+- Ruby mutation analysis leaves calls on custom objects to Ruby. Measuring a call could previously raise an error if its receiver lacked or overrode `class` or `public_send`. Supercov reports an unknown value comparison when trying an alternative would call user code.

@@ -1273,12 +1273,24 @@ module Supercov
     # plain values, where it cannot run code with effects; anything else is
     # `unknown`.
 
-    PLAIN = [NilClass, TrueClass, FalseClass, Integer, Symbol, String, Rational].freeze
+    PLAIN = [NilClass, TrueClass, FalseClass, Integer, Symbol, Rational].freeze
+    CLASS_OF = Kernel.instance_method(:class)
+    SINGLETON_METHODS = Kernel.instance_method(:singleton_methods)
+    PRIVATE_METHODS = Kernel.instance_method(:private_methods)
+    STRING_PRIVATE = PRIVATE_METHODS.bind_call("", false).freeze
 
+    # BasicObject needn't have class or instance_of?, and a proxy can
+    # implement them itself. A String may have methods of its own too.
     def plain_value?(value)
-      return true if PLAIN.include?(value.class)
+      type = CLASS_OF.bind_call(value)
+      if String.equal?(type)
+        # singleton_methods omits private methods. Even a private
+        # public_send would change how the probe dispatches the call.
+        return SINGLETON_METHODS.bind_call(value).empty? && PRIVATE_METHODS.bind_call(value, false) == STRING_PRIVATE
+      end
+      return value.finite? && !value.zero? if Float.equal?(type)
 
-      value.instance_of?(Float) && value.finite? && !value.zero?
+      PLAIN.include?(type)
     end
 
     def same_value(left, right)
@@ -1287,13 +1299,6 @@ module Supercov
       return "differs" if left.is_a?(String) && left.encoding != right.encoding
 
       left == right ? "same" : "differs"
-    end
-
-    def probe_operand(key, left)
-      context = current_context
-      return left if values_done?(context, key) || differed_everywhere?(context, key) || !value_turn(context, key)
-
-      Operand.new(self, key, left)
     end
 
     # `String#<<` appends to its receiver: the one operator among plain
@@ -1400,13 +1405,13 @@ module Supercov
       value
     end
 
-    # `mc`: a method call's receiver. A plain value is stood in for, so the
-    # call reaches `probe_call_result`; anything else is the receiver
-    # itself, and its call is not measured.
-    def probe_call(key, receiver)
+    # For ordinary calls and binary operators alike, stand in for plain
+    # receivers only. Let Ruby dispatch the original call on any other
+    # object, even one that does not understand public_send.
+    def probe_call(key, receiver, wrapper)
       context = current_context
       return receiver if values_done?(context, key) || differed_everywhere?(context, key) || !value_turn(context, key)
-      return Call.new(self, key, receiver) if plain_value?(receiver)
+      return wrapper.new(self, key, receiver) if plain_value?(receiver)
 
       # Nothing more is learnt here in this test: a later plain receiver
       # could still differ, but `unknown` already keeps its mutants from
@@ -1761,9 +1766,10 @@ module Supercov
       left
     end
 
-    # `&.`: the receiver decides which alternative ran.
+    # `&.` skips the call only for nil itself. Asking the receiver
+    # would invoke a user-defined nil? or fail on a BasicObject.
     def n(key, value)
-      Supercov.hit(value.nil? ? key + 1 : key)
+      Supercov.hit(nil.equal?(value) ? key + 1 : key)
       value
     end
 
@@ -1797,8 +1803,8 @@ module Supercov
     end
     alias ok0 s
 
-    def bo(key, left) = @skip[key] ? left : @runtime.probe_operand(key, left)
-    def mc(key, receiver) = @skip[key] ? receiver : @runtime.probe_call(key, receiver)
+    def bo(key, left) = @skip[key] ? left : @runtime.probe_call(key, left, Operand)
+    def mc(key, receiver) = @skip[key] ? receiver : @runtime.probe_call(key, receiver, Call)
     def cv(key, value)
       skip = @skip[key]
       skip == true || skip == (value ? Runtime::TRUTHY : Runtime::FALSY) ? value : @runtime.probe_truth(key, value)
@@ -1826,7 +1832,7 @@ module Supercov
   # the probe would, and records nothing. A Ractor is shareable, so MAIN can
   # be read from any of them.
   # A binary operator's receiver, standing in for it until the operator is
-  # called (`Runtime#probe_operand`).
+  # called (`Runtime#probe_call`).
   class Operand < BasicObject
     def initialize(runtime, key, left)
       @runtime = runtime
