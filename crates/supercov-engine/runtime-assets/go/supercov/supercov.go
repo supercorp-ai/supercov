@@ -308,13 +308,18 @@ func Checkpoint() {
 //
 // The record never becomes current, so no probe is ever credited to it.
 func Ran(name, status string) {
+	ran(name, status)
+}
+
+func ran(name, status string) int {
 	mu.Lock()
+	defer mu.Unlock()
 	// Whatever this test reached belongs to the run before the record exists,
 	// so the sweep happens first.
 	harvest()
 	records = append(records, testRecord{name: name, status: status, unattributed: true})
 	flush()
-	mu.Unlock()
+	return len(records) - 1
 }
 
 // Testing is what a *testing.T, or a *testing.F, says of how its test went.
@@ -327,21 +332,47 @@ type Testing interface {
 
 func status(t Testing) string {
 	switch {
-	case t.Skipped():
-		return "skipped"
+	// Go still reports a failure if the test later calls SkipNow.
 	case t.Failed():
 		return "failed"
+	case t.Skipped():
+		return "skipped"
 	}
 	return "passed"
 }
 
+// A defer ends attribution as the test body returns. At that point its
+// parallel children and cleanups can still change its outcome. Go runs
+// cleanups in reverse order, so register this one before the user's.
+// Remember the attempt's index, since records can grow in the meantime.
+func finalOutcome(t Testing, name string) *int {
+	at := -1
+	cleanup, ok := t.(interface{ Cleanup(func()) })
+	if !ok {
+		return &at
+	}
+	cleanup.Cleanup(func() {
+		ended := status(t)
+		mu.Lock()
+		defer mu.Unlock()
+		// Overlapping tests can have discarded the record.
+		if at >= 0 && at < len(records) && records[at].name == name && records[at].status != ended {
+			records[at].status = ended
+			flush()
+		}
+	})
+	return &at
+}
+
 // Test is EnterTest for a test with a *testing.T to read its outcome from.
 func Test(t Testing, name string) func() {
+	at := finalOutcome(t, name)
 	done := EnterTest(name)
 	return func() {
 		ended := status(t)
 		mu.Lock()
 		if current >= 0 && current < len(records) {
+			*at = current
 			records[current].status = ended
 		}
 		mu.Unlock()
@@ -352,8 +383,9 @@ func Test(t Testing, name string) func() {
 // Unattributed is Ran for a test with a *testing.T, or a *testing.F, to read
 // its outcome from, once it has ended.
 func Unattributed(t Testing, name string) func() {
+	at := finalOutcome(t, name)
 	return func() {
-		Ran(name, status(t))
+		*at = ran(name, status(t))
 		Checkpoint()
 	}
 }
