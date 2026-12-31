@@ -817,13 +817,6 @@ impl Trial<'_> {
             let early = self.short_failure(mutant);
             let confirmed = early.is_some();
             let said = early.unwrap_or_else(|| self.tried(mutant));
-            if mutant.guarded
-                && said == Said::Survived
-                && let Some(failure) = self.check_guard(mutant)
-            {
-                self.record(mutant, &failure, started);
-                return;
-            }
             let Said::Killed { line, by } = &said else {
                 let retry = match said {
                     Said::Late(_) if self.held_up(mutant, 2) => {
@@ -1015,7 +1008,14 @@ impl Trial<'_> {
     }
 
     pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
-        let (status, by, reason) = match said {
+        // A selection can pass on a retry after an unrelated failure.
+        // Check the final survival whichever path produced it.
+        let isolated = if mutant.guarded && *said == Said::Survived {
+            self.check_guard(mutant)
+        } else {
+            None
+        };
+        let (status, by, reason) = match isolated.as_ref().unwrap_or(said) {
             Said::Survived => ("survived", None, None),
             Said::Killed { by, .. } => ("killed", *by, None),
             Said::Late(why) => ("timeout", None, Some(why.clone())),

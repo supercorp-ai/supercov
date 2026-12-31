@@ -1275,7 +1275,7 @@ let package = Package(name: "Shop", targets: [.target(name: "Shop"), .testTarget
             ("Sources/checks/main.swift", ""),
             (
                 "Sources/Shop/Price.swift",
-                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\npublic func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n }\npublic func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }\n",
+                "public func first(_ n: Int) -> Bool { n == 1 }\npublic func other(_ n: Int) -> Bool { n == 2 }\npublic func serial(_ n: Int) -> Bool { n == 3 }\npublic func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n }\npublic func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }\npublic func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n }\n",
             ),
             (
                 "Tests/ShopTests/ShopTests.swift",
@@ -1298,6 +1298,9 @@ final class SerialTests: XCTestCase {
     func testOne() throws {
         _ = guarded(2)
         _ = shared(4)
+        // The first selection fails just once in a different case.
+        // Its passing retry must still check the other case on its own.
+        if retried(2) == 2 { XCTAssertGreaterThan(try attempts("retry"), 1) }
         Self.ready = true
         if !serial(3) { _ = try attempts("serial") }
     }
@@ -1307,6 +1310,7 @@ final class SerialTests: XCTestCase {
             _ = try attempts("guarded")
             XCTFail("the guard let a bad input through")
         }
+        if retried(2) == 2 && !Self.ready { XCTFail("should not survive a retry") }
     }
 }
 
@@ -1337,7 +1341,8 @@ final class SerialTests: XCTestCase {
             "2 RelationalOperatorReplacement: survived",
             "3 RelationalOperatorReplacement: survived",
             "4 RelationalOperatorReplacement: killed",
-            "5 RelationalOperatorReplacement: survived"
+            "5 RelationalOperatorReplacement: survived",
+            "6 RelationalOperatorReplacement: killed"
         ]
     );
     assert!(std::fs::read(tries.root.join("guarded")).unwrap().len() >= 5);
