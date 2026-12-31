@@ -23,9 +23,10 @@ project, jobs = ARGV[0...separator]
 project = File.expand_path(project)
 command = ARGV[(separator + 1)..]
 jobs = Integer(jobs)
-pass = Dir[File.join(project, ".supercov/strong/*/ruby/strong-plan.rb")].max_by { |path| File.mtime(path) } or abort("no strong pass")
+pass = Dir[File.join(project, ".supercov/strong/*/ruby/strong-plan.marshal")].max_by { |path| File.mtime(path) } or abort("no strong pass")
 directory = File.dirname(pass, 2)
-plan = Kernel.eval(File.read(pass), TOPLEVEL_BINDING.dup, pass, 1) # rubocop:disable Security/Eval
+# The same binary plan the just-finished pass gave to its Ruby workers.
+plan = Marshal.load(File.binread(pass)) # rubocop:disable Security/MarshalLoad
 verdicts = File.readlines(File.join(directory, "results.jsonl")).map { |line| JSON.parse(line) }.reject { |each| each["summary"] }.to_h { |each| [each["id"], each["status"]] }
 runtime = File.join(directory, "ruby/runtime/supercov_strong.rb")
 
