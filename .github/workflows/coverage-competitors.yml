@@ -108,6 +108,8 @@ jobs:
       # it off where nothing is said.
       CARGO_INCREMENTAL: "1"
     strategy:
+      # A full comparison has over 90 projects and tool combinations.
+      max-parallel: 20
       fail-fast: false
       matrix:
         project: ${{ fromJSON(needs.plan.outputs.projects) }}
