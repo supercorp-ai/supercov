@@ -2349,6 +2349,7 @@ fn main() {
             b"D\t2\t1\t0\t102\t\n".as_slice(),
             b"D\t2\t1\t0\t102\t2\n",
             b"D\t2\t1\t0\t102\n",
+            b"D\t2\t1\t0\t102\t1\textra",
             b"D\t2\t1\t0\t00000000000000000000000000000000000000000000000000000000000000000\t1\n",
         ] {
             assert_eq!(read(bad), Err(RustProbeReadError::InvalidRecord(2)));
