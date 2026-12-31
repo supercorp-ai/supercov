@@ -1,1 +1,0 @@
-- Swift mutation testing checks individual tests when an unrelated failure in a group could hide a test that reliably catches a change.

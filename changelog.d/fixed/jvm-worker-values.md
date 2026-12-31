@@ -1,1 +1,0 @@
-- Java and Kotlin mutation testing keeps every result when several threads compare different values at the same place in one test. A lost comparison could hide the only value that distinguishes an edit.
