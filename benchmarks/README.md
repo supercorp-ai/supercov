@@ -27,7 +27,11 @@ each round. Read first runs, repeats and edits separately. First runs start
 from the checkout and relevant caches as setup left them. Repeats keep builds.
 Each edit changes one source file. The report uses the median for each
 command and the geometric mean of the per-case ratios for each language.
-A language can meet the target while some projects still miss it.
+A language can meet the target while some projects still miss it. The
+summary counts languages both ways, by their average and by requiring
+every included case to meet the target. The last column requires all
+three timings to meet it. A separate count includes only cases with
+checked test totals and no reported measurement limits.
 
 The workflow summary lists exclusions, test count checks and milliseconds
 above the repeat target. To regenerate it, set `RUN` to the run number in
