@@ -40,11 +40,11 @@ jobs:
                   subprocess.run(["git","diff","-U0"],check=True)
               subprocess.run(["swift","build","--build-tests"],check=True)
               d=Path(subprocess.check_output(["swift","build","--show-bin-path"],text=True).strip())
-              exe,=d.glob("*.xctest")
-              for mode,args,repeat in [("selected",[test],16),("suite",[],3)]:
+              print(sorted(i.name for i in d.iterdir() if "test" in i.name.lower()))
+              for mode,args,repeat in [("selected",["--filter",test],16),("suite",[],3)]:
                   counts=collections.Counter()
                   for n in range(repeat):
-                      run=subprocess.run([exe,*args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120,env={**os.environ,"SWIFT_BACKTRACE":"enable=no"})
+                      run=subprocess.run(["swift","test","--skip-build",*args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120,env={**os.environ,"SWIFT_BACKTRACE":"enable=no"})
                       log=run.stdout.decode(errors="replace")
                       if counts[run.returncode]<3:(logs/f"{mode}-{part}-{n}.log").write_text(log)
                       counts[run.returncode]+=1
