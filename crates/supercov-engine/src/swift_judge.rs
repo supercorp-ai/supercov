@@ -1654,6 +1654,7 @@ mod tests {
         assert_eq!(first(&[4, 3, 0, 2, 1]), [4, 3, 0]);
         assert!(first(&[2, 0, 4]).is_empty());
         assert!(first(&[1]).is_empty());
+        assert!(first(&[]).is_empty());
     }
 
     #[test]
