@@ -750,11 +750,13 @@ fn isolated_failure(mut run: impl FnMut(bool) -> Ended) -> Option<String> {
     (repeats && (0..TRIED).all(|_| run(false) == Ended::Passed)).then_some(line)
 }
 
+const SHORT_MS: u64 = 50;
+
 /// A short first group is worth its process only where a long selection
 /// follows it. Keep the plan's order within the group. Charge a millisecond
 /// even to tests that finished within a tick of the clock.
 fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usize> {
-    let mut budget = 50;
+    let mut budget = SHORT_MS;
     let mut short = Vec::new();
     let mut left = 0u64;
     for &test in tests {
@@ -770,6 +772,19 @@ fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usiz
         short.clear();
     }
     short
+}
+
+/// XCTest can hang before reaching a quick assertion. Limit the extra
+/// work to one case, and avoid repeating a short group already tried.
+fn quick_case(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Option<usize> {
+    if tests.len() < 2 || !first_group(tests, &milliseconds).is_empty() {
+        return None;
+    }
+    tests
+        .iter()
+        .copied()
+        .min_by_key(|&test| milliseconds(test))
+        .filter(|&test| milliseconds(test) <= SHORT_MS)
 }
 
 /// A short group can establish a kill, never a survival. A missing
@@ -922,14 +937,19 @@ impl Trial<'_> {
             .into_iter()
             .filter(|start| start.tests.len() > 1 && self.tests[start.tests[0]].is_xctest)
             .flat_map(|start| start.tests)
-            .flat_map(|test| self.starts_of(&[test], false))
+            .find_map(|test| self.check_case(mutant, test))
+    }
+
+    fn check_case(&self, mutant: &Judged, test: usize) -> Option<Said> {
+        self.starts_of(&[test], false)
+            .into_iter()
             .find_map(|start| {
                 let line = isolated_failure(|changed| {
                     self.one(&start, if changed { mutant.number } else { NONE })
                 })?;
                 Some(Said::Killed {
                     line,
-                    by: start.tests.first().copied(),
+                    by: Some(test),
                 })
             })
     }
@@ -1074,7 +1094,17 @@ impl Trial<'_> {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
                 _ if !self.passes(&start) => unclear = true,
-                Ended::Late(why) => return Said::Late(why),
+                Ended::Late(why) => {
+                    // Both attempts timed out and this group passed unchanged.
+                    // A control must never become a retry of the changed code.
+                    if mutant.number != NONE && self.tests[start.tests[0]].is_xctest {
+                        let quick = quick_case(&start.tests, |i| self.tests[i].milliseconds);
+                        if let Some(kill) = quick.and_then(|test| self.check_case(mutant, test)) {
+                            return kill;
+                        }
+                    }
+                    return Said::Late(why);
+                }
                 Ended::Failed(line, running) => {
                     let by = self.culprit(&line, running.as_deref(), &start.tests);
                     return Said::Killed { line, by };
@@ -1782,6 +1812,18 @@ mod tests {
         assert!(first(&[2, 0, 4]).is_empty());
         assert!(first(&[1]).is_empty());
         assert!(first(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_quick_case_skipped_by_the_first_group_is_retried() {
+        let costs = [0, 50, 100, 500, 51];
+        let quick = |order: &[usize]| quick_case(order, |test| costs[test]);
+        assert_eq!(quick(&[2, 1, 0]), Some(0));
+        assert_eq!(quick(&[1, 2]), Some(1));
+        assert_eq!(quick(&[0, 3]), None);
+        assert_eq!(quick(&[2, 4]), None);
+        assert_eq!(quick(&[0]), None);
+        assert_eq!(quick(&[]), None);
     }
 
     #[test]

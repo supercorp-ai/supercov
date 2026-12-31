@@ -1325,6 +1325,7 @@ public func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n 
 public func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }
 public func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n }
 public func caught(_ n: Int) -> Int { guard n == 6 else { return 0 }; return n }
+public func advances() -> Bool { true }
 "#,
             ),
             (
@@ -1365,6 +1366,19 @@ final class SerialTests: XCTestCase {
     }
 }
 
+// XCTest runs the slow case first. Repeating the same selection
+// would always hide the assertion behind a timeout.
+final class ProgressTests: XCTestCase {
+    func testBlocks() {
+        if !advances() { Thread.sleep(forTimeInterval: 60) }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    func testChecksProgress() throws {
+        if !advances() { _ = try attempts("progress") }
+        XCTAssertTrue(advances())
+    }
+}
+
 @Test func reachesBoth() {
     _ = shared(4)
     #expect(first(1) != first(2))
@@ -1394,9 +1408,11 @@ final class SerialTests: XCTestCase {
             "4 RelationalOperatorReplacement: killed",
             "5 RelationalOperatorReplacement: survived",
             "6 RelationalOperatorReplacement: killed",
-            "7 RelationalOperatorReplacement: killed"
+            "7 RelationalOperatorReplacement: killed",
+            "8 SwapBooleanLiteral: killed",
         ]
     );
+    assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
     assert!(std::fs::read(tries.root.join("guarded")).unwrap().len() >= 5);
     assert_eq!(std::fs::read(tries.root.join("serial")).unwrap(), b"x");
     for name in ["first", "other"] {
