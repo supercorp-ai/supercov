@@ -105,6 +105,27 @@ impl Probes {
         self.order(|kept, next| kept | next);
     }
 
+    /// Rebuild from two ordered lists of distinct ids. A taken arm
+    /// replaces the bits of a probe with the same id.
+    fn replace_with_arms(&mut self, mut rest: &[(u32, u32)], taken: &[u32]) {
+        let both = &mut self.0;
+        both.clear();
+        both.reserve(rest.len() + taken.len());
+        for &arm in taken {
+            let below = rest
+                .iter()
+                .position(|(probe, _)| *probe >= arm)
+                .unwrap_or(rest.len());
+            both.extend_from_slice(&rest[..below]);
+            rest = &rest[below..];
+            if rest.first().is_some_and(|(probe, _)| *probe == arm) {
+                rest = &rest[1..];
+            }
+            both.push((arm, ARM_TAKEN));
+        }
+        both.extend_from_slice(rest);
+    }
+
     fn order(&mut self, both: impl Fn(u32, u32) -> u32) {
         if self
             .0
@@ -378,25 +399,7 @@ pub fn read_ends(evidence: &mut OwnedEvidence, probes: &BTreeMap<u64, GoProbe>) 
         }
         taken.sort_unstable();
         taken.dedup();
-        // Merge the two ordered lists. An arm implied by a decision
-        // replaces its own probe, even if several ends say it was taken.
-        let mut rest = kept.as_slice();
-        let both = &mut test.probes.0;
-        both.clear();
-        both.reserve(rest.len() + taken.len());
-        for &arm in &taken {
-            let below = rest
-                .iter()
-                .position(|(probe, _)| *probe >= arm)
-                .unwrap_or(rest.len());
-            both.extend_from_slice(&rest[..below]);
-            rest = &rest[below..];
-            if rest.first().is_some_and(|(probe, _)| *probe == arm) {
-                rest = &rest[1..];
-            }
-            both.push((arm, ARM_TAKEN));
-        }
-        both.extend_from_slice(rest);
+        test.probes.replace_with_arms(&kept, &taken);
     });
     for (by, also) in said {
         if evidence
@@ -1248,6 +1251,17 @@ pub fn build_frontend_run(inputs: OwnedRunInputs) -> OwnedFrontendRun {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rebuilding_probes_also_works_with_either_list_empty() {
+        let mut probes = Probes::from_iter([(9, 4)]);
+        probes.replace_with_arms(&[(1, 8), (3, 16)], &[]);
+        assert_eq!(&*probes, &[(1, 8), (3, 16)]);
+        probes.replace_with_arms(&[], &[1, 2]);
+        assert_eq!(&*probes, &[(1, ARM_TAKEN), (2, ARM_TAKEN)]);
+        probes.replace_with_arms(&[], &[]);
+        assert!(probes.is_empty());
+    }
+
     #[test]
     fn probes_are_in_order_and_each_once() {
         let mut probes = Probes::from_iter([(5, 1), (2, 1), (5, 2)]);
