@@ -1021,8 +1021,15 @@ impl<'s> Collector<'s> {
         let tokens = &self.lexed.tokens[first..self.token_at(end)];
         let begins = tokens.first().map(|token| token.start);
         let ends = tokens.last().map(|token| token.end);
+        // The block around a conditional range-for body ends on the
+        // newline after #endif. The directive token stops just before it.
+        let past = if self.masked.closes_range(self.source, end) {
+            end - 1
+        } else {
+            end
+        };
         follows
-            && (begins, ends) == (Some(start), Some(end))
+            && (begins, ends) == (Some(start), Some(past))
             && self.lexed.text(first) != b"else"
             && self.together(start, end)
     }
@@ -1517,6 +1524,14 @@ impl<'s> Collector<'s> {
             Vec::new()
         };
         if node.kind() == "compound_statement" {
+            // The parser grouped alternative range-for bodies. Put real
+            // braces outside the directives and give each statement its own
+            // probe, even in a header compiled with different definitions.
+            if self.masked.closes_range(self.source, node.end_byte()) {
+                let numbers = self.enclose(node, first);
+                let end = self.block(&statements(node), Vec::new(), node);
+                return (end, numbers);
+            }
             let mut numbers = reached;
             if numbers.is_empty() {
                 let number = self.numbers(start, 1);
