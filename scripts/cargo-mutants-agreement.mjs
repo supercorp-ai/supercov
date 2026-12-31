@@ -24,6 +24,7 @@
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
+import { agreement, cargoId } from "./cargo-mutants-report.mjs";
 
 const args = process.argv.slice(2);
 const option = (name) => {
@@ -49,77 +50,36 @@ for (const file of outcomesFiles) {
   for (const outcome of JSON.parse(readFileSync(file, "utf8")).outcomes) {
     const mutant = outcome.scenario?.Mutant;
     if (!mutant) continue;
-    const { start, end } = mutant.span;
-    const id = `${mutant.file}:${start.line}:${start.column}-${end.line}:${end.column}:${mutant.genre}:${mutant.replacement || "removed"}`;
-    reference.set(id, outcome.summary);
+    reference.set(cargoId(mutant), outcome.summary);
   }
 }
-
-const detected = (status) => status === "killed" || status === "timeout";
-const caught = (summary) => summary === "CaughtMutant" || summary === "Timeout";
-const counts = { matched: 0, agree: 0, onlyCargoMutants: [], onlySupercov: [] };
-const violations = [];
-const viability = [];
-for (const [id, summary] of reference) {
-  const verdict = supercov[id];
-  if (!verdict) {
-    counts.onlyCargoMutants.push(id);
-    continue;
-  }
-  counts.matched += 1;
-  const unviable = [summary === "Unviable", verdict.status === "unviable"];
-  if (unviable[0] || unviable[1]) {
-    if (unviable[0] === unviable[1]) counts.agree += 1;
-    else viability.push({ id, cargoMutants: summary, supercov: verdict.status, reason: verdict.reason });
-    continue;
-  }
-  if (caught(summary) === detected(verdict.status)) {
-    counts.agree += 1;
-  } else {
-    violations.push({ id, cargoMutants: summary, supercov: verdict.status, reason: verdict.reason ?? null });
-  }
-}
-for (const id of Object.keys(supercov)) if (!reference.has(id)) counts.onlySupercov.push(id);
 
 const weakFile = option("--weak");
-const weak = { statuses: {}, violations: [] };
-if (weakFile) {
-  for (const line of readFileSync(weakFile, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    const mutant = JSON.parse(line);
-    weak.statuses[mutant.status] = (weak.statuses[mutant.status] ?? 0) + 1;
-    const summary = reference.get(mutant.id);
-    if (caught(summary) && (mutant.status === "not-infected" || mutant.status === "not-reached")) {
-      weak.violations.push({ id: mutant.id, cargoMutants: summary, weak: mutant.status, reason: mutant.weak?.reason ?? null });
+function* weakRows() {
+  if (weakFile) {
+    for (const line of readFileSync(weakFile, "utf8").split("\n")) {
+      if (line.trim()) yield JSON.parse(line);
     }
   }
 }
 
-const report = {
-  weak,
-  run,
-  matched: counts.matched,
-  agree: counts.agree,
-  soundnessViolations: violations,
-  viabilityDisagreements: viability,
-  onlyCargoMutants: counts.onlyCargoMutants,
-  onlySupercov: counts.onlySupercov,
-};
+const report = { run, ...agreement(supercov, reference, weakRows()) };
+const { weak, soundnessViolations: violations, viabilityDisagreements: viability } = report;
 if (args.includes("--json")) {
   console.log(JSON.stringify(report, null, 2));
 } else {
-  console.log(`run ${run}: ${counts.matched} matched, ${counts.agree} agree`);
+  console.log(`run ${run}: ${report.matched} matched, ${report.agree} agree`);
   console.log(`soundness violations: ${violations.length}`);
   for (const v of violations) console.log(`  ${v.id}: cargo-mutants ${v.cargoMutants}, Supercov ${v.supercov}${v.reason ? ` (${v.reason})` : ""}`);
   console.log(`viability disagreements: ${viability.length}`);
   for (const v of viability) console.log(`  ${v.id}: cargo-mutants ${v.cargoMutants}, Supercov ${v.supercov}${v.reason ? ` (${v.reason})` : ""}`);
-  console.log(`only cargo-mutants: ${counts.onlyCargoMutants.length}; only Supercov: ${counts.onlySupercov.length}`);
+  console.log(`only cargo-mutants: ${report.onlyCargoMutants.length}; only Supercov: ${report.onlySupercov.length}`);
   if (weakFile) {
     console.log(`weak statuses: ${JSON.stringify(weak.statuses)}`);
     console.log(`weak soundness violations: ${weak.violations.length}`);
     for (const v of weak.violations) console.log(`  ${v.id}: cargo-mutants ${v.cargoMutants}, weak ${v.weak} (${v.reason})`);
   }
-  for (const id of counts.onlyCargoMutants.slice(0, 20)) console.log(`  - ${id}`);
-  for (const id of counts.onlySupercov.slice(0, 20)) console.log(`  + ${id}`);
+  for (const id of report.onlyCargoMutants.slice(0, 20)) console.log(`  - ${id}`);
+  for (const id of report.onlySupercov.slice(0, 20)) console.log(`  + ${id}`);
 }
 process.exitCode = violations.length + weak.violations.length > 0 ? 1 : 0;
