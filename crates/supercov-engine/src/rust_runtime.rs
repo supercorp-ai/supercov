@@ -499,15 +499,8 @@ pub fn parse_rust_region<'a>(
         }
     }
     let decisions_at = assertions_at + layout.assertions.len() * 8;
-    let vector = |values: u128, width: usize| -> Vec<Option<bool>> {
-        (0..width)
-            .map(|index| match (values >> (2 * index)) & 3 {
-                1 => Some(false),
-                2 => Some(true),
-                _ => None,
-            })
-            .collect()
-    };
+    // Two bits per condition, in the same u128 as the runtime's frame.
+    const MAX_CONDITIONS: usize = u128::BITS as usize / 2;
     // A slot past the end of the file holds nothing, so only the slots the
     // file has are read: a damaged header naming billions of entries per
     // decision reads as what is there instead of looping through them.
@@ -518,15 +511,29 @@ pub fn parse_rust_region<'a>(
             continue;
         }
         let id = &layout.decisions[entry / entries_per_decision];
-        let outcome = bytes.get(at + 1).copied().unwrap_or(0) == 2;
-        let width = bytes.get(at + 2).copied().unwrap_or(0) as usize;
-        let values = bytes
-            .get(at + 16..at + 32)
-            .map(|word| u128::from_le_bytes(word.try_into().unwrap_or([0; 16])))
-            .unwrap_or(0);
         let first = u64_at(at + 8);
         if first == 0 {
             continue;
+        }
+        let invalid = || RustProbeReadError::InvalidRecord(entry + 1);
+        let outcome = match bytes[at + 1] {
+            1 => false,
+            2 => true,
+            _ => return Err(invalid()),
+        };
+        let width = bytes[at + 2] as usize;
+        if width > MAX_CONDITIONS {
+            return Err(invalid());
+        }
+        let bits = u128::from_le_bytes(bytes[at + 16..at + 32].try_into().expect("complete slot"));
+        let mut values = Vec::with_capacity(width);
+        for index in 0..width {
+            values.push(match (bits >> (2 * index)) & 3 {
+                0 => None,
+                1 => Some(false),
+                2 => Some(true),
+                _ => return Err(invalid()),
+            });
         }
         records.push((
             first >> 32,
@@ -534,30 +541,42 @@ pub fn parse_rust_region<'a>(
                 thread: first & 0xffff_ffff,
                 observation: RustProbeObservation::Decision {
                     id,
-                    values: vector(values, width),
+                    values,
                     outcome,
                 },
             },
         ));
     }
     // Overflow: `D <sequence> <thread> <ordinal> <values> <outcome>`.
-    for (index, line) in overflow
+    for (index, row) in overflow
         .unwrap_or_default()
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
+        .split_inclusive(|byte| *byte == b'\n')
         .enumerate()
     {
-        let line =
-            std::str::from_utf8(line).map_err(|_| RustProbeReadError::InvalidRecord(index + 1))?;
-        let fields = line.split('\t').collect::<Vec<_>>();
-        let invalid = || RustProbeReadError::InvalidRecord(index + 1);
-        let [kind, sequence, thread, ordinal, values, outcome] = fields.as_slice() else {
-            // A record cut off by the process dying mid-write.
+        // The last write can stop just after the tab before the outcome.
+        // Never supply a false observation for an unwritten value.
+        let line = row.strip_suffix(b"\n").unwrap_or(row);
+        if line.is_empty() {
             continue;
+        }
+        let invalid = || RustProbeReadError::InvalidRecord(index + 1);
+        let line = std::str::from_utf8(line).map_err(|_| invalid())?;
+        let fields = line.split('\t').collect::<Vec<_>>();
+        let [kind, sequence, thread, ordinal, values, outcome] = fields.as_slice() else {
+            if !row.ends_with(b"\n") && fields.len() < 6 {
+                continue;
+            }
+            return Err(invalid());
         };
-        if *kind != "D" {
+        if *kind != "D" || values.len() > MAX_CONDITIONS {
             return Err(invalid());
         }
+        let outcome = match *outcome {
+            "0" => false,
+            "1" => true,
+            "" if !row.ends_with(b"\n") => continue,
+            _ => return Err(invalid()),
+        };
         let id = layout
             .decisions
             .get(ordinal.parse::<usize>().map_err(|_| invalid())?)
@@ -578,7 +597,7 @@ pub fn parse_rust_region<'a>(
                 observation: RustProbeObservation::Decision {
                     id,
                     values,
-                    outcome: *outcome == "1",
+                    outcome,
                 },
             },
         ));
@@ -674,6 +693,10 @@ pub fn read_rust_region_directory<'a>(
     token: &str,
     layout: &'a crate::rust_instrumenter::RustProbeLayout,
 ) -> Result<Vec<(String, Vec<RustProbeEntry<'a>>)>, RustProbeReadError> {
+    // The directory tells us which processes overflowed. Most did
+    // not, so looking up a second file for every process is unnecessary.
+    let prefix = format!("{token}-");
+    let mut extra = std::collections::HashMap::new();
     let mut files = Vec::new();
     // fault-site: rust-runtime.read-rust-region-directory
     let entries = match fs::read_dir(directory) {
@@ -684,7 +707,8 @@ pub fn read_rust_region_directory<'a>(
     for entry in entries {
         let entry = entry.map_err(|error| RustProbeReadError::Io(error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&format!("{token}-")) || !name.ends_with(".region") {
+        if !name.starts_with(&prefix) || !(name.ends_with(".region") || name.ends_with(".overflow"))
+        {
             continue;
         }
         // fault-site: rust-runtime.region-file-type
@@ -694,7 +718,11 @@ pub fn read_rust_region_directory<'a>(
         {
             return Err(RustProbeReadError::UnsafeEntry(name));
         }
-        files.push(name);
+        if let Some(stem) = name.strip_suffix(".overflow") {
+            extra.insert(stem.to_owned(), entry.path());
+        } else {
+            files.push(name);
+        }
     }
     files.sort();
     let mut read = Vec::new();
@@ -703,11 +731,13 @@ pub fn read_rust_region_directory<'a>(
             marked_parts(head, length, token, layout)
         })
         .map_err(|error| RustProbeReadError::Io(error.to_string()))?;
-        let overflow_name = format!("{}.overflow", name.trim_end_matches(".region"));
-        let overflow = match fs::read(directory.join(&overflow_name)) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(RustProbeReadError::Io(error.to_string())),
+        let stem = name.strip_suffix(".region").expect("region filename");
+        let overflow = if let Some(path) = extra.get(stem) {
+            // fault-site: rust-runtime.read-overflow
+            let bytes = fs::read(path);
+            Some(bytes.map_err(|error| RustProbeReadError::Io(error.to_string()))?)
+        } else {
+            None
         };
         read.push((
             name,
@@ -2148,6 +2178,35 @@ fn main() {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn only_a_process_with_overflow_reads_an_extra_file() {
+        let directory = temporary_directory("overflow-files");
+        let probes = layout(&[], &["rs:decision:d"]);
+        for number in [1, 2] {
+            fs::write(
+                directory.join(format!("{TOKEN}-{number}.region")),
+                empty_region(&probes),
+            )
+            .unwrap();
+        }
+        fs::write(
+            directory.join(format!("{TOKEN}-2.overflow")),
+            b"D\t1\t1\t0\t201\t1\n",
+        )
+        .unwrap();
+        fs::write(directory.join(format!("{TOKEN}-3.overflow")), b"other\n").unwrap();
+        fs::write(directory.join(format!("{TOKEN}-1.note")), b"other\n").unwrap();
+        let results = read_rust_region_directory(&directory, TOKEN, &probes).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1.is_empty());
+        assert_eq!(results[1].1.len(), 1);
+        let failed = crate::fault::during("fs.read#rust-runtime.read-overflow", || {
+            read_rust_region_directory(&directory, TOKEN, &probes)
+        });
+        assert!(matches!(failed, Err(RustProbeReadError::Io(_))));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// A region header for `probes`, its body at the end of the header.
     fn empty_region(probes: &RustProbeLayout) -> Vec<u8> {
         let mut bytes = vec![0u8; 4096];
@@ -2252,6 +2311,7 @@ fn main() {
         }
         let at = 4096 + 1600 * 8 + 15 * 32;
         bytes[at] = 2;
+        bytes[at + 1] = 2;
         bytes[at + 8] = 42;
         let entries = parse_rust_region(&bytes, None, TOKEN, &probes).unwrap();
         assert_eq!(
@@ -2262,6 +2322,57 @@ fn main() {
             &entries[4].observation,
             RustProbeObservation::Decision { id: "last", .. }
         ));
+    }
+
+    #[test]
+    fn an_unwritten_overflow_outcome_is_not_a_false_result() {
+        let probes = layout(&[], &["rs:decision:d"]);
+        let region = empty_region(&probes);
+        let read = |tail: &[u8]| {
+            let bytes = [b"D\t1\t1\t0\t102\t1\n".as_slice(), tail].concat();
+            parse_rust_region(&region, Some(&bytes), TOKEN, &probes)
+        };
+        let row = b"D\t2\t1\t0\t201\t0\n";
+        // An interrupted process can leave any prefix of its final record.
+        for len in 0..row.len() - 1 {
+            assert_eq!(read(&row[..len]).unwrap().len(), 1, "{len}");
+        }
+        let complete = read(row).unwrap();
+        assert_eq!(read(b"\n").unwrap().len(), 1);
+        assert_eq!(read(&row[..row.len() - 1]).unwrap(), complete);
+        assert_eq!(complete.len(), 2);
+        assert!(matches!(
+            complete[1].observation,
+            RustProbeObservation::Decision { outcome: false, .. }
+        ));
+        for bad in [
+            b"D\t2\t1\t0\t102\t\n".as_slice(),
+            b"D\t2\t1\t0\t102\t2\n",
+            b"D\t2\t1\t0\t102\n",
+            b"D\t2\t1\t0\t102\t1\textra",
+            b"D\t2\t1\t0\t00000000000000000000000000000000000000000000000000000000000000000\t1\n",
+        ] {
+            assert_eq!(read(bad), Err(RustProbeReadError::InvalidRecord(2)));
+        }
+    }
+
+    #[test]
+    fn a_region_vector_needs_a_valid_outcome_width_and_conditions() {
+        let probes = layout(&[], &["rs:decision:d"]);
+        let mut region = empty_region(&probes);
+        region[28..32].copy_from_slice(&1u32.to_le_bytes());
+        region[32..36].copy_from_slice(&256u32.to_le_bytes());
+        region[128] = 1;
+        region[256..259].copy_from_slice(&[2, 1, 64]);
+        region[264..272].copy_from_slice(&(1u64 << 32 | 7).to_le_bytes());
+        region[272] = 1;
+        let read = |bytes: &[u8]| parse_rust_region(bytes, None, TOKEN, &probes);
+        assert_eq!(read(&region).unwrap().len(), 1);
+        for (at, value) in [(258, 65), (257, 3), (272, 3)] {
+            let mut damaged = region.clone();
+            damaged[at] = value;
+            assert_eq!(read(&damaged), Err(RustProbeReadError::InvalidRecord(1)));
+        }
     }
 
     #[test]
@@ -2495,7 +2606,7 @@ fn main() {
         fs::create_dir(directory.join(format!("{TOKEN}-1.overflow"))).unwrap();
         assert!(matches!(
             read_rust_region_directory(&directory, TOKEN, &probes),
-            Err(RustProbeReadError::Io(_))
+            Err(RustProbeReadError::UnsafeEntry(_))
         ));
         // An entry that cannot be read, and a region that is none.
         assert!(matches!(
