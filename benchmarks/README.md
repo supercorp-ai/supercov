@@ -127,9 +127,14 @@ toolchain cannot build smallvec's nightly-only `specialization` module.
 Supercov omits that file from this build and cargo-mutants gets the same
 exclusion. These workloads differ from earlier runs with default features.
 
-On Python, `-f timing=true` runs the tools in turns without joining
-verdicts. Use the default mode as well to check the individual
-changes. On C and C++, look at the separate uncached Mull run for verdicts
+On Python, `-f timing=true` checks each round against mutmut's edit list
+and replays disputed changes in plain pytest after timing. Each project's
+`agreement.json` lists the original verdicts and the direct observations
+for those edits. A change that makes the same test pass and fail can be
+reported as variable. See the [replay checks](mutation-python/README.md).
+The default mode still runs the full matrix of tests and changes.
+
+On C and C++, look at the separate uncached Mull run for verdicts
 and the JSON Lines files for each timed round. The report flags Supercov
 results that varied between rounds. Reproduce unexplained differences by
 applying one change at a time and running the same tests without either tool.

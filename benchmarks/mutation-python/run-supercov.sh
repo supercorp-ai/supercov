@@ -68,7 +68,8 @@ python3 - "$out" "$started" "$measured" "$ended" "$measure_exit" "$strong_exit" 
 import json, sys
 out, started, measured, ended, measure_exit, strong_exit, cpus = sys.argv[1:]
 verdicts = json.load(open(f"{out}/strong-mutation.json"))["mutants"]
-ran = sum(1 for v in verdicts.values() if v.get("tests", 0) > 0)
+# A fresh process can fail during import, before its first test.
+ran = json.load(open(f"{out}/strong.json"))["summary"]["ran"]
 json.dump({
     "measureSeconds": float(measured) - float(started),
     "strongSeconds": float(ended) - float(measured),
