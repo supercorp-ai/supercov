@@ -1325,6 +1325,7 @@ public func guarded(_ n: Int) -> Int { guard n == 1 else { return 0 }; return n 
 public func shared(_ n: Int) -> Int { guard n == 4 else { return 0 }; return n }
 public func retried(_ n: Int) -> Int { guard n == 5 else { return 0 }; return n }
 public func caught(_ n: Int) -> Int { guard n == 6 else { return 0 }; return n }
+public func ignored(_ n: Int) -> Int { guard n == 7 else { return 0 }; return n }
 public func advances() -> Bool { true }
 "#,
             ),
@@ -1350,6 +1351,7 @@ final class SerialTests: XCTestCase {
         XCTAssertEqual(caught(6), 6)
         _ = guarded(2)
         _ = shared(4)
+        if ignored(7) == 0 { _ = try attempts("one") }
         // The first selection fails just once in a different case.
         // Its passing retry must still check the other case on its own.
         if retried(2) == 2 { XCTAssertGreaterThan(try attempts("retry"), 1) }
@@ -1358,6 +1360,7 @@ final class SerialTests: XCTestCase {
     }
     func testTwo() throws {
         XCTAssertNotEqual(serial(3), serial(4))
+        if ignored(7) == 0 { _ = try attempts("two") }
         if guarded(2) == 2 && !Self.ready {
             _ = try attempts("guarded")
             XCTFail("the guard let a bad input through")
@@ -1409,10 +1412,16 @@ final class ProgressTests: XCTestCase {
             "5 RelationalOperatorReplacement: survived",
             "6 RelationalOperatorReplacement: killed",
             "7 RelationalOperatorReplacement: killed",
-            "8 SwapBooleanLiteral: killed",
+            "8 RelationalOperatorReplacement: survived",
+            "9 SwapBooleanLiteral: killed",
         ]
     );
     assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
+    // Both cases pass with the last guard reversed. Each must run in
+    // the group and on its own, whichever test the plan puts first.
+    for name in ["one", "two"] {
+        assert_eq!(std::fs::read(tries.root.join(name)).unwrap(), b"xx");
+    }
     assert!(std::fs::read(tries.root.join("guarded")).unwrap().len() >= 5);
     assert_eq!(std::fs::read(tries.root.join("serial")).unwrap(), b"x");
     for name in ["first", "other"] {

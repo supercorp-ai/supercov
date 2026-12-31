@@ -97,6 +97,21 @@ impl Size {
         each: 1.0,
         cores: 1,
     };
+
+    /// How many jobs to allow after sampling the processor load. A busy
+    /// process sheds work before another sample can give it more.
+    fn next_limit(self, limit: usize, load: f64, free: f64, waits: bool, full: bool) -> usize {
+        if limit > self.most {
+            self.most
+        } else if load > self.each * 0.95 {
+            self.width.max(limit * 3 / 4)
+        } else if waits && free.min(self.each * 0.75 - load) > 0.0 && full {
+            let more = free.min(self.each - load) as usize;
+            self.most.min(limit + more.max(1))
+        } else {
+            limit
+        }
+    }
 }
 
 type Answer = Result<Outcome, Ended>;
@@ -550,30 +565,15 @@ impl Shared {
             runner.load
         });
         let all = loads.sum::<f64>();
-        let Size {
-            processes,
-            width,
-            each,
-            cores,
-            ..
-        } = self.size;
-        let free = cores as f64 * 0.85 - all;
-        let most = if state.calm {
-            width.max(4 * cores / processes)
-        } else {
-            self.size.most
-        };
+        let mut size = self.size;
+        let free = size.cores as f64 * 0.85 - all;
+        if state.calm {
+            size.most = size.width.max(4 * size.cores / size.processes);
+        }
         let waits = !state.waiting.is_empty();
         state.runners.values_mut().for_each(|runner| {
             let full = runner.flying.len() >= runner.limit && !runner.single;
-            if runner.limit > most {
-                runner.limit = most;
-            } else if runner.load > each * 0.95 {
-                runner.limit = width.max(runner.limit * 3 / 4);
-            } else if waits && free.min(each * 0.75 - runner.load) > 0.0 && full {
-                let more = free.min(each - runner.load) as usize;
-                runner.limit = most.min(runner.limit + more.max(1));
-            }
+            runner.limit = size.next_limit(runner.limit, runner.load, free, waits, full);
         });
     }
 
@@ -850,6 +850,23 @@ for line in it.makefile():
         assert_eq!(runners.started(), 2);
         drop(runners);
         assert_eq!(beside.recv().unwrap(), Err(Ended::Stopped));
+    }
+
+    #[test]
+    fn growth_needs_work_waiting_and_room_on_both_the_process_and_the_machine() {
+        let size = Size {
+            most: 8,
+            ..Size::ONE
+        };
+        // A live process can go from idle to busy between samples
+        // without ever being measured in the middle.
+        assert_eq!(size.next_limit(4, 0.74, 1.0, true, true), 5);
+        assert_eq!(size.next_limit(4, 0.75, 1.0, true, true), 4);
+        assert_eq!(size.next_limit(4, 0.96, 1.0, true, true), 3);
+        assert_eq!(size.next_limit(4, 0.0, 0.0, true, true), 4);
+        assert_eq!(size.next_limit(4, 0.0, 1.0, false, true), 4);
+        assert_eq!(size.next_limit(4, 0.0, 1.0, true, false), 4);
+        assert_eq!(size.next_limit(9, 0.0, 1.0, true, true), 8);
     }
 
     /// Jobs that leave the processor idle make room for more, and those that
