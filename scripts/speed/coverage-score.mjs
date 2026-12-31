@@ -109,17 +109,36 @@ export function goResults(text) {
   return results.sort();
 }
 
-// The Go recorder keeps a top-level test and its subtests together.
-// Distinguish same-named tests across packages. The background record
-// holds unattributed probes and has no corresponding go test event.
-export function goTopLevel(results, modulePath) {
-  return results.filter(([, name]) => !name.includes('/')).map(([pkg, name, action]) => {
-    const directory = pkg === modulePath ? '.' : pkg.slice(modulePath.length + 1);
+// The Go recorder keeps each declared test and its subtests together.
+// testing.RunTests can also emit internal cases with no slash in the name.
+// Keep comparing every event in goResults, but use go test -list to identify
+// the declarations that should each have their own saved record.
+export function goTopLevel(results, modulePath, listing) {
+  const declared = new Set();
+  for (const line of listing.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    const { Action, Package, Output, Test } = JSON.parse(line);
+    if (Action !== 'output' || Test || !/^(?:Test|Fuzz|Example)\S*\r?\n$/.test(Output)) continue;
+    const name = Output.trimEnd();
+    const id = `${Package}::${name}`;
+    if (declared.has(id)) throw new Error(`Go listed ${id} twice`);
+    declared.add(id);
+  }
+  const pending = new Set(declared);
+  const top = [];
+  for (const [pkg, name, action] of results) {
     if (pkg !== modulePath && !pkg.startsWith(modulePath + '/')) throw new Error(`unexpected Go package ${pkg}`);
-    return [`${directory}::${name}`, name, { pass: 'passed', fail: 'failed', skip: 'skipped' }[action]];
-  }).sort();
+    const id = `${pkg}::${name}`;
+    if (!declared.has(id)) continue;
+    if (!pending.delete(id)) throw new Error(`Go reported ${id} twice`);
+    const directory = pkg === modulePath ? '.' : pkg.slice(modulePath.length + 1);
+    top.push([`${directory}::${name}`, name, { pass: 'passed', fail: 'failed', skip: 'skipped' }[action]]);
+  }
+  if (pending.size) throw new Error(`Go did not report results for ${[...pending].join(', ')}`);
+  return top.sort();
 }
 
+// The background record holds unattributed probes and has no go test event.
 export function goSaved(tests) {
   return tests.filter(({ id }) => id !== 'go::background').map(({ id, name, outcome }) => [id, name, outcome]).sort();
 }

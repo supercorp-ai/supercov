@@ -1011,7 +1011,8 @@ if (verifyGo) {
   const expected = outcomes(plainDir, project.test, 'plain');
   goTestCount = expected.length;
   const modulePath = shell(plainDir, 'go list -m', 'verify-module').stdout.trim();
-  const top = goTopLevel(expected, modulePath);
+  const list = project.test.replace('go test', "go test -json -list '^(Test|Fuzz|Example)'");
+  const top = goTopLevel(expected, modulePath, shell(plainDir, list, 'verify-list').stdout);
   goSavedTestCount = top.length;
   assert.ok(top.length, 'go test -json reported no top-level results');
   assert.equal(savedGo.size, binaries.length * (firstRounds + 1 + rounds + (project.edit ? rounds : 0)));

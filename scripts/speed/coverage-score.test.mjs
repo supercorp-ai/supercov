@@ -122,10 +122,13 @@ test('a size limit can split saved Go outcomes across uneven pages', () => {
 });
 
 test('each saved Go test agrees with the full package, name and outcome from plain Go', () => {
+  const listing = [['p/v2', 'TestA'], ['p/v2/q', 'TestA'], ['p/v2/q', 'FuzzX']].map(([Package, name]) =>
+    JSON.stringify({ Package, Action: 'output', Output: name + '\n' })).join('\n');
   const top = goTopLevel([
+    ['p/v2', 'TestAInternal', 'fail'],
     ['p/v2', 'TestA', 'fail'], ['p/v2', 'TestA/child', 'fail'],
     ['p/v2/q', 'TestA', 'skip'], ['p/v2/q', 'FuzzX', 'pass'], ['p/v2/q', 'FuzzX/seed#0', 'pass'],
-  ], 'p/v2');
+  ], 'p/v2', listing);
   const tests = [
     { id: 'q::TestA', name: 'TestA', outcome: 'skipped' },
     { id: '.::TestA', name: 'TestA', outcome: 'failed' },
@@ -136,7 +139,11 @@ test('each saved Go test agrees with the full package, name and outcome from pla
   assert.notDeepEqual(goSaved(tests.slice(1)), top);
   assert.notDeepEqual(goSaved([...tests, tests[0]]), top);
   assert.notDeepEqual(goSaved([{ ...tests[0], outcome: 'failed' }, { ...tests[1], outcome: 'skipped' }, tests[2]]), top);
-  assert.throws(() => goTopLevel([['p/v20/q', 'TestA', 'skip']], 'p/v2'), /package/);
+  assert.throws(() => goTopLevel([['p/v20/q', 'TestA', 'skip']], 'p/v2', listing), /package/);
+  const twice = Array(2).fill(['p/v2', 'TestA', 'fail']);
+  assert.throws(() => goTopLevel(twice, 'p/v2', listing), /twice/);
+  assert.throws(() => goTopLevel([], 'p/v2', listing), /did not report/);
+  assert.throws(() => goTopLevel([], 'p/v2', listing + '\n' + listing), /twice/);
 });
 
 test('Testify names retain pointer aliasing, arguments, outcomes and duplicates', () => {
