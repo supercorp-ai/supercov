@@ -61,48 +61,48 @@ fi
 bundle config set --local path "$work/bundle" >/dev/null
 bundle install --jobs 8 --quiet
 
-require_flags=()
-for name in "${requires[@]}"; do require_flags+=(--require "$name"); done
-
-seconds() { date +%s.%N; }
-
-# The mutant gem, every test per mutant.
-start=$(seconds)
-timeout "${MUTANT_TIMEOUT:-300}" bundle exec mutant run --usage opensource --integration "$integration" --include lib \
-  "${require_flags[@]}" --jobs "$jobs" --mutation-timeout 60 "$subjects" > "$out/mutant.log" 2>&1 || true
-mutant_seconds=$(echo "$(seconds) - $start" | bc)
-cp .mutant/results/*.json.gz "$out/" 2>/dev/null || true
-
-# The measured run's overhead: the median of five runs each of the plain
-# suite, Supercov without the value probes, and Supercov with them.
-median() { sort -n | awk '{ value[NR] = $1 } END { print value[int((NR + 1) / 2)] }'; }
-time_runs() {
-  for _ in 1 2 3 4 5; do
-    local from; from=$(seconds)
-    "$@" > /dev/null 2>&1 || true
-    echo "$(seconds) - $from" | bc
-  done | median
-}
-plain_seconds=$(time_runs timeout 120 "${command[@]}")
-unprobed_seconds=$(time_runs timeout 120 "$SUPERCOV_BIN" -- "${command[@]}")
-probed_seconds=$(time_runs timeout 120 env SUPERCOV_MUTANTS=1 "$SUPERCOV_BIN" -- "${command[@]}")
-# Supercov's own split of one run each: the test command's share (`tests=`)
-# apart from setting up and publishing.
-timeout 120 "$SUPERCOV_BIN" -- "${command[@]}" > "$out/unprobed.log" 2>&1 || true
-SUPERCOV_MUTANTS=1 timeout 120 "$SUPERCOV_BIN" -- "${command[@]}" > "$out/probed.log" 2>&1 || true
-
-# Supercov: the measured run, then the strong pass.
-start=$(seconds)
-# With the mutants listed and their values recorded, as `supercov mutants`
-# measures: the weak verdicts are joined too.
-SUPERCOV_MUTANTS=1 timeout 120 "$SUPERCOV_BIN" -- "${command[@]}" > "$out/supercov-run.log" 2>&1
-measured_seconds=$(echo "$(seconds) - $start" | bc)
-start=$(seconds)
-SUPERCOV_STRONG_JOBS="$jobs" timeout "${STRONG_TIMEOUT:-240}" "$SUPERCOV_BIN" runs latest mutants test --json > "$out/supercov-strong.json" 2> "$out/supercov-strong.log" || true
-strong_seconds=$(echo "$(seconds) - $start" | bc)
-
-"$SUPERCOV_BIN" runs latest mutants --stryker .mutant/results --json --limit 0 > "$out/join.json" 2> "$out/join.log" || true
-"$SUPERCOV_BIN" runs latest mutants --stryker .mutant/results --format jsonl --output "$out/join.jsonl" 2>> "$out/join.log" || true
-ruby "$here/summarize.rb" "$out/join.json" "$out/join.jsonl" "$project" "$mutant_seconds" "$measured_seconds" "$strong_seconds" "$jobs" \
-  "$plain_seconds" "$unprobed_seconds" "$probed_seconds" "$out/unprobed.log" "$out/probed.log" > "$out/summary.json"
-cat "$out/summary.json"
+git rev-parse HEAD > "$out/revision"
+if [ "$integration" = rspec ]; then command+=(--order defined); else command+=(--seed 20261231); fi
+export SUPERCOV_STRONG_JOBS="$jobs"
+export TIMEFORMAT='%3R'
+timeout 120 "${command[@]}" > "$out/plain.log" 2>&1
+index=0
+for version in before after after before; do
+  binary="$SUPERCOV_BIN"
+  if [ "$version" = before ]; then binary="$BEFORE"; fi
+  label="$index-$version"
+  { time SUPERCOV_MUTANTS=1 timeout 180 "$binary" -- "${command[@]}" > "$out/$label.log" 2>&1; } 2> "$out/$label-measured.seconds"
+  { time timeout 480 "$binary" runs latest mutants test --json > "$out/$label-strong.json" 2> "$out/$label-strong.log"; } 2> "$out/$label-strong.seconds"
+  "$binary" runs latest mutants --format jsonl --output "$out/$label.jsonl"
+  mv .supercov "$work/run-$label"
+  index=$((index+1))
+done
+python3 - "$out" <<'PY'
+import sys,json,re,statistics
+from pathlib import Path
+out=Path(sys.argv[1])
+def tests(log):
+    text=log.read_text()
+    result=re.findall(r"^\d+ (?:runs,|examples,).*",text,re.M)
+    assert result and all("0 failures" in line for line in result),log
+    return result
+plain=tests(out/"plain.log")
+rows=[]
+answers=[]
+for f in sorted(out.glob("*.jsonl")):
+    trial=f.stem
+    assert plain==tests(out/(trial+".log")),trial
+    records=[json.loads(line) for line in f.read_text().splitlines()]
+    result=json.loads((out/(trial+"-strong.json")).read_text())["summary"]
+    assert result["mutants"]==len(records)>0 and result["error"]==0 and result["commandExitCode"]==0 and not result["notRun"],result
+    ids={r["id"]: [r["status"],r["weak"],r["strong"]["status"],r["strong"].get("tests")] for r in records}
+    assert len(ids)==len(records) and all(t[2] for t in ids.values())
+    answers.append(ids)
+    def elapsed(key):return float((out/(trial+"-"+key+".seconds")).read_text().strip())
+    rows.append(dict(trial=trial,plain=plain,measured=elapsed("measured"),strong=elapsed("strong"),summary=result))
+    print(trial,rows[-1]["measured"],rows[-1]["strong"],result,flush=True)
+assert len(rows)==4 and all(v.keys()==answers[0].keys() for v in answers)
+differences={k:[a[k] for a in answers] for k in answers[0] if any(a[k]!=answers[0][k] for a in answers)}
+(out/"paired.json").write_text(json.dumps(dict(rows=rows,differences=differences),indent=2))
+assert not differences,len(differences)
+PY
