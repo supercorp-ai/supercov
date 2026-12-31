@@ -1,0 +1,10 @@
+[
+  {
+    "id": "src/FeatureManager.php:191:13-191:58:LogicalAnd:||",
+    "other": "32dd8c26912dbb72ac4672cfead709d3",
+    "file": "src/FeatureManager.php",
+    "original": "2520df7a95ecfbca7f646ad95f80aa7adad3b2a9791af575be2514bbc45ebe3e",
+    "changed": "9ce5fe83ef8441dd24365b5f363589590dadf65c148bb83a15a0e452e1f18044",
+    "test": ".::Tests\\Feature\\DatabaseDriverTest::test_it_serializes_eloquent_models"
+  }
+]

@@ -1,0 +1,258 @@
+[
+  {
+    "id": "src/Integers.php:35:13-35:56:LogicalAnd:||",
+    "other": "60a0e26fbf0378a6896897c12eb8c5ec",
+    "file": "src/Integers.php",
+    "original": "da7bf375d4821b04bd6c472604b83661021789753b7a2ab823a8e9df48404432",
+    "changed": "7db4af2012ff114216513cd8b2775ac1e8d1ea5e70baa234e5330e8f357ef198",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\CachingStreamTest::testCanSeekToReadBytes"
+  },
+  {
+    "id": "src/Response.php:148:13-148:30:LessThan:<=",
+    "other": "735147dd99aed7a67cc9a1c0623fdaf2",
+    "file": "src/Response.php",
+    "original": "ff469d7d182b9ac805b9b09f64b8884c508f64542dde3b5963e22fe91766cbed",
+    "changed": "237d8a4a3339c23ba78fea6f8a4821dcc6b67c4671127f9eeee7b989015106d0",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\MessageTest::testParsesBoundaryResponseStatusCodes"
+  },
+  {
+    "id": "src/Rfc3986.php:162:5-162:47:PublicVisibility:protected",
+    "other": "16af482dbb05509ee5b97bc92e6335d4",
+    "file": "src/Rfc3986.php",
+    "original": "68d39f36b469609c5359ecd6e46d86c93611ded138da7e9a5de4c0eb0ac36288",
+    "changed": "bd6f8de34f927948487b25708ecb52fa1e75ce544afb9ab9b55e095f42928a3c",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\IdnaTest::testUriForMatchesTheConstructorWhenTheHostIsAscii with data set \"IPv6 literal\""
+  },
+  {
+    "id": "src/Rfc3986.php:249:13-249:71:LogicalOr:&&",
+    "other": "d2a0996c9674dae9204b5c67304cbe8d",
+    "file": "src/Rfc3986.php",
+    "original": "68d39f36b469609c5359ecd6e46d86c93611ded138da7e9a5de4c0eb0ac36288",
+    "changed": "5a212b1e46f1a513186c73b10e19ffa874aaab90c951c5ed3d85cd8db5bbe1e9",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\UriTest::testHostMustBeValid with data set \"unterminated bracketed IPv6\""
+  },
+  {
+    "id": "src/Rfc3986.php:260:67-260:88:ConcatOperandRemoval:removed",
+    "other": "7ff8a3b6fbcb2014f4540ddbc9322fd4",
+    "file": "src/Rfc3986.php",
+    "original": "68d39f36b469609c5359ecd6e46d86c93611ded138da7e9a5de4c0eb0ac36288",
+    "changed": "18dc109d23d74900cad284ded991ffd3bae32a0647b52ccecb5a73285340c115",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\UriTest::testRawPathIsDerivedFromUriStringForm"
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:131:70-131:97:LogicalAndSingleSubExprNegation:!is_string($server[$header])",
+    "other": "6af5d861f68f8c014a154be553648416",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "3b4bcdfb9afd394448cd7d652115d2d8e3e9ef28f0776af4fb8ecb2b60051a9a",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsIgnoresNonStringServerHeaders"
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:154:29-154:95:LogicalAnd:||",
+    "other": "2d46bf132a633e74f5de9495ab8467ba",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "80de7445636ba12d55dfde3cc641e06b239ad51790900d7f99015d2484c1d020",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsBuildsAuthorizationHeaderFromServerFallback with data set \"PHP_AUTH_USER fallback without password\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:293:32-293:36:TrueValue:false",
+    "other": "ab991eb1456df016c7c6b8f617e44125",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "12a23beaf387cd216384ba1e7cef5584447ebd6e219c3d696e480e8c4db0f7ef",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobals with data set \"IPv6 local loopback address\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:311:28-311:32:TrueValue:false",
+    "other": "dfe31949b13d1be1c5ab81179c6a05ff",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "1956cd3bdb0d69e4741367ce78ba61a5ba640bbcd297a5d2576124170cab1d0b",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobals with data set \"HTTP_HOST missing -> fallback to SERVER_NAME\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:413:13-413:47:LogicalNot:str_contains($requestTarget, '?')",
+    "other": "0c731ed533867d6391444f44a01bb8e8",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "8e1e85bbaa69954939997062d21a4a788a9934d1b36a7f4895ce104f93a8fe61",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobalsRequestTargetForms with data set \"absolute-form userinfo target uses query string fallback after normalization\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:413:13-413:95:LogicalAndAllSubExprNegation:str_contains($requestTarget, '?'\u2026a9f559b0",
+    "other": "91cb7fb96393aaf092d5ad8a0e3c3db4",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "0cf42ac54a5a432e77ea36e72fb56c9cf2465301adae7b8acb27d29070fe2d71",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobalsRequestTargetForms with data set \"absolute-form userinfo target uses query string fallback after normalization\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:413:76-413:95:NotIdentical:===",
+    "other": "c1b92855559596008dd6676878442e55",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "e508ff31f1ecd2cbe91cd4ad4f87b2609422767fcab69f2cf68c71ed458ca241",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobalsRequestTargetForms with data set \"absolute-form userinfo target uses query string fallback after normalization\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:420:35-420:81:LogicalNot:Rfc9112::isValidRequestTarget($r\u2026cfe70260",
+    "other": "c677a4d660b52cf6985b5e31291c8a4d",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "942806b8e5a1c34eb21fc94ef4415f8e18ba630606ba3b30a9077b455f844fc1",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form zero padded zero port target is preserved before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:421:16-421:77:LogicalOrSingleSubExprNegation:!self::hasEmptyPortInAbsoluteFor\u202627313661",
+    "other": "6339ad4d38ed7c03fc7a48a429ca064f",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "19c514a77c378896da64f1c94dac8b1f85191d44fd71ca7168953cfee8dc59a1",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:423:29-423:91:Ternary:$normalizeRequestTarget ? $reque\u20266708a7bd",
+    "other": "5fa588a0d6eae65ce4145295b0f0f6d3",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "f2483052e50e2b30f5cf1446d666909192c4fd3a7217e9d2a2ceb06b3496b5bf",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:423:55-423:74:CastString:$targetUri",
+    "other": "d24ad6d32d91aacb2db71ea6fb3022f1",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "e0855c0f8f522016c77e584aa1a035be39d46234e268c974b7c5c1dc284343fc",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:449:14-449:44:UnwrapSubstr:$target",
+    "other": "d027bfcbff29c3afa68855093c37cd0b",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "f902b10492fb5890fd4b7c6e6fd387e7f771da9a459de9d6b5d6ffe3ef15ce56",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form userinfo zero padded zero port target preserves raw port in request target\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:455:13-455:38:Identical:!==",
+    "other": "95adfc5fc398f87496cbcb228bdff19e",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "28d01cf4af809cd2aed2773ef081bb2e799e41634325bf94efc1798fc15eaa37",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:459:28-459:29:DecrementInteger:2",
+    "other": "90c21386d9533b3bf02eebd9a044a8c6",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "415a4574ed92d0d1a7ce9d2ae2d98f2ccfe59a43ebbcbf236dd2cf083b86be88",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:459:9-459:29:Assignment:=",
+    "other": "df25736c5791d7e92b26d9f4a6d0d27b",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "13e94f3c49254d4cc886845f906621254edd9a2d18016f71264b2b6cb692861c",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form zero padded zero port target is preserved before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:459:9-459:29:PlusEqual:-=",
+    "other": "57e7f11fce892e7207943edc7578cf00",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "d852c239d31696bf0873f3b032f10288b80a563372b3df2d1e06fdeb51324b2f",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form zero padded zero port target is preserved before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:460:22-460:96:UnwrapSubstr:$target",
+    "other": "6a90bb4f48e7530f88019296e23de6fa",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "4c4578ab30afab89c212d9d216402e7c6d47c02e82b10d9ea8abb6889d390e17",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:461:13-461:30:Identical:!==",
+    "other": "ab18545bb3728b63218f2e749b8d4675",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "3e99064bdc362113be9a4a438a6903d92402d6b4d7eb0782165f89a9a5d126d2",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:470:13-470:30:Identical:!==",
+    "other": "c3d2ee5f3a85372a40c6fc965898af1c",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "53afc7aedb6789d90d5b91fe12c532d40381e6dcc5b70da18f9bce5defe7f3b2",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form empty port target is normalized before malformed SERVER_PORT\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:502:38-502:39:DecrementInteger:1",
+    "other": "329ddddca3cfda48dd7a7b7eb2aa3940",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "05898bc1ed56938e96b8604b3dbce5feda23c319e60d622b25bf59f50238a15d",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testFromGlobalsRequestTargetForms with data set \"absolute-form userinfo target strips fragment from request target\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:510:40-510:41:IncrementInteger:3",
+    "other": "c55e8114737c8bbb929cb54d72524a42",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "6a4e6a2ae9adc3008be80df7b24fca13a18d62a8830d0de6fc2bee010a9a93c4",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobals with data set \"Query string with ?\""
+  },
+  {
+    "id": "src/ServerRequestGlobalsFactory.php:512:58-512:59:DecrementInteger:0",
+    "other": "06eb36314690d4a4947d78cab0e329a1",
+    "file": "src/ServerRequestGlobalsFactory.php",
+    "original": "3dcefcff7d28b5820d41caf13a58342b1d6fb9a106136c69ec5b35156756667b",
+    "changed": "bacf4a861742c8b81aa3ee56dc7ecd03c41b6422f889454aa3c4035d072188ae",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobals with data set \"REQUEST_URI missing query string\""
+  },
+  {
+    "id": "src/StreamTimeout.php:86:20-86:82:LogicalAnd:||",
+    "other": "4b086eb6e83a6188390d626738b96fad",
+    "file": "src/StreamTimeout.php",
+    "original": "de2977b6c8424a693bda7e5e88a0cd6da24cbddedb1e35541601b99bd09973a9",
+    "changed": "1659e1c1ec830bacae660dd3ac41727c24eb900ab46da3ef4863d64c8433fb13",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\StreamTest::testStreamReadingEmptyStringWithoutTimeoutReturnsEmptyString"
+  },
+  {
+    "id": "src/StreamTimeout.php:86:47-86:52:FalseValue:true",
+    "other": "58dcbf74dd71b17841b80860d5d17d61",
+    "file": "src/StreamTimeout.php",
+    "original": "de2977b6c8424a693bda7e5e88a0cd6da24cbddedb1e35541601b99bd09973a9",
+    "changed": "2f5222d88492dc0ea2ba147149f4c61deb2f5c1ccd65da66d1185adc9a1754b9",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\StreamTest::testStreamReadingEmptyStringWithoutTimeoutReturnsEmptyString"
+  },
+  {
+    "id": "src/Uri.php:230:40-230:41:IncrementInteger:1",
+    "other": "33a6616bee334ca8ef3e6e1fe4cfd817",
+    "file": "src/Uri.php",
+    "original": "80f84cf77fef539e683efd1975b2c2ac60a3c8a99785730ef5a87924311d5e18",
+    "changed": "68add2b25d45d6148a9c2f722d73efbd02e0586dec7253dd4de7e585a8f27c8a",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\UriResolverTest::testRelativizeUriWithUniqueTests with data set #9"
+  },
+  {
+    "id": "src/Uri.php:700:26-700:40:LessThan:<=",
+    "other": "ce74fa3bbd97c6ba31bdd82001623f8c",
+    "file": "src/Uri.php",
+    "original": "80f84cf77fef539e683efd1975b2c2ac60a3c8a99785730ef5a87924311d5e18",
+    "changed": "03e826b7eb2bb6d1957f3b544fab9d37ce4077fd160b0a744df3a694bb2cb277",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\ServerRequestTest::testGetUriFromGlobals with data set \"SERVER_PORT with maximum valid port\""
+  },
+  {
+    "id": "src/UriResolver.php:89:5-89:39:PublicVisibility:protected",
+    "other": "980e0f2c50758f45743c1acfbf7fb7d3",
+    "file": "src/UriResolver.php",
+    "original": "db8456b122f9da683ab02d4a1cdce1ef3c361730344f1240edf761acc67966ba",
+    "changed": "c16f195af7fd4b83c23132b52032fbf46b7530359e68af4c74a91bc282feda39",
+    "test": ".::GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharacters with data set #0"
+  }
+]

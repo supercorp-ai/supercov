@@ -1,0 +1,114 @@
+[
+  {
+    "id": "lib/PhpParser/NameContext.php:237:68-237:69:DecrementInteger:0",
+    "other": "1678a5cbbc3c89b1dfa4118d70a4ebbe",
+    "file": "lib/PhpParser/NameContext.php",
+    "original": "3343e0a931414df07484457919adc64c43d75460875588a07a898cc8228eb816",
+    "changed": "260dfc1012e44e7f2c4938c4c2d966f13a0b7bc6d4bb3b7e5d329148fc0b905a",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveNames"
+  },
+  {
+    "id": "lib/PhpParser/NameContext.php:237:68-237:69:IncrementInteger:2",
+    "other": "591f4dddd39b9e8b5378e9f5a0139cbd",
+    "file": "lib/PhpParser/NameContext.php",
+    "original": "3343e0a931414df07484457919adc64c43d75460875588a07a898cc8228eb816",
+    "changed": "3f2a2f046fa8bfc1d8a834a66626fd637b6a06ab87b523dc369af7a5c5095327",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveNames"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:695:16-695:86:ConcatOperandRemoval:removed",
+    "other": "76d542d53c6f8cf90f87b667fbdec631",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "16fb65eec0dcf50132aa3fd33baf93a19d3485fc12bdb16f63c68b6d529af25e",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:695:46-695:50:ConcatOperandRemoval:removed",
+    "other": "b6fe6f1e0dbe865c0342c52e4c24c78b",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "dd8f6dc3266a6a1e3e8794b71a533b49e7bc3b99711da37c11bd265daa6bc1ff",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:695:46-695:80:Concat:$this->p($node->returnType) . ': '",
+    "other": "0f357036b1d1762924ae025e3cc00efd",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "008e7220741bf3072aa77ce5ae67e6ac110652e62e27b87dcb2c5249d228b46c",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:695:53-695:80:ConcatOperandRemoval:removed",
+    "other": "9e6f4d8db3839adaed4e954c65d8360b",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "8fe30d815d4a0b2e81e54c77b62eabc5101a6e089521d8a32f1e28feb2c3234a",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:816:16-816:100:ConcatOperandRemoval:removed",
+    "other": "d4f1b4422b30f5afa31cda574374ab6c",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "a6bd0f0ae4d8ce0340f147f2231e467e28a8921ec821f74e4cb0acbbfcfef5f9",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:816:42-816:53:ConcatOperandRemoval:removed",
+    "other": "b6ed3bb17615fc10c3f5a6e2a25a2653",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "259822e77f6448df52f5434d57827f048de835869e94354112142820910c9435",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:816:42-816:94:Concat:$this->pCommaSeparated($node->ex\u2026697e16a2",
+    "other": "c506cf464c9715e9c6ee880d673fe2eb",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "18eaf4dc4c6ff100c1e0fceca5fef4349d1f597a8d86904846b8c9dd0977e535",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:816:56-816:94:ConcatOperandRemoval:removed",
+    "other": "af9680fdaaf9d61befa45d26431d6225",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "76622104f25ce5a99efa1a27b9cda392647fc225c7285a72da0ec8e6adda06e9",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:821:16-821:53:ConcatOperandRemoval:removed",
+    "other": "3dfc2da8b59f9aedc6323d1c17667f9d",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "4805b1c354f4cc50d93cd9a924b5b6f5eaf7c56239e1b6643e13c8f4ce60a2a8",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:821:16-822:23:Concat:'enum ' . $this->pAttrGroups($no\u202686a9ba68",
+    "other": "f5ac703afafdca98b77b17a7a3221c55",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "822ed716df6f907d7b73c7dc7abae300097e7dfd87f776676f73046c351a100a",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:839:16-839:53:ConcatOperandRemoval:removed",
+    "other": "0e76b237b5b0f0ad04ff3f328ce3d89a",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "4cbf916b409354b16b9988fe4bdf2d98662d6a60d48b54721ef7f8b632aef7a0",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  },
+  {
+    "id": "lib/PhpParser/PrettyPrinter/Standard.php:839:16-840:23:Concat:'case ' . $this->pAttrGroups($no\u2026a5a721e0",
+    "other": "42ef9daf8e6e4910518c41986f9166cc",
+    "file": "lib/PhpParser/PrettyPrinter/Standard.php",
+    "original": "a0b4899c4c0aa13808e6ec6372f366526c4f8291f23c235f1d6e965d6a42b5f6",
+    "changed": "847b1cab87659c0dd10a8e60b7fe2b6750d327fd9bbffcfbb70b9ca03393ec5e",
+    "test": ".::PhpParser\\NodeVisitor\\NameResolverTest::testResolveLocations"
+  }
+]
