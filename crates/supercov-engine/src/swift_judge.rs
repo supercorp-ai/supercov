@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -392,6 +392,62 @@ fn run(
         hosts: crate::xcode_judge::settled(&built, crate::xcode_judge::hosts_of(&built.place)),
         built: &built,
     };
+    for item in judged.iter().filter(|item| {
+        item.id
+            .contains("Utilities/FileIO.swift:186:35-186:38:SwapRangeOperator")
+    }) {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/range-observations.jsonl")
+            .unwrap();
+        let names = |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|&i| trial.tests[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        let involved = trial
+            .tests
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                (t.name.contains("testByteRangeServesExactly")
+                    || t.name.contains("testInvalidRangeHeaderDoesNotCrash"))
+                .then_some(i)
+            })
+            .collect::<Vec<_>>();
+        writeln!(log, "{}", json!({"selected": names(&item.tests), "direct": names(&involved), "outside": item.outside, "number": item.number})).unwrap();
+        let mut groups = vec![item.tests.clone(), involved.clone()];
+        groups.extend(involved.iter().map(|&i| vec![i]));
+        for (index, group) in groups.iter().enumerate() {
+            for start in trial.starts_of(group, false) {
+                for round in 0..12 {
+                    let mut settings = [NONE, item.number];
+                    if round % 2 != 0 {
+                        settings.reverse();
+                    }
+                    for setting in settings {
+                        let outcome = trial.one(&start, setting);
+                        writeln!(log, "{}", json!({"round": round, "group": index, "changed": setting == item.number, "outcome": format!("{outcome:?}")})).unwrap();
+                    }
+                }
+            }
+        }
+        for round in 0..6 {
+            let verdict = trial.tried(item);
+            let confirms = match &verdict {
+                Said::Killed { by, .. } => trial.again(item, *by),
+                _ => false,
+            };
+            writeln!(
+                log,
+                "{}",
+                json!({"repeat": round, "verdict": format!("{verdict:?}"), "confirms": confirms})
+            )
+            .unwrap();
+        }
+    }
     let judging = Instant::now();
     let doubts = trial.judge_all(&judged, workers, limit);
     results.line(&json!({
@@ -791,6 +847,16 @@ impl Trial<'_> {
             let early = self.short_failure(mutant);
             let confirmed = early.is_some();
             let said = early.unwrap_or_else(|| self.tried(mutant));
+            if mutant
+                .id
+                .contains("Utilities/FileIO.swift:186:35-186:38:SwapRangeOperator")
+            {
+                let mut log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open("/tmp/range-observations.jsonl")
+                    .unwrap();
+                writeln!(log, "{}", json!({"concurrent": format!("{said:?}")})).unwrap();
+            }
             let Said::Killed { line, by } = &said else {
                 if matches!(said, Said::Late(_)) && self.held_up(mutant, 2) {
                     alone
@@ -956,6 +1022,16 @@ impl Trial<'_> {
             duration_ms: started.elapsed().as_millis() as u64,
             reason,
         };
+        if mutant
+            .id
+            .contains("Utilities/FileIO.swift:186:35-186:38:SwapRangeOperator")
+        {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open("/tmp/range-observations.jsonl")
+                .unwrap();
+            writeln!(log, "{}", json!({"recorded": format!("{said:?}")})).unwrap();
+        }
         self.results.record(mutant.id, &verdict);
     }
 
