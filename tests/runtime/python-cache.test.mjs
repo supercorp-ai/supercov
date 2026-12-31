@@ -541,7 +541,10 @@ index = probes.index_plan({'root': '.', 'files': {'m.py': {'matches': [{
 file = index.files['m.py']
 tree = probes.instrument(ast.parse(source), file)
 namespace = {}
-hits = bytearray(index.slot_bytes)
+class Slot(bytearray):
+    @property
+    def seen(self): return [False] * len(self), object(), self
+hits = Slot(index.slot_bytes)
 probes.hits_get = lambda: hits
 # What the runtime does as it installs: probed code reads its probes there.
 import builtins
@@ -591,7 +594,7 @@ class Slot:
     def __setitem__(self, k, value): stores.append(names[k])
     # A list no hit is in yet, for each function that asks.
     @property
-    def seen(self): return dict.fromkeys(names), object(), self
+    def seen(self): return dict.fromkeys(names, False), object(), self
 slot = Slot()
 stub = types.SimpleNamespace(hits_var=types.SimpleNamespace(get=lambda: slot))
 builtins.__supercov_probes__ = types.SimpleNamespace(**{name: None for name in probes.PROBE_NAMES})
@@ -731,11 +734,11 @@ from supercov_instrument import _Inserter
 class Slot(dict):
     @property
     def seen(self):
-        return seen, self.mark, self
+        return self.mark, seen, self
 
 def fresh():
     slot = Slot()
-    slot.mark = object()
+    slot.mark = [False] * 100
     return slot
 
 def hits():
@@ -804,7 +807,7 @@ tree = instrument("""def called():
 exec(compile(tree, 'file.py', 'exec'))
 for _ in range(2):
     slot = Counting()
-    slot.mark = object()
+    slot.mark = [False] * 100
     assert called() == called() == 5
     assert set(slot) == {2, 3, 4, 5, 6}
 

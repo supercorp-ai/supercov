@@ -452,8 +452,8 @@ class _Hits(mmap.mmap):
     context, and the file it maps.
     """
 
-    # What a function takes of its context's slot as it begins: the list of
-    # which mark each byte was last stored for, this context's mark, and the
+    # What a function takes of its context's slot as it begins: its byte
+    # markers, the reference used to find held frames, and the
     # slot itself.
     __slots__ = ("context", "states", "recorded", "path", "descriptor", "shared", "seen")
 
@@ -641,10 +641,11 @@ class Runtime:
         # the interpreter counts along the way.
         # A slot holds itself once more, in `seen`.
         self.free_refs = self._holders([object()], 0) + 1
-        # Which mark each byte was last stored for, in the whole process: a
-        # context that stores between two hits of another only has the second
-        # stored again.
-        self.last: list = [None] * self.slot_bytes
+        # A reference from each held frame lets a phase switch find it.
+        self.last = object()
+        # Keep room for background and current work. Other concurrent
+        # contexts can write straight through when the lists are full.
+        self.mark_limit = max(2, 262144 // self.slot_bytes)
         self.last_refs = _getrefcount(self.last)
         # The locals to replace in a function that goes on in another context,
         # by its code: most have none.
@@ -1441,7 +1442,8 @@ class Runtime:
         slot.recorded = b""
         slot.states = [None] * len(self.probe_decisions)
         slot[0:8] = context.to_bytes(8, "little")
-        slot.seen = (self.last, object(), slot)
+        marks = [False] * self.slot_bytes if len(self.live_slots) < self.mark_limit else _Always()
+        slot.seen = (marks, self.last, slot)
         self.live_slots.append(slot)
         return slot
 
@@ -1456,7 +1458,11 @@ class Runtime:
         another's."""
         import supercov_probes
 
-        stands_in = {supercov_probes.OWN: _Current(self.hits_var.get), supercov_probes.LAST: _Always()}
+        stands_in = {
+            supercov_probes.OWN: _Current(self.hits_var.get),
+            supercov_probes.LAST: _Always(),
+            supercov_probes.MARK: None,
+        }
         while frame is not None and holding > 0:
             code = frame.f_code
             names = self.held_names.get(code)

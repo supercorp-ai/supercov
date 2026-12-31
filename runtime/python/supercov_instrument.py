@@ -674,16 +674,9 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def _hold(self, body: list, position: int) -> None:
-        """Have a function with a loop take its slot once, `last, mark, own =
-        hits().seen`, for its hits to store into: fetching it, a call, is most
-        of what a store costs. Each probe first asks whether its byte was
-        last stored for this very slot, `if last[k] is not mark: own[k] = 1;
-        last[k] = mark`. A test can call the same function in a loop of
-        its own, so the probes outside the loop can repeat too.
-
-        A byte is in the slot as soon as anything has reached it, as ever: a
-        process that is killed keeps it. Nothing is cleared between tests:
-        each slot's context brings a mark of its own.
+        """Keep the current slot for a loop or several hits in one call.
+        In each slot's own list, None means we already wrote the byte
+        into the mapped file. Write first so a killed process keeps it.
 
         The locals are deleted on the way out: an exception's traceback keeps
         the frame, and shows what is in it.
@@ -692,7 +685,7 @@ class _Inserter(ast.NodeTransformer):
         repeated: list = []
         suspends: list = []
         self._hits_of(body, once, repeated, suspends)
-        if len(repeated) < FEWEST_REPEATED:
+        if len(repeated) < FEWEST_REPEATED and (len(once) + len(repeated) < 4 or suspends):
             return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
         line, column = body[position].lineno, body[position].col_offset
@@ -710,7 +703,7 @@ class _Inserter(ast.NodeTransformer):
             # read it, no visitor changes it after this.
             byte = hit._scv_byte.slice
             seen = ast.Name(id=last, ctx=_LOAD, **at)
-            tick = ast.Name(id=mark, ctx=_LOAD, **at)
+            tick = ast.Constant(value=None, **at)
             check = ast.Subscript(value=seen, slice=byte, ctx=_LOAD, **at)
             write = ast.Subscript(value=seen, slice=byte, ctx=_STORE, **at)
             other = ast.Compare(left=check, ops=[ast.IsNot()], comparators=[tick], **at)
