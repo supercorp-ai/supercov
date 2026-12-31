@@ -4,7 +4,7 @@
 # differ by more than the tools do. Every run starts from a fresh checkout
 # with nothing built; the crates it needs are downloaded before.
 #   paired.sh <crate> <supercov> <out> <rounds>
-# JOBS mutants at once by either tool. Writes <out>/times.jsonl.
+# JOBS mutants at once by either tool. Writes times.jsonl and agreement.json.
 set -euo pipefail
 crate=$1 supercov=$(realpath "$2") out=$3 rounds=$4
 here=$(cd "$(dirname "$0")" && pwd)
@@ -36,7 +36,12 @@ for round in $(seq "$rounds"); do
     end=$(date +%s.%N)
     echo "{\"tool\":\"$tool\",\"round\":$round,\"seconds\":$(echo "$end - $start" | bc),\"exit\":$status}" | tee -a "$out/times.jsonl"
     tail -3 "$log/log.txt"
+    if [ "$tool" = supercov ] && [ "$status" = 0 ]; then
+      # Capture the per-mutant verdicts after stopping the clock.
+      "$supercov" runs latest mutants --format jsonl --output "$log/mutants.jsonl"
+    fi
     cd "$work"
     rm -rf "${work:?}/project"
   done
 done
+node "$here/paired.mjs" "$out" "$rounds"
