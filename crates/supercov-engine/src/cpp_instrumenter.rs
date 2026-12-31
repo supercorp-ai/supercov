@@ -1006,10 +1006,6 @@ impl<'s> Collector<'s> {
         }
     }
 
-    fn closes_range(&self, end: usize) -> bool {
-        end > 0 && self.source[end - 1] == b'\n' && self.masked.text[end - 1] == b'}'
-    }
-
     /// Whether a node is a statement in the file as well as to the parser,
     /// which makes one of anything where it lost its way.
     fn stands_alone(&self, node: Node) -> bool {
@@ -1027,7 +1023,11 @@ impl<'s> Collector<'s> {
         let ends = tokens.last().map(|token| token.end);
         // The block around a conditional range-for body ends on the
         // newline after #endif. The directive token stops just before it.
-        let past = if self.closes_range(end) { end - 1 } else { end };
+        let past = if self.masked.closes_range(self.source, end) {
+            end - 1
+        } else {
+            end
+        };
         follows
             && (begins, ends) == (Some(start), Some(past))
             && self.lexed.text(first) != b"else"
@@ -1527,7 +1527,7 @@ impl<'s> Collector<'s> {
             // The parser grouped alternative range-for bodies. Put real
             // braces outside the directives and give each statement its own
             // probe, even in a header compiled with different definitions.
-            if self.closes_range(node.end_byte()) {
+            if self.masked.closes_range(self.source, node.end_byte()) {
                 let numbers = self.enclose(node, first);
                 let end = self.block(&statements(node), Vec::new(), node);
                 return (end, numbers);

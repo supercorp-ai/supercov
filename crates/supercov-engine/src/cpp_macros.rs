@@ -169,6 +169,13 @@ pub(crate) struct Masked {
     pub(crate) unread: Vec<(usize, usize)>,
 }
 
+impl Masked {
+    /// Only a brace put in place of a newline ends a group of range bodies.
+    pub(crate) fn closes_range(&self, source: &[u8], end: usize) -> bool {
+        end > 0 && source[end - 1] == b'\n' && self.text[end - 1] == b'}'
+    }
+}
+
 /// Words that leave a statement before its end.
 const JUMPS: &[&[u8]] = &[
     b"return",
@@ -1700,9 +1707,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newline_after_the_choice_closes_the_range() {
+        let source = "for (int a : b)\n#if A\ng();\n#else\nh();\n#endif\n}\n";
+        let read = masked("", source);
+        let stops = (0..=source.len())
+            .filter(|&end| read.closes_range(source.as_bytes(), end))
+            .collect::<Vec<_>>();
+        assert_eq!(stops, [source.len() - 2]);
+        assert!(read.unread.is_empty());
+    }
+
+    #[test]
     fn only_a_complete_choice_of_single_range_bodies_can_be_grouped() {
         for source in [
             ")\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int n = x ? 1 : 0; n; --n)\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int a : b)/* next */\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\n{ g(); }\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\n(*a)();\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\ng(\n#if X\na\n#endif\n);\n#else\nh();\n#endif\n",
             "for (;;)\n#if A\ng();\n#else\nh();\n#endif\n",
             "for (int a : b)\n#if A\ng(); k();\n#else\nh();\n#endif\n",
             "for (int a : b)\n#if A\ng();\n#else\n#endif\n",
@@ -1713,7 +1736,11 @@ mod tests {
         ] {
             let read = masked("", source);
             assert_eq!(read.unread.len(), 1, "{source}");
-            assert!(!read.text.contains(&b'{'), "{source}");
+            for (at, &byte) in read.text.iter().enumerate() {
+                if byte == b'{' {
+                    assert_eq!(source.as_bytes()[at], byte, "{source}");
+                }
+            }
         }
     }
 
