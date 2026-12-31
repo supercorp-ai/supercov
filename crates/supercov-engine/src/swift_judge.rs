@@ -1684,6 +1684,8 @@ mod tests {
         // Test 5 did not pass here. Of the two without their own evidence
         // only test 3 reached the switch. One more did so outside the plan.
         assert_eq!(select(&candidates, &places, &mut ran), [3, 1, 5, 2, 4]);
+        // Without any prior candidates the new run can still find tests.
+        assert_eq!(select(&[], &places, &mut [false, true, true]), [1, 2]);
     }
 
     #[test]

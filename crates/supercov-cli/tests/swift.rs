@@ -1230,8 +1230,13 @@ final class StockTests: XCTestCase {
         _ = ready()
     }
     func testRead() { _ = ready() }
-    func testRare() {
-        if ProcessInfo.processInfo.environment["PASS"] == "" { XCTAssertTrue(rare()) }
+    // Coverage names this test. It skips both runs with the switches
+    // present, so neither of them can use it to judge the change.
+    func testRare() throws {
+        if ProcessInfo.processInfo.environment["PASS"] != "" {
+            throw XCTSkip("Only the initial run checks this value")
+        }
+        XCTAssertTrue(rare())
     }
     func testRounds() { XCTAssertEqual(rounds(3), 3) }
     func testInTime() {
@@ -1295,7 +1300,14 @@ final class CFreshTests: XCTestCase {
     // One that a crash showed names the test that ran.
     let last = project.supercov(&["runs", "latest", "mutants", "--limit", "0", "--json"]);
     let last = last.json()["data"]["mutants"].to_string();
-    contains_all(&last, &["StockTests/testLast", "the compiler refused it: "]);
+    contains_all(
+        &last,
+        &[
+            "StockTests/testLast",
+            "the compiler refused it: ",
+            "no test reached it when the tests ran for this pass",
+        ],
+    );
 }
 
 /// Swift Testing can run tests together. One pass then need not expose
