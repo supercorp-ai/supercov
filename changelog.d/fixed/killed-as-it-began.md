@@ -1,1 +1,0 @@
-- A Python, Ruby or Swift run no longer fails and loses its coverage when a test kills a program just as it starts, and a Go run no longer does when a test binary is killed while writing its results.

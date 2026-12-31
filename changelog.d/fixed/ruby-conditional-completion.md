@@ -1,1 +1,0 @@
-- Ruby coverage now measures both paths through a final conditional return with a value in a `begin` body, including `return value if condition` and `return value unless condition`.

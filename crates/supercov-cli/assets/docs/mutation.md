@@ -1642,59 +1642,68 @@ are in an `assert`. These verdicts of Mull's are from one more run that no
 time counts, with every mutant in every program: as it is timed above, it
 passes over some that the tests reach.
 
-### Swift, against Muter 17
+### Swift, against Muter
 
-On GitHub's `ubuntu-24.04` runners (4 CPUs) with Swift 6.4.4, the tools
-took turns on one machine per package. Times are medians of three timed
-runs from checkout to last verdict, including builds. We used Muter at
-`c2125526` because release 17 does not build on Linux.
+In the [31 December comparison](https://github.com/supercorp-ai/supercov/actions/runs/52886111730)
+the two tools took turns on a four-core Linux runner per package with
+Swift 6.4.4. We used Muter at `c2125526` because release 17 does not build
+on Linux. The median of three runs includes building and running the tests.
+We excluded the initial warm-up and any run that crashed before reporting
+verdicts. A timeout counts as killed in the comparison. The two packages
+that use XCTest have [newer swift-algorithms](https://github.com/supercorp-ai/supercov/actions/runs/52906799134)
+and [swift-collections](https://github.com/supercorp-ai/supercov/actions/runs/52903230307)
+results with the extra checks for guard conditions.
 
 | Package | Mutants, Muter / Supercov | Joined | Same verdict in rounds 1 / 2 / 3 | Muter | Supercov |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| swift-log | 58 / 215 | 56 | 56 / 56 / 56 | 79.2 s | 61.8 s |
-| swift-argument-parser | 221 / 384 | 219 | 219 / 219 / 219 | 1,102.1 s | 212.7 s |
-| Vapor's utilities | 98 / 265 | 97 | 92 / 92 / 89 | 1,173.9 s | 901.9 s |
-| swift-algorithms | 16 / 922 | 12 | 12 / 12 / 12 | 108.6 s | 224.7 s |
-| swift-collections' deques | 95 / 1,237 | 18 | 18 / 18 / 18 | 688.6 s | 1,094.5 s |
+| swift-log | 58 / 215 | 56 | 56 / 56 / 56 | 114.5 s | 78.8 s |
+| swift-argument-parser | 221 / 384 | 219 | 219 / 219 / 219 | 1,176.3 s | 240.8 s |
+| Vapor's utilities | 98 / 265 | 97 | 95 / 93 / 94 | 1,012.7 s | 819.8 s |
+| swift-algorithms | 16 / 922 | 12 | 12 / 12 / 12 | 114.1 s | 206.2 s |
+| swift-collections' deques | 95 / 1,237 | 18 | 18 / 18 / 18 | 913.5 s | 1,247.7 s |
 
-Muter compiles all its changes together. To get a build we first disabled
-77 changes in Vapor, 817 in swift-algorithms and 979 in swift-collections.
-Muter's time excludes this preparation. Supercov handles compiler refusals
-itself. In swift-collections an `#if` excludes 77 of Muter's 95 changes from
-the build. Muter counted them as survivors. Supercov left them out.
+Muter compiles its changes together. To get a build we disabled operators
+at particular lines. We used 78 such exclusions in swift-log, 47 in
+swift-argument-parser, 77 in Vapor, 817 in swift-algorithms and 979 in
+swift-collections. Muter also left out `StreamLogHandler.swift`. Its times
+exclude this preparation. Supercov handles compiler refusals itself.
+In three cases in swift-argument-parser and ten in swift-collections, the
+compiler rejected the code that switches between the original and the
+changed version. Supercov reported these as errors.
+In swift-collections an `#if` kept 77 of Muter's 95 changes out of the
+build. Muter counted them as survivors. Supercov left them out.
 
-The [30 December comparison](https://github.com/supercorp-ai/supercov/actions/runs/52790632259)
-covers swift-log, swift-argument-parser, swift-algorithms and the deques in
-swift-collections. The [Vapor runs](https://github.com/supercorp-ai/supercov/actions/runs/52140802212)
-are from 27 December. We paired each timed Muter run with the corresponding
-timed Supercov run and excluded Supercov's warm-up.
-A timeout counts as killed.
-For each shared change we checked that the two edits produced identical
-source, including spaces in strings and line breaks. A run that crashed
-before producing verdicts was repeated and excluded from the times.
+We paired the two runs in each round and checked that every shared edit
+produced identical source, including spaces in strings and line breaks.
+The tools agreed on all 305 shared edits outside Vapor in each round.
 
-The two tools agreed in every round on all 305 shared edits in the four
-packages we reran. Agreement does not guarantee a repeatable result.
-For `<` replaced with `<=` at `SplitArguments.swift` line 547 both tools
-reported killed, survived, then killed. In a
-[plain replay](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
-the same change gave one index error and two passes. In swift-algorithms
-removing a sort on line 53 of `MinMax.swift` survived twice and was killed
-once. This edit was outside the 12 shared by the tools.
+Only Supercov tried two changes to the guard on line 331 of
+`MinMax.swift` in swift-algorithms. Both sent the largest integer to
+`reserveCapacity`. With [the comparison reversed](https://github.com/supercorp-ai/supercov/actions/runs/52899252288),
+five tests passed together on all 24 direct source replays. The test
+that requests the maximum count failed on its own all 24 times.
+Supercov caught both changes in all three timed rounds.
 
-On Vapor the tools disagreed on 13 distinct changes. We
-[applied each one separately](https://github.com/supercorp-ai/supercov/actions/runs/52774356413)
-and ran all 584 tests three times. Twelve changes passed every time, as
-Supercov reported. Replacing `..<` with `...` on line 186 of `FileIO.swift`
-made the byte-range test fail in all three runs. Muter caught this change
-in all three rounds. Supercov caught it twice and **missed it in round
-three**. Supercov recorded 29 selected tests in each round.
+Two other edits in that package varied. Removing a sort on line 26 of
+`MinMax.swift` survived twice and was caught once. With shuffled inputs
+the [direct edit](https://github.com/supercorp-ai/supercov/actions/runs/52905874360)
+failed nine times in 120 runs of the test. Changing `<` to `<=` on
+line 437 of `Permutations.swift` hit the 17 second limit once and passed
+twice in about 16.5 seconds.
 
-In a [follow-up](https://github.com/supercorp-ai/supercov/actions/runs/52786012850)
-Supercov selected both range tests. The 29 selected tests passed 12 times
-without the change and failed all 12 times with it. Running just the two
-range tests together with plain `swift test` gave ten passes without the
-change, then eight failures and two passes with it.
+On Vapor the tools disagreed on six distinct edits. We applied each one
+to the source and ran all 660 tests three times. Five passed every time,
+as Supercov reported. The sixth replaced `..<` with `...` on line 186 of
+`FileIO.swift`. The byte range then included one extra byte. The plain
+suite passed once and failed twice. Muter caught this change twice.
+Supercov caught it in all three rounds, with 29 tests selected each time.
+
+An [earlier build](https://github.com/supercorp-ai/supercov/actions/runs/52849448834)
+missed that change in all three rounds. In a
+[separate comparison](https://github.com/supercorp-ai/supercov/actions/runs/52882944704)
+the earlier build missed it again. Rechecking a passing Swift Testing
+group after other workers finished caught it three times in three tries.
+A test that only fails some of the time can still pass every replay.
 
 ## Cost, and turning it off
 

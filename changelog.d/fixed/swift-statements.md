@@ -1,1 +1,0 @@
-- Swift coverage now distinguishes the statement that trapped from the statements that never ran, including those after the call in the caller.

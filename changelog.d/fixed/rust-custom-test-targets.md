@@ -1,1 +1,0 @@
-- Rust coverage and mutation testing run Cargo targets with `harness = false` as one test per executable. Previously, a program that used the first argument as a filter could silently skip its tests.

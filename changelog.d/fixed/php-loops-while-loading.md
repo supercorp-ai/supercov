@@ -1,1 +1,0 @@
-- `supercov mutants` no longer says of a PHP mutant that a loop did not end where it takes many turns of loops just to build the test suite, as with thousands of computed data sets. Its tests now run and decide.

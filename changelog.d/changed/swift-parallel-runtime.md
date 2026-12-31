@@ -1,1 +1,0 @@
-- A first `swift test` on Linux builds Supercov’s test observer while the source rewriter compiles. That saved about three seconds each on Rainbow and swift-log in three paired runs.
