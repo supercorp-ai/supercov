@@ -781,11 +781,16 @@ fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usiz
 
 /// XCTest can hang before reaching a quick assertion. Limit the extra
 /// work to one case, and avoid repeating a short group already tried.
-fn quick_case(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Option<usize> {
-    if tests.len() < 2 || !first_group(tests, &milliseconds).is_empty() {
+fn quick_case(number: u32, group: &[usize], tests: &[Test]) -> Option<usize> {
+    // A passing control must never become a retry of the changed code.
+    if number == NONE || group.len() < 2 || !tests[group[0]].is_xctest {
         return None;
     }
-    tests
+    let milliseconds = |i: usize| tests[i].milliseconds;
+    if !first_group(group, milliseconds).is_empty() {
+        return None;
+    }
+    group
         .iter()
         .copied()
         .min_by_key(|&test| milliseconds(test))
@@ -1103,14 +1108,11 @@ impl Trial<'_> {
                 _ if !self.passes(&start) => unclear = true,
                 Ended::Late(why) => {
                     // Both attempts timed out and this group passed unchanged.
-                    // A control must never become a retry of the changed code.
-                    if mutant.number != NONE && self.tests[start.tests[0]].is_xctest {
-                        let quick = quick_case(&start.tests, |i| self.tests[i].milliseconds);
-                        if let Some(kill) =
-                            quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)))
-                        {
-                            return kill;
-                        }
+                    let quick = quick_case(mutant.number, &start.tests, &self.tests);
+                    if let Some(kill) =
+                        quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)))
+                    {
+                        return kill;
                     }
                     return Said::Late(why);
                 }
@@ -1829,8 +1831,18 @@ mod tests {
 
     #[test]
     fn only_a_quick_case_skipped_by_the_first_group_is_retried() {
-        let costs = [0, 50, 100, 500, 51];
-        let quick = |order: &[usize]| quick_case(order, |test| costs[test]);
+        let mut tests = [0, 50, 100, 500, 51, 1, 2].map(|milliseconds| Test {
+            name: String::new(),
+            id: String::new(),
+            is_xctest: true,
+            milliseconds,
+            place: None,
+        });
+        tests[5].is_xctest = false;
+        tests[6].is_xctest = false;
+        let quick = |order: &[usize]| quick_case(0, order, &tests);
+        assert_eq!(quick_case(NONE, &[1, 2], &tests), None);
+        assert_eq!(quick(&[5, 6]), None);
         assert_eq!(quick(&[2, 1, 0]), Some(0));
         assert_eq!(quick(&[1, 2]), Some(1));
         assert_eq!(quick(&[0, 3]), None);

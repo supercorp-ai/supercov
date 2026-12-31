@@ -2418,8 +2418,6 @@ mod tests {
         }
     }
 
-    /// The rewriter's answer is checked, and so is what it is said to have
-    /// written.
     #[cfg(unix)]
     #[test]
     fn an_edit_outside_the_mutation_plan_still_changes_the_build() {
@@ -2441,6 +2439,8 @@ mod tests {
         assert_ne!(first, state(b"let value = 2"));
     }
 
+    /// The rewriter's answer is checked, and so is what it is said to have
+    /// written.
     #[cfg(unix)]
     #[test]
     fn a_rewriter_that_goes_wrong_is_an_error() {
