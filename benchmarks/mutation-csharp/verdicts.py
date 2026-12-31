@@ -1,43 +1,17 @@
 """Match each change at most once and compare both timed runs with Stryker.NET."""
 import json
 import re
-from collections import defaultdict
-
-FOUND = {"killed", "timeout", "Killed", "Timeout"}
-NOT_FOUND = {"survived", "no-coverage", "not-reached", "not-infected", "Survived", "NoCoverage"}
-# Stryker.NET's names, by how they begin, as Supercov has them.
-OPERATORS = [
-    ("Arithmetic", "ArithmeticOperator"),
-    ("Array init", "ArrayDeclaration"),
-    ("Collection init", "ArrayDeclaration"),
-    ("BitwiseNot", "UnaryOperator"),
-    ("Bitwise", "BitwiseOperator"),
-    ("Block", "BlockStatement"),
-    ("Boolean", "BooleanLiteral"),
-    ("LogicalNot", "BooleanLiteral"),
-    ("Conditional", "ConditionalExpression"),
-    ("Negate", "ConditionalExpression"),
-    ("Equality", "EqualityOperator"),
-    ("Linq", "MethodExpression"),
-    ("Logical", "LogicalOperator"),
-    ("Null coal", "CoalesceOperator"),
-    ("Object init", "ObjectLiteral"),
-    ("Remove checked", "CheckedExpression"),
-    ("Statement", "Statement"),
-    ("String", "StringLiteral"),
-    ("Unary", "UnaryOperator"),
-    ("Post", "UpdateOperator"),
-    ("Pre", "UpdateOperator"),
-]
+from collections import Counter, defaultdict
 
 COMMENT = "// Stryker disable once all : copied by a source generator"
 
 
 def stryker_rows(file, entry, annotated):
     """Stryker.NET reports lines in the copy with our extra comments."""
+    text = entry["source"].removeprefix("\ufeff")
     added = set()
     if annotated:
-        added = {n for n, line in enumerate(entry["source"].split("\n"), 1) if line.strip() == COMMENT}
+        added = {n for n, line in enumerate(text.split("\n"), 1) if line.strip() == COMMENT}
 
     def position(where):
         line = where["line"]
@@ -47,14 +21,15 @@ def stryker_rows(file, entry, annotated):
 
     for mutant in entry["mutants"]:
         at = mutant["location"]
-        place = (file, *position(at["start"]), *position(at["end"]))
-        yield place, mutant["mutatorName"], mutant["replacement"], mutant["status"]
+        start, end = at["start"], at["end"]
+        place = (file, *position(start), *position(end))
+        raw = (file, start["line"], start["column"], end["line"], end["column"])
+        left, right = offsets(text, raw)
+        yield place, text[left:right], mutant["replacement"], mutant["status"], mutant["mutatorName"]
 
 
-def edited(source, place, code):
-    """Roslyn's columns count UTF-16 code units. Keep the original BOM and line endings."""
-    bom = b"\xef\xbb\xbf" if source.startswith(b"\xef\xbb\xbf") else b""
-    text = source[len(bom):].decode()
+def offsets(text, place):
+    """Roslyn's columns count UTF-16 code units, excluding a leading BOM."""
     lines = text.split("\n")
 
     def index(line, column):
@@ -70,6 +45,16 @@ def edited(source, place, code):
     start, end = index(line, column), index(end_line, end_column)
     if start >= end:
         raise ValueError(f"empty or reversed change at {place}")
+    return start, end
+
+
+def edited(source, place, original, code):
+    """Check the replay clone before changing it, retaining its BOM and line endings."""
+    bom = b"\xef\xbb\xbf" if source.startswith(b"\xef\xbb\xbf") else b""
+    text = source[len(bom):].decode()
+    start, end = offsets(text, place)
+    if text[start:end] != original:
+        raise ValueError(f"source differs at {place}")
     return bom + (text[:start] + code + text[end:]).encode()
 
 
@@ -118,68 +103,69 @@ def verdicts(listed):
     return rows
 
 
-def operator(theirs):
-    if "AssignmentExpression to" in theirs:
-        return "AssignmentOperator"
-    return next((ours for begins, ours in OPERATORS if theirs.startswith(begins)), theirs)
-
-
-def is_same(ours, theirs):
-    """Whether two mutants of one place and operator are one: `ours` is a
-    replacement's short name, `theirs` a mutator and the code it puts there."""
-    mutator, code = theirs
-    if mutator.startswith("Conditional ("):
-        return f"({ours})" in mutator
-    if mutator.startswith("Negate"):
-        return ours == "negated"
-    return f" {ours} " in code
-
-
-def joined(ours, theirs):
-    there = defaultdict(list)
-    seen = set()
-    for place, mutator, code, status in theirs:
-        if status != "Ignored":
-            if (place, mutator, code) in seen:
-                raise ValueError(f"duplicate Stryker.NET change at {place}")
-            seen.add((place, mutator, code))
-            there[(place, operator(mutator))].append((mutator, code, status))
-    here = defaultdict(list)
-    for id, status in ours:
-        found = re.fullmatch(r"(.*?):(\d+):(\d+)-(\d+):(\d+):([^:]*):(.*)", id, re.S)
-        file, *place, kind, new = found.groups()
-        kind = "Statement" if kind in ("CallExpression", "JumpStatement") else kind
-        here[((file, *map(int, place)), kind)].append((new, status))
-    matched = set()
-    for key, mutants in here.items():
-        others = there.get(key, [])
-        for new, status in mutants:
-            is_alone = len(mutants) == len(others) == 1
-            pairs = others if is_alone else [other for other in others if is_same(new, other[:2])]
-            if len(pairs) == 1:
-                other = key, pairs[0][:2]
-                if other in matched:
-                    raise ValueError(f"ambiguous match at {key}")
-                matched.add(other)
-                yield key, new, status, pairs[0]
-
-
-
-def compare(first, again, theirs):
+def compare(first, again, theirs, edits):
+    """Join by full source edit. Do not infer identity from an operator or a display label."""
     if first.keys() != again.keys():
         raise ValueError("the mutants changed between rounds")
+    missing = first.keys() - edits.keys()
+    if missing:
+        raise ValueError(f"missing compiler edits for {sorted(missing)[:3]}")
+
+    here = defaultdict(list)
+    for key in first:
+        found = re.fullmatch(r"(.*?):(\d+):(\d+)-(\d+):(\d+):[^:]*:.*", key, re.S)
+        if not found:
+            raise ValueError(f"invalid C# mutant id {key}")
+        file, *span = found.groups()
+        place = (file, *map(int, span))
+        for original, code in edits[key]:
+            here[place, original, code].append(key)
+
+    there = defaultdict(dict)
+    for place, original, code, status, mutator in theirs:
+        if status == "Ignored":
+            continue
+        candidates = there[place, original, code]
+        if mutator in candidates:
+            raise ValueError(f"duplicate Stryker.NET change at {place}")
+        candidates[mutator] = status
+
+    pairs = []
+    ambiguous = 0
+    for change, keys in here.items():
+        others = there.get(change)
+        if not others:
+            continue
+        # Different preprocessor symbols can change a replacement without
+        # changing the span or label. No build may claim such a pairing.
+        if len(keys) != 1 or len(edits[keys[0]]) != 1 or len(others) != 1:
+            ambiguous += 1
+            continue
+        key, = keys
+        (name, status), = others.items()
+        place, original, code = change
+        pairs.append(dict(id=key, place=place, original=original, replacement=code,
+                          first=first[key], again=again[key], stryker=status, strykerMutator=name))
+
     disputes = {}
     counts = []
-    for label, rows in (("first", first), ("again", again)):
-        pairs = [pair for pair in joined(rows.items(), theirs) if {pair[2], pair[3][2]} <= FOUND | NOT_FOUND]
-        if not pairs:
-            raise ValueError(f"no shared verdicts in {label} run")
-        same = 0
-        for key, new, status, other in pairs:
-            if (status in FOUND) == (other[2] in FOUND):
+    for label in ("first", "again"):
+        same = judged = 0
+        skipped = Counter()
+        for row in pairs:
+            ours, other = row[label], row["stryker"]
+            if ours not in ("killed", "survived") or other not in ("Killed", "Survived"):
+                skipped[ours, other] += 1
+                continue
+            judged += 1
+            if ours == other.lower():
                 same += 1
             else:
-                rounds = disputes.setdefault((key, new, other), {})
-                rounds[label] = status
-        counts.append({"judgedByBoth": len(pairs), "same": same})
-    return counts, disputes
+                disputes.setdefault(row["id"], {})[label] = ours
+        if not judged:
+            raise ValueError(f"no shared verdicts in {label} run")
+        counts.append({"judgedByBoth": judged, "same": same, "inconclusive": [
+            {"supercov": a, "stryker": b, "count": n} for (a, b), n in sorted(skipped.items())
+        ]})
+    replay_once = [dict(row, disagreedIn=disputes[row["id"]]) for row in pairs if row["id"] in disputes]
+    return counts, pairs, ambiguous, replay_once

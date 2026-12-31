@@ -1,0 +1,42 @@
+[
+  {
+    "id": "MoreLinq/Reactive/Subject.cs:64:54-64:57:UpdateOperator:--",
+    "place": [
+      "MoreLinq/Reactive/Subject.cs",
+      64,
+      54,
+      64,
+      57
+    ],
+    "original": "i++",
+    "replacement": "i--",
+    "first": "killed",
+    "again": "killed",
+    "stryker": "Survived",
+    "strykerMutator": "PostIncrementExpression to PostDecrementExpression mutation",
+    "disagreedIn": {
+      "first": "killed",
+      "again": "killed"
+    }
+  },
+  {
+    "id": "MoreLinq/Reactive/Subject.cs:120:44-120:48:BooleanLiteral:false",
+    "place": [
+      "MoreLinq/Reactive/Subject.cs",
+      120,
+      44,
+      120,
+      48
+    ],
+    "original": "true",
+    "replacement": "false",
+    "first": "killed",
+    "again": "killed",
+    "stryker": "Survived",
+    "strykerMutator": "Boolean mutation",
+    "disagreedIn": {
+      "first": "killed",
+      "again": "killed"
+    }
+  }
+]
