@@ -67,18 +67,59 @@ def install(runtime):
         state.statuses.setdefault(phase, "passed")
         runtime.switch({"worker": WORKER, "test": state.test_id, "retry": 0, "phase": phase})
 
-    def wrap_phase(name, phase):
-        original = getattr(unittest.case.TestCase, name)
+    def bindings():
+        # Copy only the recorder's variables. The test owns the others and
+        # can set them in asyncSetUp for the test and its cleanups to read.
+        return tuple((var, var.get()) for var in (runtime.context, runtime.hits_var, runtime.values))
+
+    def bind(variables):
+        for var, value in variables:
+            var.set(value)
+
+    def wrap_phase(owner, name, phase):
+        original = getattr(owner, name)
 
         def wrapper(self, *args, **kwargs):
             enter(self, phase)
-            return original(self, *args, **kwargs)
+            if owner is unittest.case.TestCase or runtime.closed:
+                return original(self, *args, **kwargs)
+            # From 3.11 the case captures a Context when the suite is
+            # collected, before either runner knows the test.
+            context = getattr(self, "_asyncioTestContext", None)
+            if context is not None:
+                context.run(bind, bindings())
+                return original(self, *args, **kwargs)
 
-        setattr(unittest.case.TestCase, name, wrapper)
+            # On 3.9 and 3.10 a single task takes each method off the
+            # case's private queue. It calls task_done just before awaiting
+            # the method. Bind in that task, leaving the await itself alone.
+            # A wrapper around the await cuts off unittest's traceback
+            # before the line of a failed assertion.
+            queue = self._asyncioCallsQueue
+            done = queue.task_done
+            variables = bindings()
 
-    wrap_phase("_callSetUp", "setup")
-    wrap_phase("_callTestMethod", "call")
-    wrap_phase("_callTearDown", "teardown")
+            def ready():
+                done()
+                bind(variables)
+
+            queue.task_done = ready
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                del queue.task_done
+
+        setattr(owner, name, wrapper)
+
+    def wrap_phases(owner):
+        wrap_phase(owner, "_callSetUp", "setup")
+        wrap_phase(owner, "_callTestMethod", "call")
+        wrap_phase(owner, "_callTearDown", "teardown")
+
+    wrap_phases(unittest.case.TestCase)
+
+    # unittest loads asyncio only if the suite actually uses it.
+    runtime.probing.after_import("unittest.async_case", lambda module: wrap_phases(module.IsolatedAsyncioTestCase))
 
     # Every public assert* method marks the phase's first assertion. This
     # stays active under pytest too: a TestCase pytest runs asserts through

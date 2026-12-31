@@ -362,6 +362,93 @@ try {
   rmSync(relay);
   rmSync(relayTests);
 
+  // An isolated case keeps its own async context across its phases. Only
+  // the recorder's variables should change when a phase starts.
+  const asyncProject = resolve(temporary, 'async-cases');
+  mkdirSync(asyncProject);
+  run('git', ['init', '-q', '.'], { cwd: asyncProject });
+  const asyncEnv = environmentFor(asyncProject, venv);
+  const isolatedSource = resolve(asyncProject, 'isolated.py');
+  const isolatedTests = resolve(asyncProject, 'test_isolated.py');
+  writeFileSync(isolatedSource, `def setup():
+    return "bound"
+
+def read_a(value):
+    return value < 2
+
+def read_b(value):
+    return value > 2
+
+def close():
+    return "closed"
+
+def cleanup():
+    return "clean"
+`);
+  writeFileSync(isolatedTests, `import asyncio
+import contextvars
+import unittest
+import isolated
+
+value = contextvars.ContextVar('value', default='outside')
+
+class TestAsync(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.assertEqual(value.get(), 'outside')
+        value.set(isolated.setup())
+        self.addAsyncCleanup(self.cleanup)
+
+    async def test_a(self):
+        self.assertEqual(value.get(), 'bound')
+        await asyncio.sleep(0)
+        self.assertFalse(isolated.read_a(2))
+
+    async def test_b(self):
+        self.assertEqual(value.get(), 'bound')
+        self.assertFalse(isolated.read_b(2))
+
+    async def asyncTearDown(self):
+        self.assertEqual(value.get(), 'bound')
+        self.assertEqual(isolated.close(), 'closed')
+
+    async def cleanup(self):
+        self.assertEqual(value.get(), 'bound')
+        self.assertEqual(isolated.cleanup(), 'clean')
+`);
+  for (const [runner, target, prefix] of [
+    ['unittest', 'test_isolated', 'test_isolated.TestAsync.'],
+    ['pytest', 'test_isolated.py', 'test_isolated.py::TestAsync::'],
+  ]) {
+    const measure = process.platform === 'win32' ? asyncEnv : { ...asyncEnv, SUPERCOV_MUTANTS: '1' };
+    successfulSupercov(asyncProject, ['--', 'python', '-m', runner, '-q', target], measure);
+    assert.equal(query(asyncProject, ['runs', 'latest'], asyncEnv).testOutcomes.passed, 2);
+    for (const [line, phase, cases] of [
+      [2, 'setup', ['test_a', 'test_b']],
+      [5, 'call', ['test_a']],
+      [8, 'call', ['test_b']],
+      [11, 'teardown', ['test_a', 'test_b']],
+      [14, 'teardown', ['test_a', 'test_b']],
+    ]) {
+      const detail = query(asyncProject, ['runs', 'latest', 'line', `isolated.py:${line}`], asyncEnv);
+      assert.deepEqual(detail.confidence.tests.sort(), cases.map((name) => prefix + name));
+      // pytest runs a TestCase, including its setUp and tearDown, inside the call.
+      const operation = runner === 'pytest' ? 'pytest call' : `unittest ${phase}`;
+      assert.deepEqual(detail.phases.map((entry) => entry.operation), cases.map(() => operation));
+    }
+    if (process.platform !== 'win32') {
+      successfulSupercov(asyncProject, ['runs', 'latest', 'mutants', 'test', '--json'], asyncEnv);
+      const { mutants } = query(asyncProject, ['runs', 'latest', 'mutants', '--limit', '0'], asyncEnv);
+      for (const [line, operator, name] of [[5, '<=', 'test_a'], [8, '>=', 'test_b']]) {
+        const { strong } = mutants.find(({ id }) =>
+          id.startsWith(`isolated.py:${line}:`) && id.endsWith(`:EqualityOperator:${operator}`),
+        );
+        assert.equal(strong.status, 'killed');
+        assert.equal(strong.tests, 1);
+        assert.equal(strong.killedBy, prefix + name);
+      }
+    }
+  }
+
   successfulSupercov(
     project,
     [
