@@ -114,8 +114,21 @@ gh workflow run mutation-vs-stryker.yml --ref main -f project=defu -f supercov_r
 gh workflow run mutation-cpp.yml --ref main -f project=cJSON
 ```
 
-On Python and Rust, `-f timing=true` runs the tools in turns without
-joining verdicts. Use the default mode as well to check the individual
+On Rust, `-f timing=true` runs the tools in turns on the same machine.
+After the clock stops, the benchmark exports the weak and strong results
+and checks every mutant against cargo-mutants' plan and verdict for that
+round. Each crate's artifact includes `times.jsonl` and `agreement.json`.
+A timeout counts as a detection. The report lists differences in what
+compiled separately. Missing results or conflicting detections fail the job.
+
+Both Rust tools use the `serde` feature on hex and semver and the `arbitrary`
+feature on smallvec so the modules under test are compiled. The stable
+toolchain cannot build smallvec's nightly-only `specialization` module.
+Supercov omits that file from this build and cargo-mutants gets the same
+exclusion. These workloads differ from earlier runs with default features.
+
+On Python, `-f timing=true` runs the tools in turns without joining
+verdicts. Use the default mode as well to check the individual
 changes. On C and C++, look at the separate uncached Mull run for verdicts
 and the JSON Lines files for each timed round. The report flags Supercov
 results that varied between rounds. Reproduce unexplained differences by
