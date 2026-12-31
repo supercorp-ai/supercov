@@ -78,7 +78,7 @@ def check_change(source, row, muter, added):
     return dict(row, original=data[begin:end].decode(), replacement=change)
 
 
-def join(report, rows, added):
+def indexed(report, rows, added):
     theirs, ours, sources = {}, {}, {}
     for name, file in report["files"].items():
         sources[name] = authored(file["source"], added.get(name, []))
@@ -100,6 +100,46 @@ def join(report, rows, added):
         if key in ours:
             raise ValueError(f"duplicate Supercov change at {key}")
         ours[key] = row
+    return theirs, ours, sources
+
+
+def shared_changes(report, rows, added):
+    """Select by source edit alone. Muter can only disable a whole operator on a line."""
+    theirs, ours, sources = indexed(report, rows, added)
+
+    def group(key):
+        name = key[0]
+        line = theirs[key]["location"]["start"]["line"]
+        return name, original(added.get(name, []), line), key[3]
+
+    disable = {group(key) for key in theirs.keys() - ours.keys()}
+    common = theirs.keys() & ours.keys()
+    selected = {}
+    for key in sorted(common):
+        name = key[0]
+        row = check_change(sources[name], ours[key], theirs[key], added.get(name, []))
+        if group(key) not in disable:
+            selected[row["id"]] = name
+    if not selected:
+        raise ValueError("no shared Swift changes can be selected")
+    counts = {"muter": len(theirs), "supercov": len(ours), "common": len(common),
+              "excluded with another edit on the same line": len(common) - len(selected)}
+    return selected, disable, counts
+
+
+def verify_shared(selected, rows, joined):
+    """Both commands must judge exactly the chosen edits, including in the first round."""
+    actual = {row["id"] for row in rows}
+    if actual != selected.keys():
+        raise ValueError(f"Supercov selection changed at {min(actual ^ selected.keys())}")
+    if any(joined[key] != len(selected) for key in ("muter", "supercov", "joined")):
+        raise ValueError("the tools ran different sets of Swift changes")
+    if joined["no verdict of one"]:
+        raise ValueError("missing verdict on a shared Swift change")
+
+
+def join(report, rows, added):
+    theirs, ours, sources = indexed(report, rows, added)
     both = sorted(set(theirs) & set(ours))
     differ, same, unjudged = [], 0, 0
     for key in both:

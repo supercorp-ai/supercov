@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One package of the Swift benchmark: Swift's usual tools and Supercov, one machine, in turns.
 
-usage: run.py <package> <out> [coverage] [mutants]
+usage: run.py <package> <out> [coverage] [mutants | shared]
 
 `coverage` times `swift test` as it is, with the compiler's own coverage and
 under Supercov, each from nothing, again, and after an edit, and compares the
@@ -11,12 +11,16 @@ lines that llvm-cov and Supercov report.
 their mutants by place and operator, and writes every one they disagree on into
 the package by hand to see what `swift test` says of it.
 
+`shared` starts with both tools' full reports, then times just the source
+changes both tools make. Use it separately from `mutants`.
+
 Needs SUPERCOV_BIN and MUTER, and Swift, git and Python. ROUNDS is how often
 each is timed (default 3), WORK where the packages go.
 """
 import json, os, re, shutil, signal, statistics, subprocess, sys, time
 
-from verdicts import Source, compare_round, original, repeated, snapshot, test_totals, verify_coverage, verify_tests
+from verdicts import (Source, compare_round, original, repeated, shared_changes, snapshot, test_totals,
+                      verify_coverage, verify_shared, verify_tests)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -131,8 +135,11 @@ def files():
     return sorted(found)
 
 
-def supercov(at):
-    asked = [word for file in files() for word in ("--file", file)]
+def supercov(at, selected=None):
+    if selected is None:
+        asked = [word for file in files() for word in ("--file", file)]
+    else:
+        asked = [word for change in sorted(selected) for word in ("--mutant", change)]
     # Vapor's own tests crash now and then, which leaves a tool nothing to
     # judge by: it starts anew then, here and with Muter, and only the time of
     # the run that was sound counts.
@@ -146,6 +153,8 @@ def supercov(at):
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
     subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
     found = [json.loads(line) for line in open(rows)]
+    if selected is not None:
+        return [row for row in found if row.get("strong")]
     wanted = set(files())
     return [row for row in found if row.get("file") in wanted]
 
@@ -241,7 +250,7 @@ def prepare(copy, refused):
     shutil.rmtree(os.path.join(os.path.dirname(copy), "build"), ignore_errors=True)
     SUMMARY["muter prepared"] = {"builds": builds, "rounds": attempt + 1, "turned off": sum(len(off) for it in wanted.values() for off in it.values()), "files left out": left_out}
     print(json.dumps(SUMMARY["muter prepared"]), flush=True)
-    return added, [name for name in files() if name not in left_out]
+    return added, [name for name in files() if name not in left_out], wanted
 
 
 def muter(at, ready, chosen):
@@ -298,32 +307,49 @@ def by_hand(differ):
     return differ
 
 
-def mutants():
+def mutants(shared=False):
     rows = supercov("warm")
     refused = [row for row in rows if (row.get("strong") or {}).get("status") in ("unviable", "error")]
     ready = os.path.join(WORK, "muter", "ready", NAME)
     shutil.rmtree(os.path.dirname(ready), ignore_errors=True)
     shutil.copytree(SRC, ready, symlinks=True, ignore=lambda _, names: [name for name in names if name.startswith(".build") or name == ".supercov"])
-    added, chosen = prepare(ready, refused)
+    added, chosen, disabled = prepare(ready, refused)
+    selected = None
+    if shared:
+        # Keep setup outside the clock. Each tool sees the same package and
+        # test command. Muter takes exclusions as comments, Supercov takes IDs.
+        full = muter("warm", ready, chosen)
+        selected, exclude, counts = shared_changes(full, rows, added)
+        chosen = sorted(set(selected.values()))
+        for name, line, operator in exclude:
+            disabled.setdefault(name, {}).setdefault(line, set()).add(operator)
+        pristine = {name: open(os.path.join(SRC, name)).read() for name in chosen}
+        added = commented(ready, pristine, disabled)
+        SUMMARY["shared"] = {**counts, "selected": sorted(selected)}
+        print(json.dumps(counts), flush=True)
     disputes = {}
     samples = []
     rounds = SUMMARY["rounds"] = []
     for at in range(ROUNDS):
         if at % 2:
-            measured = supercov(at)
+            measured = supercov(at, selected)
             report = muter(at, ready, chosen)
         else:
             report = muter(at, ready, chosen)
-            measured = supercov(at)
+            measured = supercov(at, selected)
         result = compare_round(at, report, measured, added, disputes)
+        if shared:
+            verify_shared(selected, measured, result["joined"])
         samples.append(snapshot(report, measured, added))
         rounds.append(result)
         print(json.dumps(result), flush=True)
     SUMMARY["changed on repeat"] = repeated(samples)
-    SUMMARY["mutants seconds"] = {"muter": median("muter-mutants"), "supercov": median("supercov-mutants")}
+    SUMMARY["shared seconds" if shared else "mutants seconds"] = {"muter": median("muter-mutants"), "supercov": median("supercov-mutants")}
     SUMMARY["differ"] = by_hand(list(disputes.values()))
 
 
+if "mutants" in LEGS and "shared" in LEGS:
+    raise SystemExit("use separate output directories for full and shared mutation runs")
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(SRC, exist_ok=True)
 for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{SPEC['repo']}.git"], ["fetch", "-q", "--depth", "1", "origin", SPEC["commit"]], ["checkout", "-q", "FETCH_HEAD"]):
@@ -331,7 +357,7 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
     for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants}[leg]()
+        {"coverage": coverage, "mutants": mutants, "shared": lambda: mutants(shared=True)}[leg]()
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
