@@ -18,7 +18,7 @@ on:
         type: choice
         description: Projects to compare
         default: all
-        options: [all, web, filtered, recheck]
+        options: [all, web, web-only, filtered, recheck]
 
 permissions:
   contents: read
@@ -56,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         project: >-
-          ${{ fromJSON(inputs.suite == 'web' && '["eshop"]' ||
+          ${{ fromJSON((inputs.suite == 'web' || inputs.suite == 'web-only') && '["eshop"]' ||
               inputs.suite == 'filtered' && '["guardclauses","serilog"]' ||
               inputs.suite == 'recheck' && '["guardclauses","serilog","eshop"]' ||
               '["guardclauses","morelinq","fluentvalidation","polly","serilog","eshop"]') }}
@@ -77,7 +77,11 @@ jobs:
           path: ${{ runner.temp }}/bin
       - run: python3 -m unittest discover -s benchmarks/mutation-csharp
       - timeout-minutes: ${{ matrix.project == 'eshop' && 180 || 120 }}
-        run: chmod +x "$RUNNER_TEMP/bin/supercov" && python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
+        env:
+          SUPERCOV_BENCH_SOURCE_ONLY: ${{ inputs.suite == 'web-only' }}
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/supercov"
+          python3 -u benchmarks/mutation-csharp/compare.py "$RUNNER_TEMP/bin/supercov" ${{ matrix.project }} "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
