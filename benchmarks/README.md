@@ -148,6 +148,20 @@ for those edits. A change that makes the same test pass and fail can be
 reported as variable. See the [replay checks](mutation-python/README.md).
 The default mode still runs the full matrix of tests and changes.
 
+On C#, each tool times its full workload. After timing, the benchmark
+uses the same Roslyn sources and compiler requests to export full source
+edits to `edits.jsonl`. A pair must have a unique match on file, span,
+original source and replacement, including whitespace. If different target
+frameworks produce different edits for one ID, the summary lists it under
+`multipleReplacements` and leaves it out. `pairs.jsonl` records both rounds and the
+Stryker.NET result, including inconclusive outcomes. Only a kill or survival
+from both tools counts toward agreement. Timeouts and uncovered changes are
+listed separately. For disagreements in either round the benchmark applies
+the exact edit once in a clean clone and runs the same test selection.
+For VSTest the replay checks the same test IDs and skipped cases in the TRX
+reports, including explicit NUnit cases omitted from the console totals.
+A build failure leaves the dispute unresolved.
+
 On C and C++, look at the separate uncached Mull run for verdicts
 and the JSON Lines files for each timed round. The report flags Supercov
 results that varied between rounds. Reproduce unexplained differences by

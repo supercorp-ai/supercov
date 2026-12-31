@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """compare.py <supercov> <project> <out> : a project's mutants with Supercov
 and with Stryker.NET, one after the other on this machine, each in a clone of
-its own. Joins their verdicts by place and operator, then writes each mutant
+its own. Joins their verdicts by exact source edit, then writes each mutant
 they disagree on into the source and runs the project's own tests on it.
 """
 import json
@@ -10,11 +10,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
 
-from verdicts import COMMENT, FOUND, compare, edited, replay, stryker_rows, test_counts, verdicts
+from export import export_edits
+from verdicts import COMMENT, compare, edited, replay, stryker_rows, test_counts, trx_cases, verdicts
 
 STRYKER = "5.2.0"
 supercov, name, out = str(Path(sys.argv[1]).resolve()), sys.argv[2], Path(sys.argv[3]).resolve()
@@ -87,7 +89,7 @@ def annotate(at):
     """Stryker.NET needs a comment on each method that a source generator
     copies: its own switches do not compile in the copy."""
     for source in (at / project["source"]).parent.rglob("*.cs"):
-        text = source.read_text(encoding="utf-8-sig")
+        text = source.read_bytes().decode("utf-8-sig")
         if COMMENT in text:
             raise ValueError(f"benchmark comment already present in {source}")
         mark = rf"\1{COMMENT}\n\1\2"
@@ -120,34 +122,53 @@ def with_stryker():
     return seconds, rows, report
 
 
+def plain(at, expected, control=None):
+    """Ask VSTest for case identities in addition to the counts on the console."""
+    with tempfile.TemporaryDirectory() as temp:
+        report = None
+        command = test
+        if project["platform"] == "vstest":
+            report = Path(temp) / "result.trx"
+            command = [*test, "--logger", "trx;LogFileName=result.trx", "--results-directory", temp]
+        ran = subprocess.run(command, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        verdict = replay(ran.returncode, ran.stdout, expected, report, control)
+        if control is None and report is not None and verdict == "survived":
+            control = trx_cases(report)[0]
+        return verdict, control
+
+
 def by_hand(disagreements, expected):
     at = clone("by-hand")
     leave_out(at)
-    original = subprocess.run(test, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if replay(original.returncode, original.stdout, expected) != "survived":
+    verdict, control = plain(at, expected)
+    if verdict != "survived":
         sys.exit(f"{name}: its tests fail as they are")
-    for ((place, kind), _, (_, code, theirs)), rounds in disagreements.items():
-        ours = next(iter(rounds.values()))
-        file, line, column, end_line, end_column = place
+    for row in disagreements:
+        place = row["place"]
+        file, line, column, _, _ = place
+        ours = next(iter(row["disagreedIn"].values()))
+        theirs = row["stryker"]
         path = at / file
         own = path.read_bytes()
         try:
-            path.write_bytes(edited(own, place, code))
-            ran = subprocess.run(test, cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            path.write_bytes(edited(own, place, row["original"], row["replacement"]))
+            truth, _ = plain(at, expected, control)
         finally:
             path.write_bytes(own)
-        truth = replay(ran.returncode, ran.stdout, expected)
-        print(f"{name}: by hand {truth}, Supercov {ours}, Stryker.NET {theirs}: {file}:{line}:{column} {kind}", flush=True)
-        is_ours = truth == ("killed" if ours in FOUND else "survived")
-        yield {"place": place, "operator": kind, "byHand": truth, "isSupercovs": is_ours, "supercov": ours, "stryker": theirs,
-               "disagreedIn": rounds}
+        print(f"{name}: by hand {truth}, Supercov {ours}, Stryker.NET {theirs}: {file}:{line}:{column}", flush=True)
+        is_ours = None if truth == "does not compile" else truth == ours
+        yield {**row, "byHand": truth, "isSupercovs": is_ours, "supercov": ours}
 
 
 times, ours, again, outcomes = with_supercov()
 stryker_time, theirs, report = with_stryker()
 # Room for the last clone, on a runner's small disk.
 shutil.rmtree(work / "stryker")
-(first, repeated), differ = compare(ours, again, theirs)
+edits = export_edits(work / "supercov", out / "edits.jsonl")
+(first, repeated), pairs, ambiguous, differ = compare(ours, again, theirs, edits)
+with (out / "pairs.jsonl").open("w") as log:
+    for row in pairs:
+        print(json.dumps(row), file=log)
 summary = {
     "project": name,
     "filter": selection,
@@ -158,10 +179,13 @@ summary = {
     "seconds": {"supercov": times, "stryker": stryker_time},
     "supercov": Counter(ours.values()),
     "stryker": Counter(row[3] for row in theirs),
+    "sharedEdits": len(pairs),
+    "multipleReplacements": sorted(key for key in ours if len(edits[key]) > 1),
+    "ambiguousEdits": ambiguous,
     **first,
     "repeat": repeated,
     "byHand": list(by_hand(differ, outcomes[0])) if differ else [],
 }
 (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-summary["byHand"] = f"{sum(row['isSupercovs'] for row in summary['byHand'])} of {len(differ)} as Supercov said"
+summary["byHand"] = Counter(row["byHand"] for row in summary["byHand"])
 print(json.dumps(summary))
