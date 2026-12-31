@@ -1,6 +1,7 @@
 import unittest
 
-from verdicts import Source, compare_round, repeated, snapshot, test_totals as count_tests, verify_coverage, verify_tests
+from verdicts import (Source, compare_round, repeated, shared_changes, snapshot, test_totals as count_tests,
+                      verify_coverage, verify_shared, verify_sources, verify_tests)
 
 
 class SwiftVerdicts(unittest.TestCase):
@@ -24,6 +25,53 @@ class SwiftVerdicts(unittest.TestCase):
     def record(self, at, *rows):
         # There is one extra comment above the mutation in Muter's copy.
         return compare_round(at, self.report, rows, {"a.swift": [3]}, self.disputes)["joined"]
+
+    def test_shared_source_allows_only_the_recorded_exclusions(self):
+        pristine = {"a.swift": "\n\n\n\nlet a=true"}
+        verify_sources(self.report, pristine, {"a.swift": [3]})
+        self.report["files"]["a.swift"]["source"] += " "
+        with self.assertRaisesRegex(ValueError, "source differs"):
+            verify_sources(self.report, pristine, {"a.swift": [3]})
+
+    def test_shared_selection_is_independent_of_verdict(self):
+        self.muter["status"] = "Killed"
+        extra = dict(self.row, id="b.swift:5:7-5:11:SwapBooleanLiteral:false", file="b.swift")
+        selected, disabled, counts = shared_changes(self.report, [self.row, extra], {"a.swift": [3]})
+        self.assertEqual(selected, {self.row["id"]: "a.swift"})
+        self.assertEqual(counts["supercov"], 2)
+        self.assertEqual(counts["muter"], 1)
+        self.assertFalse(disabled)
+        joined = self.record(0, self.row)
+        self.assertEqual(joined["same"], 0)
+        verify_shared(selected, [self.row], joined)
+        with self.assertRaisesRegex(ValueError, "selection changed"):
+            verify_shared(selected, [extra], joined)
+        with self.assertRaisesRegex(ValueError, "different sets"):
+            verify_shared(selected, [self.row], dict(joined, muter=2))
+        with self.assertRaisesRegex(ValueError, "missing verdict"):
+            verify_shared(selected, [self.row], {**joined, "no verdict of one": 1})
+        self.muter["replacement"] = "nil"
+        with self.assertRaisesRegex(ValueError, "different edits"):
+            shared_changes(self.report, [self.row], {"a.swift": [3]})
+
+    def test_shared_selection_excludes_an_inseparable_pair(self):
+        # A Muter comment disables an operator everywhere on the next line.
+        extra = dict(self.muter, location={"start": {"line": 6, "column": 12},
+                                         "end": {"line": 6, "column": 16}})
+        file = self.report["files"]["a.swift"]
+        file["source"] += ",true"
+        file["mutants"].append(extra)
+        added = {"a.swift": [3]}
+        with self.assertRaisesRegex(ValueError, "no shared"):
+            shared_changes(self.report, [self.row], added)
+        self.report["files"]["b.swift"] = {"source": file["source"], "mutants": [self.muter]}
+        added["b.swift"] = [3]
+        other = dict(self.row, id="b.swift:5:7-5:11:SwapBooleanLiteral:false", file="b.swift")
+        selected, disabled, counts = shared_changes(self.report, [self.row, other], added)
+        self.assertEqual(selected, {other["id"]: "b.swift"})
+        self.assertEqual(disabled, {("a.swift", 5, "SwapBooleanLiteral")})
+        self.assertEqual(counts["common"], 2)
+        self.assertEqual(counts["excluded with another edit on the same line"], 1)
 
     def test_disagree_after_agreeing_then_reverse(self):
         self.assertEqual(self.record(0, self.row)["same"], 1)
