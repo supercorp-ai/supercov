@@ -1,0 +1,113 @@
+[
+  {
+    "file": "src/router/smart-router/router.ts",
+    "id": "src/router/smart-router/router.ts:14:24-16:6:BlockStatement:{}",
+    "start": 448,
+    "end": 511,
+    "before": "{\n      throw new Error(MESSAGE_MATCHER_IS_ALREADY_BUILT)\n    }",
+    "after": "{}",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/router/smart-router/router.ts",
+    "id": "src/router/smart-router/router.ts:15:7-15:56:CallExpression:empty",
+    "start": 456,
+    "end": 505,
+    "before": "throw new Error(MESSAGE_MATCHER_IS_ALREADY_BUILT)",
+    "after": ";",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:63:9-63:14:EqualityOperator:<=",
+    "start": 2015,
+    "end": 2020,
+    "before": "i < 0",
+    "after": "i <= 0",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:76:9-76:30:ConditionalExpression:true",
+    "start": 2318,
+    "end": 2339,
+    "before": "typeof r === 'object'",
+    "after": "true",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:81:16-81:37:ConditionalExpression:true",
+    "start": 2490,
+    "end": 2511,
+    "before": "typeof r === 'object'",
+    "after": "true",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:82:9-82:30:ConditionalExpression:true",
+    "start": 2563,
+    "end": 2584,
+    "before": "typeof r === 'object'",
+    "after": "true",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:100:21-103:4:BlockStatement:{}",
+    "start": 3009,
+    "end": 3046,
+    "before": "{\n    buffer[0] += str\n    return\n  }",
+    "after": "{}",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:161:9-161:61:ConditionalExpression:true",
+    "start": 4520,
+    "end": 4572,
+    "before": "(str as string | Promise<string>) instanceof Promise",
+    "after": "true",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/html.ts",
+    "id": "src/utils/html.ts:185:7-185:24:ConditionalExpression:false",
+    "start": 5231,
+    "end": 5248,
+    "before": "preserveCallbacks",
+    "after": "false",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/jwt/jwt.ts",
+    "id": "src/utils/jwt/jwt.ts:156:77-156:94:EqualityOperator:<=",
+    "start": 5005,
+    "end": 5022,
+    "before": "now < payload.iat",
+    "after": "now <= payload.iat",
+    "reference": "Killed",
+    "supercov": "Survived"
+  },
+  {
+    "file": "src/utils/url.ts",
+    "id": "src/utils/url.ts:115:9-115:24:ConditionalExpression:true",
+    "start": 3113,
+    "end": 3128,
+    "before": "charCode === 37",
+    "after": "true",
+    "reference": "Survived",
+    "supercov": "Killed",
+    "killer": "Logger by Middleware > Time in seconds"
+  }
+]
