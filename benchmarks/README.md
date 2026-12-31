@@ -148,7 +148,15 @@ for those edits. A change that makes the same test pass and fail can be
 reported as variable. See the [replay checks](mutation-python/README.md).
 The default mode still runs the full matrix of tests and changes.
 
-On C#, each tool times its full workload. After timing, the benchmark
+On C#, the default suite and the `web` option time the full workloads.
+For eShop, Supercov can mutate code in several projects while Stryker.NET
+targets Web. The additional `web-only` option limits Supercov to files
+under `src/Web/` and checks that Stryker.NET stayed in that directory.
+It charges Supercov for listing and selecting files. The summary records
+the file list, selection time and mutation counts. Both modes use the same
+functional tests. Even within one directory the tools can make different edits.
+
+After timing, the benchmark
 uses the same Roslyn sources and compiler requests to export full source
 edits to `edits.jsonl`. A pair must have a unique match on file, span,
 original source and replacement, including whitespace. If different target
