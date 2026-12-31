@@ -369,6 +369,23 @@ try {
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, `${unpublished.stdout}${unpublished.stderr}`);
   assert.doesNotMatch(unpublished.stderr, /panicked/u);
 
+  // Arguments to base and this run before the constructor body. The last
+  // argument is skipped when evaluating the first one throws.
+  const constructors = resolve(temporary, 'constructors');
+  cpSync(resolve(repository, 'tests/fixtures/csharp-constructors'), constructors, { recursive: true });
+  trackFixture(constructors);
+  const messages = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], constructors);
+  assert.equal(messages.status, 0, messages.stdout + messages.stderr);
+  const argumentsTested = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], constructors).trim().split('\n').map((line) => JSON.parse(line));
+  const strings = argumentsTested.filter(({ mutator }) => mutator === 'StringLiteral');
+  assert.deepEqual(strings.map(({ original, weak, strong }) => [original, weak.code, strong?.status]), [
+    [`$"Unknown key '{key}'. "`, 'statement-not-run', 'no-coverage'],
+    ['"Check the settings."', 'statement-not-run', 'no-coverage'],
+    ['$"Missing {key}."', 'reached', 'killed'],
+    ['"retry"', 'reached', 'killed'],
+    ['"never called"', 'statement-not-run', 'no-coverage'],
+  ]);
+
   // Each flag can install a listener. Neither edit alone can call it.
   const callbacks = resolve(temporary, 'callbacks');
   cpSync(resolve(repository, 'tests/fixtures/csharp-callbacks'), callbacks, { recursive: true });
