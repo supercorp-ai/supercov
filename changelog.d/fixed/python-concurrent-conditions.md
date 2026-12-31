@@ -1,0 +1,1 @@
+- Python now keeps the conditions of each expression together when two tasks or generators pause and resume inside the same decision.

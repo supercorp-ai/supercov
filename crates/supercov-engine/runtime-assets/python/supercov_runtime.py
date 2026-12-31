@@ -54,6 +54,7 @@ __builtins__ = dict(vars(builtins))
 os, mmap, time, zlib = map(_own, (os, mmap, time, zlib))
 os.path = _own(os.path)
 _getrefcount = sys.getrefcount
+_getframe = sys._getframe
 
 PLAN_VERSION = 1
 EVIDENCE_VERSION = 1
@@ -529,23 +530,6 @@ class _Sink(bytearray):
     @property
     def seen(self):
         return _Never(), None, self
-
-
-
-class _DecisionState:
-    """One multi-condition decision's evaluation in one context.
-
-    `mask` holds a base-3 digit per condition for the evaluation in progress.
-    A nested evaluation of the same decision -- a recursive call inside a
-    condition -- saves the outer one and restores it when the inner closes.
-    """
-
-    __slots__ = ("mask", "last", "saved")
-
-    def __init__(self) -> None:
-        self.mask = 0
-        self.last = -1
-        self.saved: list = []
 
 
 class Runtime:
@@ -1420,7 +1404,7 @@ class Runtime:
     def _sink(self, context: int) -> _Sink:
         sink = _Sink(self.slot_bytes)
         sink.context = context
-        sink.states = [None] * len(self.probe_decisions)
+        sink.states = {}
         return sink
 
     def _new_hits(self, context: int):
@@ -1439,7 +1423,7 @@ class Runtime:
             return self._sink(context)
         slot.context = context
         slot.recorded = b""
-        slot.states = [None] * len(self.probe_decisions)
+        slot.states = {}
         slot[0:8] = context.to_bytes(8, "little")
         slot.seen = (self.last, object(), slot)
         self.live_slots.append(slot)
@@ -1598,7 +1582,7 @@ class Runtime:
         self.hits_var.get()[start + truth] = 1
         return truth
 
-    def _condition_probe(self, d: int, index: int, value, inverted: bool) -> bool:
+    def _condition_probe(self, d: int, index: int, value, inverted: bool, depth: int = 1) -> bool:
         """One condition of a multi-condition decision: record its truth.
 
         Returns the operand's truth rather than the value: inside a decision
@@ -1609,31 +1593,24 @@ class Runtime:
         """
         truth = not not value
         states = self.hits_var.get().states
-        state = states[d]
-        if state is None:
-            state = states[d] = _DecisionState()
-        # Conditions arrive in index order within one evaluation; an index at
-        # or before the last one seen is a nested evaluation of the decision.
-        if index <= state.last:
-            state.saved.append((state.mask, state.last))
-            state.mask = 0
-        state.last = index
-        state.mask += (2 if truth != inverted else 1) * self.pow3[index]
+        # Tasks inherit the test's slot. A shared stack would swap the
+        # operands of two calls finishing in the order they started. Each
+        # call has its own frame even across await, yield and recursion.
+        # Keep only its identity, never a reference to the frame or locals.
+        # The first operand replaces any unfinished mask at a reused address.
+        key = (d, id(_getframe(depth)))
+        mask = 0 if index == 0 else states.get(key)
+        if mask is not None:
+            states[key] = mask + (2 if truth != inverted else 1) * self.pow3[index]
         return truth
 
-    def _decision_probe(self, d: int, value) -> bool:
+    def _decision_probe(self, d: int, value, depth: int = 1) -> bool:
         """A multi-condition decision's test evaluated: its vector is a byte."""
         outcome = not not value
         hits = self.hits_var.get()
-        state = hits.states[d]
-        if state is None:
+        mask = hits.states.pop((d, id(_getframe(depth))), None)
+        if mask is None:
             return outcome
-        mask = state.mask
-        if state.saved:
-            state.mask, state.last = state.saved.pop()
-        else:
-            state.mask = 0
-            state.last = -1
         start = self.regions[d]
         if start >= 0:
             hits[start + 2 * mask + outcome] = 1
@@ -1643,7 +1620,7 @@ class Runtime:
 
     def _condition_value_probe(self, d: int, index: int, value, inverted: bool):
         """The interpreter still needs the value if this operand wins."""
-        truth = self._condition_probe(d, index, value, inverted)
+        truth = self._condition_probe(d, index, value, inverted, 2)
         # Common immutable builtins have no user truth method or side effects.
         if value is None or value is True or value is False or type(value) is str or type(value) is int:
             return value
@@ -1653,13 +1630,13 @@ class Runtime:
         """A negation gives a boolean. For a chain, its last operand is
         marked only if the prefix completed without short-circuiting."""
         if short is None:
-            self._decision_probe(d, value)
+            self._decision_probe(d, value, 2)
             return value
         evaluated, skipped = slots
         if type(value) is _Operand:
             self.hits_var.get()[evaluated] = 1
             return value.value
-        self._decision_probe(d, short)
+        self._decision_probe(d, short, 2)
         self.hits_var.get()[skipped] = 1
         return value.value if type(value) is _Tested else value
 

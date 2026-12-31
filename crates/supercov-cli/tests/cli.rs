@@ -19107,6 +19107,100 @@ fn a_go_test_on_a_terminal_passes_partial_lines_on_and_names_the_project() {
     assert!(seen.contains(&format!("prompt> done in {root}")), "{seen}");
 }
 
+/// Two evaluations can pause in the same expression and finish in the
+/// order they started. Each must keep its own first condition.
+#[test]
+fn python_tasks_and_generators_keep_their_own_decisions() {
+    let project = Project::empty("python-interleaved");
+    project.write(
+        "mixed.py",
+        r#"async def expression(a, b, c):
+    return 3 if (a or await b()) and await c() else 0
+
+async def prefix(a, b, c):
+    return (a or await b()) and await c() and 4
+
+def paused(a):
+    return 3 if (a or (yield "b")) and (yield "c") else 0
+"#,
+    );
+    project.write(
+        "test_mixed.py",
+        r#"import asyncio
+import unittest
+from mixed import expression, paused, prefix
+
+class Paths(unittest.TestCase):
+    def test_tasks(self):
+        asyncio.run(self.paths())
+
+    async def paths(self):
+        for mixed in (expression, prefix):
+            one, two, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def no():
+                one.set()
+                await two.wait()
+                return False
+
+            async def yes():
+                two.set()
+                await done.wait()
+                return True
+
+            async def first():
+                self.assertFalse(await mixed(False, no, None))
+                done.set()
+
+            async def second():
+                await one.wait()
+                self.assertTrue(await mixed(True, None, yes))
+
+            await asyncio.wait_for(asyncio.gather(first(), second()), 5)
+
+    def test_generators(self):
+        a, b = paused(False), paused(True)
+        self.assertEqual(next(a), "b")
+        self.assertEqual(next(b), "c")
+        for generator, answer, expected in ((a, False, 0), (b, True, 3)):
+            with self.assertRaises(StopIteration) as done:
+                generator.send(answer)
+            self.assertEqual(done.exception.value, expected)
+"#,
+    );
+    project
+        .supercov(&["--", "python3", "-m", "unittest", "-q", "test_mixed"])
+        .succeeds();
+    for (line, test) in [(2, "test_tasks"), (5, "test_tasks"), (8, "test_generators")] {
+        let reply = project
+            .supercov(&[
+                "runs",
+                "latest",
+                "decision",
+                &format!("mixed.py:{line}"),
+                "--json",
+            ])
+            .json();
+        let decision = &reply["data"]["decisions"][0];
+        let vectors = decision["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 2, "{reply}");
+        for expected in [
+            serde_json::json!({"values": [false, false, null], "outcome": false}),
+            serde_json::json!({"values": [true, null, true], "outcome": true}),
+        ] {
+            assert!(vectors.contains(&expected), "{line}: {vectors:?}");
+        }
+        let observations = decision["vectorObservations"].as_array().unwrap();
+        assert_eq!(observations.len(), 2, "{decision}");
+        for seen in observations {
+            assert_eq!(
+                seen["tests"],
+                serde_json::json!([format!("test_mixed.Paths.{test}")])
+            );
+        }
+    }
+}
+
 /// A unittest run counts each test as it ended: a pass, a failure that
 /// keeps the run diagnostic, an import error, and a test its decorator
 /// skipped, which never enters a phase and is still a test. A suite with no
