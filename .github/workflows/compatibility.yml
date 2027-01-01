@@ -196,7 +196,16 @@ jobs:
           node-version: 24
           cache: npm
       - uses: ./.github/actions/npm-ci
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      # On a slow mirror, WebKit's 139 MB of packages took 29 minutes.
+      # Borrow CI's Chromium cache or Self Coverage's full Playwright cache.
+      # A single browser must never replace the full set.
+      - uses: ./.github/actions/system-packages
+        with:
+          command: npx playwright install-deps ${{ matrix.browser }}
+          key: apt-${{ matrix.browser }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          prefix: apt-playwright-${{ runner.os }}-${{ runner.arch }}-
+          save: "false"
+      - run: npx playwright install ${{ matrix.browser }}
       - run: npm run build
         timeout-minutes: 10
       - run: node ../../../bin/supercov.js -- npm test

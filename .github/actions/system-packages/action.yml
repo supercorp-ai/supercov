@@ -13,6 +13,9 @@ inputs:
   prefix:
     description: What every key of these packages starts with.
     required: true
+  save:
+    description: Set to false when borrowing another job's package cache.
+    default: "true"
 runs:
   using: composite
   steps:
@@ -72,10 +75,10 @@ runs:
     # nothing was restored: one that started from main's copy, or an older
     # one, would add a copy of its own to the repository's 10 GB of cache. A
     # run on another branch saves nothing: no pull request can read it.
-    - if: always() && steps.kept.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && steps.kept.outputs.cache-matched-key == ''))
+    - if: always() && inputs.save == 'true' && steps.kept.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && steps.kept.outputs.cache-matched-key == ''))
       shell: bash
       run: sudo chown -R "$USER" ~/apt-archives
-    - if: always() && steps.kept.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && steps.kept.outputs.cache-matched-key == ''))
+    - if: always() && inputs.save == 'true' && steps.kept.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && steps.kept.outputs.cache-matched-key == ''))
       uses: actions/cache/save@v4
       with:
         path: ~/apt-archives
