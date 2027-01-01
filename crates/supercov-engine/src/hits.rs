@@ -168,6 +168,26 @@ impl Marks {
         self.0[place as usize / 64] |= 1 << (place % 64);
     }
 
+    /// Look up the index of a marked place in the ordered result. Store
+    /// one count per word and count the earlier bits in that word on demand.
+    pub(crate) fn ranks(&self) -> impl Fn(u32) -> usize + '_ {
+        let mut total = 0;
+        let before = self
+            .0
+            .iter()
+            .map(|word| {
+                let start = total;
+                total += word.count_ones() as usize;
+                start
+            })
+            .collect::<Vec<_>>();
+        move |place| {
+            let word = place as usize / 64;
+            let earlier = self.0[word] & ((1_u64 << (place % 64)) - 1);
+            before[word] + earlier.count_ones() as usize
+        }
+    }
+
     pub(crate) fn ordered(self) -> Vec<u32> {
         let marked = self.0.iter().map(|marks| marks.count_ones() as usize);
         let mut places = Vec::with_capacity(marked.sum());
