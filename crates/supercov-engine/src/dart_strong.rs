@@ -31,7 +31,7 @@ use crate::workspace::file_url;
 /// The number of the mutant that is on, as the runtime reads it.
 pub(crate) const MUTANT_VARIABLE: &str = "SUPERCOV_MUTANT";
 
-const RUNTIME: [(&str, &str); 4] = [
+const RUNTIME: [(&str, &str); 5] = [
     (
         "engines.dart",
         include_str!("../runtime-assets/dart/engines.dart"),
@@ -47,6 +47,10 @@ const RUNTIME: [(&str, &str); 4] = [
     (
         "runner.dart",
         include_str!("../runtime-assets/dart/runner.dart"),
+    ),
+    (
+        "titles.dart",
+        include_str!("../runtime-assets/dart/titles.dart"),
     ),
 ];
 

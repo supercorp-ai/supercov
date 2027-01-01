@@ -160,7 +160,7 @@ function assertMutants(project, command, { killed, left, killers }) {
   }
   assert.deepEqual(others, left, result.stdout);
   assert.equal(ran.length - Object.values(left).flat().length, killed);
-  for (const [place, name] of Object.entries(killers)) assert.match(String(caught[place]), new RegExp(`::${name}$`, 'u'), place);
+  for (const [place, name] of Object.entries(killers)) assert.ok(caught[place]?.endsWith(`::${name}`), `${place} expected ${name}, got ${caught[place]}`);
   // The run holds its mutants, so nothing is measured or run again.
   const again = supercov(project, ['mutants', '--', ...command]);
   assert.equal(again.status, 0, again.stderr);
@@ -324,6 +324,43 @@ void main() {
   writeFileSync(greeting, greets);
   // A program and an isolate that a test starts have the mutant on too.
   assertMutants(project, ['dart', 'test', 'suites/processes_test.dart'], PROCESSES);
+
+  // Distinct declarations can have the same title. A literal suffix belongs
+  // to its author, and a skipped test still has a place in declaration order.
+  const values = resolve(project, 'lib/values.dart');
+  const repeated = resolve(project, 'suites/repeated_test.dart');
+  writeFileSync(values, `int first() => 5;
+int second() => 6;
+int third() => 7;
+int bracket() => 8;
+int ignored() => 9;
+`);
+  writeFileSync(repeated, `import 'package:shop/values.dart';
+import 'package:test/test.dart';
+
+void main() {
+  test('shared', () => expect(first(), 5));
+  test('shared', () => expect(ignored(), 9), skip: true);
+  test('shared', () => expect(second(), 6), tags: ['middle']);
+  test('shared', () => expect(third(), 7));
+  test('shared [2]', () => expect(bracket(), 8));
+}
+`);
+  const sameTitle = ['dart', 'test', 'suites/repeated_test.dart'];
+  measured(project, sameTitle);
+  assert.deepEqual(outcomes(project), { passed: 4, failed: 0, skipped: 1 });
+  const expected = ['shared [1]', 'shared [4]', 'shared [5]', 'shared [2]'];
+  for (const [i, name] of expected.entries()) assert.deepEqual(testsOf(project, `lib/values.dart:${i + 1}`), [name]);
+  assert.deepEqual(testsOf(project, 'lib/values.dart:5'), []);
+  assertMutants(project, sameTitle, {
+    killed: 4, left: {},
+    killers: Object.fromEntries(expected.map((name, i) => [`lib/values.dart:${i + 1} ReturnValue`, name])),
+  });
+  measured(project, [...sameTitle, '--tags', 'middle']);
+  assert.deepEqual(outcomes(project), { passed: 1, failed: 0, skipped: 0 });
+  assert.deepEqual(testsOf(project, 'lib/values.dart:2'), [expected[1]]);
+  rmSync(repeated);
+  rmSync(values);
 
   // A run that cannot be moved into the store says so, and none is published.
   const unpublished = supercov(project, ['--', 'dart', 'test'], { SUPERCOV_TEST_FAULT: 'fs.rename#lifecycle.publish-run-with-fault.rename' });

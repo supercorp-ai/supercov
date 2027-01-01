@@ -17,7 +17,7 @@ use crate::dart_project::{PreparedDartProject, RUNTIME, dart_string};
 use crate::fault_fs as fs;
 use crate::workspace::{TimedCopy, create_link, keep_time};
 
-const RUNTIME_FILES: [(&str, &str); 4] = [
+const RUNTIME_FILES: [(&str, &str); 5] = [
     (
         "attach.dart",
         include_str!("../runtime-assets/dart/attach.dart"),
@@ -33,6 +33,10 @@ const RUNTIME_FILES: [(&str, &str); 4] = [
     (
         "supercov.dart",
         include_str!("../runtime-assets/dart/supercov.dart"),
+    ),
+    (
+        "titles.dart",
+        include_str!("../runtime-assets/dart/titles.dart"),
     ),
 ];
 
