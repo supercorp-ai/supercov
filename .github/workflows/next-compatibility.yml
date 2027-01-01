@@ -58,6 +58,7 @@ jobs:
     env:
       PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: ubuntu24.04-x64
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         node: [22, 24]

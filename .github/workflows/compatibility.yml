@@ -54,9 +54,9 @@ env:
   # crates.io (2026-12-26); it waits up to ten seconds between more.
   CARGO_NET_RETRY: "10"
 
-# The matrices run side by side. Share 24 runners on a push to main,
-# with one more for the nightly check of released binaries. Give the
-# largest suites more room, especially the filesystem tests.
+# Share 21 runners on main, plus one for the nightly released binaries.
+# Run Node, runners and browsers in sequence, and Rust after lint.
+# These jobs still run if a previous suite failed or was skipped.
 jobs:
   # Each test step has a limit of its own, about twice its slowest run:
   # a hang fails there, in minutes, with the step named, instead of
@@ -113,8 +113,8 @@ jobs:
         uses: ./.github/actions/stop-on-failure
 
   runners:
-    needs: plan
-    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',runners,')) && fromJSON(needs.plan.outputs.jobs)['runners'].run }}
+    needs: [plan, node]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',runners,')) && fromJSON(needs.plan.outputs.jobs)['runners'].run }}
     name: ${{ matrix.name }} runners
     # The oldest Playwright supported predates the Ubuntu 26.04 that
     # ubuntu-latest is now, and has no browser builds for it: the minimum leg
@@ -179,8 +179,8 @@ jobs:
         uses: ./.github/actions/stop-on-failure
 
   browsers:
-    needs: plan
-    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',browsers,')) && fromJSON(needs.plan.outputs.jobs)['browsers'].run }}
+    needs: [plan, runners]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',browsers,')) && fromJSON(needs.plan.outputs.jobs)['browsers'].run }}
     name: Playwright ${{ matrix.browser }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -605,8 +605,8 @@ jobs:
         uses: ./.github/actions/stop-on-failure
 
   rust:
-    needs: plan
-    if: ${{ !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust,')) && fromJSON(needs.plan.outputs.jobs)['rust'].run }}
+    needs: [plan, lint]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && !github.event.pull_request.draft && (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust,')) && fromJSON(needs.plan.outputs.jobs)['rust'].run }}
     name: Rust suites (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
