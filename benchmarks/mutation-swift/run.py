@@ -366,6 +366,46 @@ def mutants(shared=False):
     SUMMARY["differ"] = by_hand(list(disputes.values()))
 
 
+def scheduling():
+    from pathlib import Path
+    from collections import Counter
+
+    assert not os.environ.get("SUPERCOV_STRONG_WORKERS")
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SRC, text=True).strip() == SPEC["commit"]
+    # Warm each mode once. Reverse the order halfway to balance early
+    # and late runs. Each run starts with a new Supercov workspace.
+    # The next round clears the workspace after we read its driver summary.
+    os.environ["SUPERCOV_STRONG_KEEP"] = "1"
+    trials = SUMMARY["trials"] = []
+    baseline = reference = None
+    for at, delay in enumerate([2000, 500, 2000, 500, 500, 2000, 500, 2000, 2000, 500]):
+        label = f"{at}-{delay}"
+        os.environ["SUPERCOV_BENCH_ADMISSION_MS"] = str(delay)
+        rows, tests = supercov(label, baseline=baseline)
+        baseline = tests
+        outcomes = {r["id"]: r["strong"]["status"] for r in rows}
+        assert outcomes and len(outcomes) == len(rows)
+        if reference is None:
+            reference = outcomes
+        assert outcomes.keys() == reference.keys()
+        schedules = []
+        for f in (Path(SRC) / ".supercov").rglob("results.jsonl"):
+            with f.open() as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if row.get("summary") and row.get("driver") == "swift":
+                        schedules.append(row)
+        schedule, = schedules
+        assert schedule["admissionMs"] == delay
+        assert schedule["mutants"] > 0 and schedule["mutantsMs"] > 0
+        assert ROWS[-1]["label"] == f"supercov-mutants-{label}" and ROWS[-1]["code"] == 0
+        trial = dict(label=label, warm=at < 2, seconds=ROWS[-1]["seconds"], schedule=schedule,
+                     tests=len(tests), counts=Counter(outcomes.values()),
+                     differences={k: [reference[k], status] for k, status in outcomes.items() if status != reference[k]})
+        trials.append(trial)
+        print(json.dumps(trial), flush=True)
+
+
 if "mutants" in LEGS and "shared" in LEGS:
     raise SystemExit("use separate output directories for full and shared mutation runs")
 os.makedirs(OUT, exist_ok=True)
@@ -375,7 +415,7 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
     for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants, "shared": lambda: mutants(shared=True)}[leg]()
+        {"scheduling": scheduling, "coverage": coverage, "mutants": mutants, "shared": lambda: mutants(shared=True)}[leg]()
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))

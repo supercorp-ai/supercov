@@ -397,13 +397,18 @@ fn run(
         built: &built,
     };
     let judging = Instant::now();
-    let doubts = trial.judge_all(&judged, workers, limit);
+    let delay = match std::env::var("SUPERCOV_BENCH_ADMISSION_MS").as_deref() {
+        Ok("500") => Duration::from_millis(500),
+        _ => Duration::from_secs(2),
+    };
+    let doubts = trial.judge_all(&judged, workers, limit, delay);
     results.line(&json!({
         "summary": true,
         "driver": "swift",
         "mutants": judged.len(),
         "workers": workers,
         "workerLimit": limit,
+        "admissionMs": delay.as_millis() as u64,
         "baselineMs": whole.as_millis() as u64,
         "mutantsMs": judging.elapsed().as_millis() as u64,
         "processes": trial.starts.load(Ordering::Relaxed),
@@ -925,7 +930,7 @@ fn retried(
 
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
-    fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize) -> usize {
+    fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize, delay: Duration) -> usize {
         #[cfg(target_os = "macos")]
         let judged = self.many_at_once(judged, workers);
         #[cfg(target_os = "macos")]
@@ -934,7 +939,7 @@ impl Trial<'_> {
         let killed = Mutex::new(Vec::new());
         let starts = Starts::default();
         crate::threads::parallel_map_with(judged, limit, |mutant| {
-            let _running = starts.start(mutant.number, workers, Duration::from_secs(2));
+            let _running = starts.start(mutant.number, workers, delay);
             if self.results.stopped() {
                 return;
             }
