@@ -10695,6 +10695,30 @@ mod tests {
     }
 
     #[test]
+    fn packing_counts_each_decision_id_once_for_all_its_vectors() {
+        let manifest = manifest_of(vec![decision_meta("ready", "src/app.js")], vec![]);
+        let mut test = phase_snapshot();
+        test.runtime[0].decisions.push(DecisionSnapshot {
+            id: "ready".into(),
+            vectors: [false, true]
+                .into_iter()
+                .map(|value| McdcVector {
+                    values: vec![Some(value)],
+                    outcome: value,
+                })
+                .collect(),
+        });
+        // A hit and a decision each name one id per result. The second
+        // vector does not repeat the id.
+        let tests = vec![test; 8];
+        assert_eq!(crate::result_ids::repeated(&manifest, &tests[..7], 0), None);
+        assert_eq!(
+            crate::result_ids::repeated(&manifest, &tests, 0),
+            Some(vec!["ready", "work"])
+        );
+    }
+
+    #[test]
     fn compact_events_count_towards_packing_the_archive() {
         let manifest = manifest_of(vec![], vec![]);
         let test = scoped_attempt();
