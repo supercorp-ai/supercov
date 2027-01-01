@@ -339,7 +339,13 @@ int ignored() => 9;
 import 'package:test/test.dart';
 
 void main() {
-  test('shared', () => expect(first(), 5));
+  test('shared', () {
+    // When the assertion fails, the callback never runs. Keep the
+    // assertion and its test name even if the isolate exits first.
+    final complete = expectAsync0(() {});
+    expect(first(), 5);
+    complete();
+  });
   test('shared', () => expect(ignored(), 9), skip: true, tags: ['optional']);
   test('shared', () => expect(second(), 6), tags: ['middle']);
   test('shared', () => expect(third(), 7));
