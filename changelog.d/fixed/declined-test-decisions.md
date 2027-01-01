@@ -1,0 +1,1 @@
+- A test’s coverage details remain available when a decision it reached was later marked unmeasured. The test and phase now list only the decisions in the report.
