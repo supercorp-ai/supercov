@@ -1002,6 +1002,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_of_generated_files_has_no_rust_inputs() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for directory in ["member/.supercov", "member/.mcdc-pool", "member/.wrangler"] {
+            let path = root.join(directory);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("generated.rs"), "").unwrap();
+            fs::write(path.join("Cargo.toml"), "").unwrap();
+            fs::write(path.join("cache.json"), "").unwrap();
+        }
+        let inputs = collect_integrity_inputs(root, &[]).unwrap();
+        assert!(inputs.source_files.is_empty());
+        assert!(inputs.test_files.is_empty());
+        assert!(inputs.dependency_files.is_empty());
+        assert!(inputs.configuration_files.is_empty());
+    }
+
+    #[test]
     fn gitignore_walk_skips_outputs_but_keeps_nested_sources_and_exceptions() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
