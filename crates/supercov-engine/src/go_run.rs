@@ -36,7 +36,7 @@ use crate::{
     },
     go_test_harness::{GENERATED_TEST_FILE, Harness, HarnessedFile, probe_size_file},
     integrity::{
-        FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity, explicit_run_integrity,
+        FrontendIntegrityInputs, GitBeside, capture_run_inputs, create_explicit_run_integrity,
     },
     lifecycle::{
         ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
@@ -855,14 +855,11 @@ pub fn run_direct_go(
             &mut integrity_inputs.execution_configuration,
             source_roots.as_deref(),
         );
-        let source_inputs =
-            crate::source_capture::capture(&root, "go", integrity_inputs.assertion_paths())?;
-        let mut integrity = explicit_run_integrity(
+        let (source_inputs, mut integrity) = capture_run_inputs(
             &root,
             &integrity_inputs,
             &FrontendIntegrityInputs::embedded_go(),
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
 
         let workspace_started = Instant::now();
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
