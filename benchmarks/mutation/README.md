@@ -14,7 +14,14 @@ measurement. A detection that contradicts a weak result of `not-reached`,
 `not-infected` or `equivalent` excludes the comparison. If the two commands
 disagree on detection, the report lists the changed edits and leaves the
 pair out of the speed table. Differences with StrykerJS are shown
-separately. Check those by applying the edit and running plain Vitest.
+separately. A failure during test collection can leave zero failed
+assertions. A failed baseline suite excludes the run.
+
+For each shared location and mutator, the replacement or the edit
+descriptor must identify a match. If several edits claim the same
+candidate, the report leaves them unmatched. It lists undecided pairs,
+including runtime errors, so each can be checked by applying the edit
+and running plain Vitest.
 
 ## Corpus and tools
 
