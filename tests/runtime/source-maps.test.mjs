@@ -5,13 +5,30 @@ import { tmpdir } from "node:os";
 import { basename, dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import { SourceMap } from "node:module";
+import { findSourceMap, SourceMap } from "node:module";
+import processStart from "../../runtime/javascript/processStart.cjs";
 import hooks from "../../runtime/javascript/moduleHooks.cjs";
 import sourceMaps from "../../runtime/javascript/sourceMaps.cjs";
 
 // Where the module hooks see every module of a process, a file runs without
 // its source map and Supercov writes the stacks (moduleHooks.cjs).
 const skip = !hooks.LOAD_HOOK;
+
+test("giving Node a held map preserves empty lines and UTF-16 columns without running the code", { skip }, t => {
+  const { held } = processStart.maps;
+  const data = { version: 3, sources: ["author.js"], names: [], mappings: "AAAA" };
+  const map = `\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(data)).toString("base64")}\n`;
+  for (const [file, code, lengths] of [
+    ["lines.cjs", 'throw 42;\n"🙂";\r\n\nx();', [9, 6, 0, 4]],
+    ["separators.cjs", "🙂\u2028中\r\n\u2029", [2, 2, 0, 0]],
+  ]) {
+    const name = resolve(import.meta.dirname, file);
+    held.set(name, { code, map });
+    t.after(() => held.delete(name));
+    sourceMaps.giveNode(name);
+    assert.deepEqual(findSourceMap(name).lineLengths, [...lengths, map.length - 2, 0]);
+  }
+});
 
 const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 function encoded(value) {

@@ -37,11 +37,22 @@ function give(url, text) {
     Reflect.apply(compile, module, [text, url, "commonjs"]);
     return module;
 }
+/** A blank copy with the same line lengths, in UTF-16 code units. */
+function blankLines(code) {
+    // Preserve Unicode line separators where the file has them. Otherwise
+    // every output character fits in a byte. Only the newlines need copying.
+    if (code.includes("\u2028") || code.includes("\u2029"))
+        return code.replace(/[^\n\u2028\u2029]/g, " ");
+    const spaces = Buffer.alloc(code.length, 32);
+    for (let at = code.indexOf("\n"); at >= 0; at = code.indexOf("\n", at + 1))
+        spaces[at] = 10;
+    return spaces.toString("latin1");
+}
 /** Gives Node the map of a file that is held, as if it had read it there. */
 function giveFile(name, file) {
     // A map Node hands out says how long the file's lines are: the code is
     // there for that, blank, and nothing of it runs.
-    file.given ||= give(name.startsWith("file:") ? name : pathToFileURL(name).href, file.code.replace(/[^\n\u2028\u2029]/g, " ") + file.map);
+    file.given ||= give(name.startsWith("file:") ? name : pathToFileURL(name).href, blankLines(file.code) + file.map);
 }
 function giveNode(name) {
     const file = heldFile(name);

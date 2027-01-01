@@ -1,0 +1,1 @@
+- Supercov uses fewer instructions to prepare Node.js source maps when tests ask for assertion details or stack traces.
