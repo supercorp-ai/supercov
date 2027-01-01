@@ -231,7 +231,9 @@ impl Cursor<'_> {
         mut pair: impl FnMut(u32, u64) -> Option<T>,
     ) -> Result<Vec<T>, OwnedEvidenceError> {
         let missing = || OwnedEvidenceError::Truncated(part);
-        let length = usize::try_from(self.u64(part)?).ok().ok_or_else(missing)?;
+        // A length too large for this platform cannot fit in the
+        // remaining slice. Let take reject it without wrapping.
+        let length = usize::try_from(self.u64(part)?).unwrap_or(usize::MAX);
         let mut rest = self.take(length, part)?;
         let mut pairs = Vec::with_capacity(length / 2);
         let mut id = 0_u32;
@@ -1616,6 +1618,18 @@ mod tests {
         words.extend(&table);
         let mut bytes = b"SCVJVP01".to_vec();
         bytes.extend(&header);
+        for (length, data) in [
+            (u64::MAX, &[][..]),
+            (6, &[0, 0x80, 0x80, 0x80, 0x80, 0x10][..]),
+        ] {
+            let mut damaged = bytes.clone();
+            damaged.extend(write(&[length]));
+            damaged.extend(data);
+            assert!(matches!(
+                read_evidence(&damaged),
+                Err(OwnedEvidenceError::Truncated("test probes"))
+            ));
+        }
         bytes.extend(write(&[5]));
         let second = bytes.len() + 2;
         bytes.extend([0, 1, 2, 0x82, 1]);

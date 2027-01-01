@@ -130,6 +130,7 @@ mod tests {
     fn selections_keep_name_patterns_whole_and_split_tag_lists() {
         let command = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
         assert!(selectors(&[]).is_empty());
+        assert!(selectors(&command("dart test")).is_empty());
         let expected = [
             ("name", "^a,b$"),
             ("plain-name", "x,y"),
