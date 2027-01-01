@@ -67,6 +67,23 @@ test('no speed from a failed, partial or duplicated comparison', () => {
   assert.equal(evaluate(samples, () => '').countsChecked, false);
 });
 
+test('a timed suite cannot lose its summary or change between rounds', () => {
+  assert.match(evaluate(samples, (id) => id === 'second-0-native' ? '' : swift(7)).reason, /counts.*second round 0/);
+  assert.match(evaluate(samples, (id) => id.startsWith('edited-1-') ? '' : swift(7)).reason, /counts.*edited round 1/);
+  assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 1/);
+  assert.match(evaluate(samples, (id) => swift(id.startsWith('warm-1-') ? 6 : 7)).reason, /counts.*warm round 1/);
+});
+
+test('each round keeps the same Go packages and Rust URL cases', () => {
+  const go = (read) => score('go-a', '', samples, logs(read));
+  const order = (id) => id.startsWith('warm-') ? 'ok b\nok a' : 'ok a\nok b';
+  assert.equal(go(order).reason, undefined);
+  assert.match(go((id) => id.startsWith('edited-') ? 'ok a' : order(id)).reason, /Go packages.*edited round 0/);
+  const rust = (id) => 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n' +
+    (id.startsWith('second-') ? '<b> ... ✅' : '<a> ... ✅');
+  assert.match(score('rust-url', '', samples, logs(rust)).reason, /web-platform tests.*second round 0/);
+});
+
 test('geometric mean of ratios, one median per runner, no rounding before the target check', () => {
   const a = evaluate(samples);
   assert.equal(a.warm.plain, 2);
