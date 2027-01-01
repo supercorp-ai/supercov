@@ -4,12 +4,13 @@
 library supercov.attach;
 
 import 'package:test_api/src/backend/declarer.dart';
-import 'package:test_api/src/backend/group.dart';
 import 'package:test_api/src/backend/invoker.dart';
 import 'package:test_api/src/backend/live_test.dart';
 import 'package:test_api/src/backend/state.dart';
+import 'package:test_api/src/backend/test.dart';
 
 import 'supercov.dart' as record;
+import 'titles.dart';
 
 export 'supercov.dart' show n;
 
@@ -21,14 +22,25 @@ bool attach(String file) {
   if (declarer == null) return true;
   final by = record.attached(file);
   LiveTest? last;
+  late final Map<Test, String> titles;
   declarer.setUp(() {
     final invoker = Invoker.current!;
     final test = invoker.liveTest;
-    if (last == null && record.alone) _declare(by, test.suite.group);
+    if (last == null) {
+      final all = declarations(test.suite.group);
+      titles = repeatedTitles(all.keys);
+      if (record.alone) {
+        final skipped = [
+          for (final entry in all.entries)
+            if (entry.value < 0) titles[entry.key] ?? entry.key.name,
+        ];
+        record.declared(by, all.length - skipped.length, skipped);
+      }
+    }
     // One that is tried again was listened to before.
     if (!identical(test, last)) test.onError.listen((_) => record.failed(invoker));
     last = test;
-    record.begin(by, invoker, test.test.name, test.test.metadata.tags);
+    record.begin(by, invoker, titles[test.test] ?? test.test.name, test.test.metadata.tags);
   });
   declarer.tearDown(() {
     final result = Invoker.current!.liveTest.state.result;
@@ -36,25 +48,4 @@ bool attach(String file) {
     record.end(by, result == Result.skipped ? 2 : (passed ? 1 : 0));
   });
   return true;
-}
-
-/// Tells which tests are declared: one that is skipped has no hooks run.
-void _declare(int by, Group all) {
-  final skipped = <String>[];
-  var tests = 0;
-  void walk(Group group, bool skip) {
-    for (final entry in group.entries) {
-      final left = skip || entry.metadata.skip;
-      if (entry is Group) {
-        walk(entry, left);
-      } else if (left) {
-        skipped.add(entry.name);
-      } else {
-        tests++;
-      }
-    }
-  }
-
-  walk(all, all.metadata.skip);
-  record.declared(by, tests, skipped);
 }

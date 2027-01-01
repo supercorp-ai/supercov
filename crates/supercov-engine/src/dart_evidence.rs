@@ -28,6 +28,10 @@ use crate::owned_evidence::{
 /// What a test file reaches as it is loaded and between its tests.
 const OUTSIDE: &str = "#<outside every test>";
 
+/// Earlier reports joined distinct declarations with the same title. Their
+/// cached verdicts can name a test that is no longer in the plan.
+pub(crate) const DART_FRONTEND_VERSION: &str = "dart-owned-v2";
+
 const DART: &str = "dart-test";
 const FLUTTER: &str = "flutter-test";
 
@@ -59,7 +63,7 @@ pub fn dart_declaration() -> FrontendRunDeclaration {
     FrontendRunDeclaration {
         protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
         frontend_id: "supercov-dart".into(),
-        frontend_version: "dart-owned-v1".into(),
+        frontend_version: DART_FRONTEND_VERSION.into(),
         language: "dart".into(),
         structural_source: StructuralSource::OwnedProbes,
         runners: vec![runner(DART), runner(FLUTTER)],

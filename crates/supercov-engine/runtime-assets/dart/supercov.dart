@@ -179,11 +179,10 @@ final List<String> _attached = [];
 
 /// A test, a set-up of several or what is between them.
 class _Unit {
-  _Unit(this.id, this.name, this.setUp);
+  _Unit(this.id, this.setUp);
 
   /// 0 for what is no test and no set-up.
   final int id;
-  final String name;
   final bool setUp;
 
   /// What it reached and nothing wrote yet.
@@ -195,7 +194,7 @@ class _Unit {
 
 int _ids = 0;
 int _names = 1;
-_Unit _unit = _Unit(0, '', false);
+_Unit _unit = _Unit(0, false);
 
 /// The running test, as `package:test` has it, and which `main` it is of.
 Object? _invoker;
@@ -220,9 +219,9 @@ _Unit? _overIn(Zone zone) {
   if (_invoker == null && !identical(invoker, _early)) {
     final name = (invoker as dynamic).liveTest.test.name as String;
     final setUp = name.endsWith('(setUpAll)') || name.endsWith('(tearDownAll)');
-    _next(_Unit(++_ids, name, setUp));
+    _next(_Unit(++_ids, setUp));
     _early = invoker;
-    if (setUp) put(_began(_unit, _by, 0));
+    if (setUp) put(_began(_unit, _by, 0, name));
   }
   return null;
 }
@@ -259,7 +258,7 @@ void begin(int by, Object invoker, String name, Iterable<String> tags) {
   // One that failed and is tried again.
   final before = _over[invoker];
   if (_early == null || !identical(invoker, _early)) {
-    _next(_Unit(++_ids, name, false));
+    _next(_Unit(++_ids, false));
   }
   _over[invoker] = null;
   _early = null;
@@ -267,7 +266,7 @@ void begin(int by, Object invoker, String name, Iterable<String> tags) {
   _invoker = invoker;
   _by = by;
   _put([
-    _began(_unit, by, before == null ? 0 : before.id),
+    _began(_unit, by, before == null ? 0 : before.id, name),
     for (final tag in tags) _frame('G', [_unit.id], tag),
   ]);
 }
@@ -279,7 +278,7 @@ void end(int by, int status) {
   _put([..._taken(_unit), _ends(_unit, status)]);
   _over[invoker] = _unit;
   _invoker = null;
-  _next(_Unit(0, '', false));
+  _next(_Unit(0, false));
 }
 
 /// Something failed a test once it was over.
@@ -325,8 +324,8 @@ List<int> _halves(int number) =>
 /// in steps of 15 ms on some Windows machines, long enough for several tests.
 List<int> _now() => _halves(Timeline.now);
 
-Uint8List _began(_Unit unit, int by, int instead) => _frame(
-    'T', [unit.id, by, instead, unit.setUp ? 1 : 0, ..._now()], unit.name);
+Uint8List _began(_Unit unit, int by, int instead, String name) => _frame(
+    'T', [unit.id, by, instead, unit.setUp ? 1 : 0, ..._now()], name);
 
 Uint8List _ends(_Unit unit, int status) =>
     _frame('E', [unit.id, status, ..._now()]);
