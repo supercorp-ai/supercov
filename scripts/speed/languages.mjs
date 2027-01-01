@@ -253,6 +253,9 @@ const projects = {
     test: 'bundle exec rake test TESTOPTS=--seed=1',
   },
   'python-jinja': {
+    // Plain pytest, both builds, coverage.py and SlipCover must generate
+    // the same random paragraphs. Keep the project's source untouched.
+    env: { PYTHONPATH: resolve(import.meta.dirname, 'pytest'), PYTEST_PLUGINS: 'jinja_inputs' },
     edit: 'src/jinja2/utils.py',
     native: '.venv/bin/python -m pytest -q -p no:cacheprovider --cov=jinja2 --cov-branch',
     nativeSetup: '.venv/bin/pip install -q pytest-cov==7.1.0 coverage==7.18.1',
