@@ -1134,6 +1134,19 @@ mod tests {
         assert!(!root.exists());
     }
 
+    #[test]
+    fn a_rust_run_stops_if_it_cannot_read_the_sources_to_fingerprint() {
+        let root = project("capture-failure");
+        fs::remove_file(root.join("rust-toolchain.toml")).unwrap();
+        let request = rust_request(&root, &["cargo", "test"]);
+        let fault = "fs.read#source-capture.capture.read";
+        let result = crate::fault::during(fault, || run_direct_rust(&request, &mut Vec::new()));
+        let error = result.unwrap_err();
+        assert!(error.contains("injected fault at fs"), "{error}");
+        assert!(!root.join(".supercov/runs").join(&request.run_id).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// A run recovers the runs abandoned before it, says where preparing
     /// the workspace went when asked, and a command Cargo refuses leaves
     /// nothing of the run behind.
