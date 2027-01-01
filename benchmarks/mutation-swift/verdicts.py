@@ -226,6 +226,9 @@ def checked_selection(text, rows, files, selected):
     return judged
 
 
+OUTSIDE = ".::#<outside every test>"
+
+
 def verify_record(run, judged, record, tests):
     """A kill can lack an individual witness. A named witness must have passed the baseline."""
     if record["run"] != run or record["mutantSet"] != "muter@17":
@@ -238,11 +241,11 @@ def verify_record(run, judged, record, tests):
         if strong != record["mutants"][row["id"]] or anchor != record.get("anchors", {}).get(row["id"]):
             raise ValueError(f'wrong Swift verdict for {row["id"]}')
         witness = strong.get("killedBy")
-        if witness is not None and (strong["status"] != "killed" or tests.get(witness) != "passed"):
+        if witness is not None and (strong["status"] != "killed" or witness == OUTSIDE or tests.get(witness) != "passed"):
             raise ValueError(f'invalid killing test for {row["id"]}')
 
 
-def test_outcomes(run, page, expected):
+def test_outcomes(run, page, expected, baseline=None):
     """The CLI can split the test list even with --limit 0."""
     tests = {}
     total = None
@@ -256,13 +259,13 @@ def test_outcomes(run, page, expected):
             # A single match pages over observations within that test.
             if tests or expected != 1 or len(rows) != 1:
                 raise ValueError("unexpected Swift test detail")
-            return {rows[0]["id"]: rows[0]["outcome"]}
+            tests[rows[0]["id"]] = rows[0]["outcome"]
+            break
         info = reply["pagination"]
         if info["offset"] != len(tests) or info["returned"] != len(rows):
             raise ValueError("wrong Swift test page")
         if total is None:
             total = info["total"]
-        # There may also be a record for code outside every test.
         if total < expected or total != info["total"] or not rows:
             raise ValueError("incomplete Swift test list")
         for row in rows:
@@ -272,9 +275,19 @@ def test_outcomes(run, page, expected):
         if not info["hasMore"]:
             if len(tests) != total:
                 raise ValueError("truncated Swift test list")
-            return tests
+            break
         if info["nextOffset"] != len(tests) or len(tests) >= total:
             raise ValueError("wrong next Swift test page")
+    for name, outcome in tests.items():
+        if not isinstance(name, str) or not name.strip() or outcome not in ("passed", "skipped"):
+            raise ValueError("invalid Swift baseline test")
+    # Swift excludes setup from its count. Keep it until paging is complete.
+    tests.pop(OUTSIDE, None)
+    if len(tests) != expected:
+        raise ValueError("Swift test list differs from the measured count")
+    if baseline is not None and tests != baseline:
+        raise ValueError("Swift tests or outcomes differ from the warm run")
+    return tests
 
 
 def verify_counts(plain, checked):

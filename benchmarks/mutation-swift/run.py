@@ -136,7 +136,7 @@ def files():
     return sorted(found)
 
 
-def supercov(at, selected=None):
+def supercov(at, selected=None, baseline=None):
     wanted = files() if selected is None else []
     if selected is None:
         asked = [word for file in wanted for word in ("--file", file)]
@@ -164,13 +164,13 @@ def supercov(at, selected=None):
         args = [*query, "test", "", "--limit", "0", "--offset", str(offset), "--json"]
         return json.loads(subprocess.check_output(args, cwd=SRC))
 
-    tests = test_outcomes(measured, page, ROWS[-1]["xctest"] + ROWS[-1]["testing"])
+    tests = test_outcomes(measured, page, ROWS[-1]["xctest"] + ROWS[-1]["testing"], baseline)
     with open(os.path.join(SRC, ".supercov", "runs", measured, "strong-mutation.json")) as stream:
         record = json.load(stream)
     verify_record(measured, judged, record, tests)
     with open(os.path.join(OUT, f"checked-{at}.json"), "w") as stream:
         json.dump({"record": record, "tests": tests}, stream)
-    return judged
+    return judged, tests
 
 
 def commented(copy, pristine, wanted):
@@ -322,7 +322,7 @@ def by_hand(differ):
 
 
 def mutants(shared=False):
-    rows = supercov("warm")
+    rows, tests = supercov("warm")
     baseline = ROWS[-1]
     refused = [row for row in rows if (row.get("strong") or {}).get("status") in ("unviable", "error")]
     ready = os.path.join(WORK, "muter", "ready", NAME)
@@ -348,11 +348,11 @@ def mutants(shared=False):
     rounds = SUMMARY["rounds"] = []
     for at in range(ROUNDS):
         if at % 2:
-            measured = supercov(at, selected)
+            measured, _ = supercov(at, selected, tests)
             report = muter(at, ready, chosen)
         else:
             report = muter(at, ready, chosen)
-            measured = supercov(at, selected)
+            measured, _ = supercov(at, selected, tests)
         result = compare_round(at, report, measured, added, disputes)
         if shared:
             verify_sources(report, pristine, added)
