@@ -1,0 +1,1 @@
+- `runs <id> minimize` spends less time scanning large coverage reports. It chooses the same tests in the same order and keeps the same search limit.
