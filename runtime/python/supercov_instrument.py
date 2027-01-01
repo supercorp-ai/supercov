@@ -75,6 +75,24 @@ def _fields(node: ast.AST) -> list:
     return [(field, values.get(field)) for field in node._fields]
 
 
+def _uses_locals(tree: ast.AST) -> bool:
+    """Check the same names as ast.walk, including those in nested functions."""
+    nodes = [tree]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, ast.Name) and node.id in _LOCALS:
+            return True
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        nodes.append(item)
+            elif isinstance(value, ast.AST):
+                nodes.append(value)
+    return False
+
+
 def _identifiers(tree: ast.AST, text: bytes | None) -> set[str]:
     """The file's names that one of the probes' could be, `_scv_...`, and which
     of `_LOCALS` it has. A string constant like one is taken for a name."""
@@ -173,6 +191,10 @@ class _Inserter(ast.NodeTransformer):
     def __init__(self, probes: FileProbes, names: dict[str, str], locals_named: bool) -> None:
         self.probes = probes
         self.locals_named = locals_named
+        # Only expressions starting on one of these lines need a full span lookup.
+        self.decision_lines = {
+            span[0] for group in (probes.leaves, probes.decisions, probes.singles) for span in group
+        }
         self.hits = names["hits_get"]
         self.value = names["value_probe"]
         self.names = names
@@ -220,13 +242,17 @@ class _Inserter(ast.NodeTransformer):
 
     def visit(self, node: ast.AST) -> ast.AST:
         branch_test = id(node) in self.branch_tests
-        # As `NodeVisitor.visit` finds it, once for each kind of node.
+        # Names and constants have no children to transform. They can still
+        # be conditions in their own right, like the name in `a and b`.
         kind = type(node)
-        visitor = self._visitors.get(kind)
-        if visitor is None:
-            visitor = self._visitors[kind] = getattr(self, "visit_" + kind.__name__, self.generic_visit)
-        node = visitor(node)
+        if kind is not ast.Name and kind is not ast.Constant:
+            visitor = self._visitors.get(kind)
+            if visitor is None:
+                visitor = self._visitors[kind] = getattr(self, "visit_" + kind.__name__, self.generic_visit)
+            node = visitor(node)
         if not isinstance(node, ast.expr) or not hasattr(node, "end_col_offset"):
+            return node
+        if node.lineno not in self.decision_lines:
             return node
         span = self._span(node)
         # Innermost first: a test that is its own single condition becomes
@@ -626,7 +652,9 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def generic_visit(self, node: ast.AST) -> ast.AST:
-        for field, value in _fields(node):
+        values = node.__dict__
+        for field in node._fields:
+            value = values.get(field)
             if isinstance(value, list):
                 if value and all(isinstance(item, ast.stmt) for item in value):
                     setattr(node, field, self._body(value))
@@ -645,9 +673,7 @@ class _Inserter(ast.NodeTransformer):
         k = self.probes.functions.get(_key(node))  # type: ignore[arg-type]
         outer = self.vectors
         # One that looks at its own locals is to find the program's alone.
-        looks = self.locals_named and any(
-            isinstance(inner, ast.Name) and inner.id in _LOCALS for inner in ast.walk(node)
-        )
+        looks = self.locals_named and _uses_locals(node)
         self.vectors = None if looks else {}
         around = self.askers, self.blocks, self.deepest
         self.askers = None if looks or isinstance(node, ast.AsyncFunctionDef) else 0
@@ -753,7 +779,9 @@ class _Inserter(ast.NodeTransformer):
                 suspends.append((body, index))
             elif not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 looped = isinstance(statement, (ast.For, ast.While))
-                for field, value in _fields(statement):
+                values = statement.__dict__
+                for field in statement._fields:
+                    value = values.get(field)
                     if type(value) is list and value:
                         into = repeated if looped and field == "body" else once
                         if isinstance(value[0], ast.stmt):
