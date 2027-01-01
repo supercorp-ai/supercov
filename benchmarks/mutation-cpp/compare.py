@@ -192,15 +192,25 @@ def mull_verdicts(source, reports, count):
 def place(mutant, lines):
     """Where Mull has the same mutant, and what it calls it."""
     (line, start), (last, end) = mutant["span"]["start"], mutant["span"]["end"]
-    old = lines[line - 1][start - 1 : end - 1] if line == last else ""
+    # Both compilers report byte columns, even after a UTF-8 comment or
+    # literal. Indexing decoded text can turn a prefix ++ into a postfix --.
+    old = lines[line - 1][start - 1 : end - 1].decode(errors="replace") if line == last else ""
     new = mutant["id"].rsplit(":", 1)[1]
     kind = mutant["mutator"]
     name = f"{kind} {old} {new}"
     if kind in ("EqualityOperator", "ArithmeticOperator"):
-        name = f"cxx_{NAMES.get(old, old)}_to_{NAMES.get(new, new)}"
+        name = f"cxx_{NAMES[old]}_to_{NAMES[new]}"
     elif kind == "UpdateOperator":
-        side = "pre" if mutant["original"].startswith(old) else "post"
-        name = f"cxx_{side}_{'inc' if old == '++' else 'dec'}_to_{side}_{'dec' if old == '++' else 'inc'}"
+        original, replacement = mutant["original"], mutant["replacement"]
+        if (old, new) not in (("++", "--"), ("--", "++")):
+            raise ValueError(f"unknown update at {mutant['id']}")
+        if original.startswith(old) and replacement == new + original[2:]:
+            side = "pre"
+        elif original.endswith(old) and replacement == original[:-2] + new:
+            side = "post"
+        else:
+            raise ValueError(f"inconsistent update at {mutant['id']}")
+        name = f"cxx_{side}_{'inc' if old == '++' else 'dec'}_to_{side}_{'inc' if new == '++' else 'dec'}"
     return mutant["file"], line, start, name
 
 
@@ -225,7 +235,7 @@ def supercov(project, source, compiler, log):
     for mutant in mutants:
         file = mutant["file"]
         if file not in texts:
-            texts[file] = (source / file).read_text(errors="replace").split("\n")
+            texts[file] = (source / file).read_bytes().split(b"\n")
         status = (mutant.get("strong") or {}).get("status")
         key = place(mutant, texts[file])
         if key in found:
