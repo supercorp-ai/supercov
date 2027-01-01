@@ -11,6 +11,35 @@ export function languageOf(project, edit) {
   return { csharp: 'C#', dart: 'Dart', go: 'Go', php: 'PHP', python: 'Python', ruby: 'Ruby', rust: 'Rust', swift: 'Swift' }[family];
 }
 
+const isRack = (project) => project === 'ruby-rack' || project === 'ruby-rack-lines';
+const minitest = /^(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?$/gm;
+
+// The pinned Ruby and PHP commands have one summary per invocation.
+function singleSummary(text, ...patterns) {
+  const matches = patterns.flatMap((pattern) => [...text.matchAll(pattern)]);
+  if (matches.length === 1) return matches[0].slice(1).map((count) => Number(count ?? 0));
+}
+
+// Rack's Rake task runs the suite once together and again file by file.
+// Supercov reports one outcome per test. Check both passes, including
+// which file produced each summary, without counting every test twice.
+function rackResults(log) {
+  const [suite, ...parts] = stripVTControlCharacters(log).split(/^(?:\S+\/)?ruby -w (test\/spec_\S+\.rb)$/m);
+  const total = singleSummary(suite, minitest);
+  if (!total || !parts.length) return undefined;
+  const files = new Map();
+  const sum = total.map(() => 0);
+  for (let i = 0; i < parts.length; i += 2) {
+    const file = parts[i];
+    const counts = singleSummary(parts[i + 1], minitest);
+    if (!counts || files.has(file)) return undefined;
+    files.set(file, counts);
+    counts.forEach((count, j) => { sum[j] += count; });
+  }
+  if (sum.some((count, i) => count !== total[i])) return undefined;
+  return { total, files: [...files].sort() };
+}
+
 // Keep counts of skipped and failed tests as well where printed. A missing
 // summary is different from a suite that ran no tests.
 export function testCounts(project, log) {
@@ -44,11 +73,11 @@ export function testCounts(project, log) {
       return totals;
     }
     case 'ruby':
-      return add(/^(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?/gm)
-        ?? add(/^(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?/gm);
+      if (isRack(project)) return rackResults(text)?.total;
+      return singleSummary(text, minitest, /^(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?$/gm);
     case 'php':
-      return add(/^OK \((\d+) tests?, (\d+) assertions?\)/gm)
-        ?? add(/^Tests: (\d+), Assertions: (\d+)(?:, Skipped: (\d+))?/gm);
+      return singleSummary(text, /^OK \((\d+) tests?, (\d+) assertions?\)$/gm,
+        /^Tests: (\d+), Assertions: (\d+)(?:, Skipped: (\d+))?(?:, Incomplete: (\d+))?\.$/gm);
     case 'python':
       return add(/^(\d+) passed(?:, (\d+) skipped)?(?:, (\d+) xfailed)?[^\n]* in [\d.]+s/gm)
         ?? add(/^Ran (\d+) tests? in /gm);
@@ -226,6 +255,16 @@ function runnerOutcomes(project, counts) {
   const [a, b, c, d] = counts;
   switch (project.split('-')[0]) {
     case 'dart': return [a, b];
+    case 'ruby': {
+      // Minitest includes skips in runs and RSpec includes pending examples.
+      const skipped = counts.at(-1);
+      return [a - skipped, skipped];
+    }
+    case 'php': {
+      // Supercov records both skipped and incomplete PHPUnit cases as skipped.
+      const skipped = (c ?? 0) + (d ?? 0);
+      return [a - skipped, skipped];
+    }
     case 'csharp': return [b, counts[4] ?? c];
     case 'jvm': return [a - b - c - d, b];
     case 'swift': return [a - b - c + d, b];
@@ -295,8 +334,18 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
           return omit(`check URL web-platform tests in ${kind} round ${round} (${cases.map((rows) => rows.length).join(' / ')})`);
         }
       }
-      const counts = logs.map((log) => testCounts(project, log));
-      if (counts.some((value) => !value)) row.countsChecked = false;
+      const rack = isRack(project) ? logs.map(rackResults) : undefined;
+      if (rack && (rack.some((result) => !result) || !matchesSuite('Rack files', rack.map((result) => result.files)))) {
+        return omit(`check Rack file summaries in ${kind} round ${round}`);
+      }
+      const counts = rack ? rack.map((result) => result.total) : logs.map((log) => testCounts(project, log));
+      if (counts.some((value) => !value)) {
+        if (language === 'Ruby' || language === 'PHP') return omit(`check ${language} summary in ${kind} round ${round}`);
+        row.countsChecked = false;
+      }
+      if (language === 'Ruby' && counts.some((value) => value.length === 5 ? value[2] || value[3] : value[1])) {
+        return omit(`Ruby reported failures or errors in ${kind} round ${round}`);
+      }
       if (counts[0]) printed ??= runnerOutcomes(project, counts[0]);
       if (!matchesSuite('counts', counts) || counts.some((value) => value?.every((n) => n === 0))) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
