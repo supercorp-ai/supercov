@@ -2,7 +2,7 @@
 // what a release requires of the statuses of its tree.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { again, beyondRelease, decide, IN_FULL, isEngine, ON_MAIN, missing, transient, verdict } from '../../scripts/ci-tiers.mjs';
+import { again, beyondRelease, coverageMaps, decide, IN_FULL, isEngine, ON_MAIN, missing, transient, verdict } from '../../scripts/ci-tiers.mjs';
 
 const pull = (fields = {}) => ({ title: 'Measure the thing', head: { ref: 'feature/x', sha: 'abc' }, labels: [], draft: false, ...fields });
 
@@ -207,4 +207,62 @@ test('a request that did not reach GitHub is made again, and an answer of its is
   calls = 0;
   assert.throws(() => again(failing(1, 'gh: Not Found (HTTP 404)'), [0, 0]), /404/u);
   assert.equal(calls, 1);
+});
+
+function mapReader({ artifacts, standalone = [], slow = [], jobs = [] }) {
+  return (...args) => {
+    if (args.includes('--workflow')) {
+      const file = args[args.indexOf('--workflow') + 1];
+      return JSON.stringify(file === 'self-coverage.yml' ? standalone : slow);
+    }
+    if (args.includes('--paginate')) return jobs.join('\n');
+    return JSON.stringify({ artifacts });
+  };
+}
+
+function measurement(id, head, workflow = {}) {
+  const run = { databaseId: id, event: 'push', headSha: head, headBranch: 'main', attempt: 1, conclusion: 'success', ...workflow };
+  const artifact = {
+    name: 'affected-map', size_in_bytes: 123, expired: false,
+    workflow_run: { id, head_sha: head, head_branch: 'main', head_repository_id: 1, repository_id: 1 },
+  };
+  return { run, artifact };
+}
+
+test('a scheduled measurement needs a live map of the same commit, in either workflow', () => {
+  const older = measurement(1, 'past', { event: 'schedule' });
+  const push = measurement(2, 'current');
+  const skipped = measurement(3, 'next', { event: 'schedule' });
+  const read = mapReader({
+    artifacts: [older.artifact, push.artifact],
+    standalone: [older.run, skipped.run],
+    slow: [push.run],
+  });
+  const newest = { id: 2, head: 'current' };
+  assert.deepEqual(coverageMaps('', read), [newest, { id: 1, head: 'past' }]);
+  assert.deepEqual(coverageMaps('current', read), [newest]);
+  assert.deepEqual(coverageMaps('next', read), []);
+});
+
+test('a push still testing compatibility can supply a map only after coverage passed', () => {
+  const { run, artifact } = measurement(7, 'here', { conclusion: '' });
+  const jobs = ['self-coverage / Merge ubuntu-latest', 'self-coverage / measured'];
+  const find = (done) => coverageMaps('here', mapReader({ artifacts: [artifact], slow: [run], jobs: done }));
+  assert.deepEqual(find(jobs), [{ id: 7, head: 'here' }]);
+  for (const partial of [[], jobs.slice(1), jobs.slice(0, 1)]) assert.deepEqual(find(partial), []);
+});
+
+test('a missing, expired or untrusted artifact leaves the full measurement due', () => {
+  const { run, artifact } = measurement(1, 'here');
+  const find = (source, kept) => coverageMaps('here', mapReader({ artifacts: [kept], slow: [source] }));
+  for (const change of [{ expired: true }, { name: 'test-seconds' }, { size_in_bytes: 0 }, { workflow_run: null }]) {
+    assert.deepEqual(find(run, { ...artifact, ...change }), []);
+  }
+  for (const change of [{ id: 3 }, { head_sha: 'other' }, { head_branch: 'topic' }, { head_repository_id: 4 }]) {
+    assert.deepEqual(find(run, { ...artifact, workflow_run: { ...artifact.workflow_run, ...change } }), []);
+  }
+  for (const change of [{ headBranch: 'topic' }, { event: 'pull_request' }, { conclusion: 'failure' }, { attempt: 2 }]) {
+    assert.deepEqual(find({ ...run, ...change }, artifact), []);
+  }
+  assert.deepEqual(coverageMaps('here', () => { throw new Error('unavailable'); }), []);
 });

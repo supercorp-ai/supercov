@@ -29,6 +29,9 @@
 //     as JSON): success when every job passed or was not needed, failure
 //     when one failed or was cancelled. FULL says whether every test ran:
 //     only a status that says "Passed in full" lets a release publish.
+//   node scripts/ci-tiers.mjs maps [<commit>]
+//     Run IDs and commits of main's full Linux maps, newest first. With a
+//     commit, only that commit's maps can satisfy a scheduled measurement.
 //   node scripts/ci-tiers.mjs verify-release [<commit>]
 //     Whether the tree of <commit> (HEAD) passed both tiers in full: on that
 //     commit, or on another of the same tree (the release pull request's head,
@@ -355,31 +358,71 @@ function candidates(sha) {
   return [...new Set(found)];
 }
 
+/**
+ * Main's full Linux measurement publishes affected-map. A push publishes it
+ * under the slow tier that called Self Coverage. A scheduled run that found
+ * a map and skipped measurement also passed, but kept no artifact of its own.
+ * Only these two workflows on main may supply the binary the planner runs.
+ */
+export function coverageMaps(sha = '', call = gh) {
+  try {
+    const repo = repository();
+    const available = JSON.parse(call('api', `repos/${repo}/actions/artifacts?name=affected-map&per_page=60`));
+    const maps = new Map();
+    for (const artifact of available.artifacts) {
+      const run = artifact.workflow_run;
+      if (artifact.name !== 'affected-map' || artifact.expired !== false || !(artifact.size_in_bytes > 0)) continue;
+      if (run?.head_branch !== 'main' || !run.repository_id || run.repository_id !== run.head_repository_id) continue;
+      if (!sha || sha === run.head_sha) maps.set(run.id, run.head_sha);
+    }
+    if (!maps.size) return [];
+    const kept = [];
+    for (const workflow of ['self-coverage.yml', 'slow-tier.yml']) {
+      const runs = JSON.parse(call('run', 'list', '--repo', repo, '--workflow', workflow, '--branch', 'main',
+        '--limit', '60', '--json', 'databaseId,event,headSha,headBranch,attempt,conclusion'));
+      for (const run of runs) {
+        const { databaseId: id, headSha: head } = run;
+        // An older attempt of a rerun could have kept the artifact.
+        if (run.headBranch !== 'main' || run.attempt !== 1 || !head || maps.get(id) !== head) continue;
+        if (!['push', 'schedule', 'workflow_dispatch'].includes(run.event)) continue;
+        if (run.conclusion !== 'success') {
+          // Compatibility suites may outlast the measurement by an hour.
+          // An upload alone cannot certify that the merge job passed.
+          if (run.conclusion || workflow !== 'slow-tier.yml') continue;
+          const jobs = call('api', '--paginate', `repos/${repo}/actions/runs/${id}/jobs?per_page=100`,
+            '--jq', '.jobs[] | select(.conclusion == "success") | .name').split('\n');
+          if (!jobs.includes('self-coverage / Merge ubuntu-latest') || !jobs.includes('self-coverage / measured')) continue;
+        }
+        kept.push({ id, head });
+      }
+    }
+    return kept.sort((a, b) => b.id - a.id);
+  } catch {
+    // When the map cannot be verified, measure in full.
+    return [];
+  }
+}
+
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('ci-tiers.mjs')) {
   const [command, ...rest] = process.argv.slice(2);
-  if (command === 'decide') {
+  if (command === 'maps') {
+    for (const { id, head } of coverageMaps(rest[0])) console.log(id, head);
+  } else if (command === 'decide') {
     const name = process.env.GITHUB_EVENT_NAME;
     const payload = event();
     const decision = decide(name, payload, mainReuse(SLOW, name), releaseReuse(payload), engineChange(payload));
     // A pull request's head, or main's commit.
     const sha = payload.pull_request?.head?.sha ?? process.env.GITHUB_SHA;
-    // Each night measures main again, but for Self Coverage when this commit
-    // has a map already: Self Coverage's own schedule (every three hours) or
-    // an older push measured it, and the map it keeps is the measurement.
-    let selfCoverage = decision.run && !decision.released;
-    if (process.env.GITHUB_EVENT_NAME === 'schedule') {
-      const measured = gh('run', 'list', '--repo', repository(), '--workflow', 'self-coverage.yml', '--commit', sha,
-        '--status', 'success', '--limit', '20', '--json', 'event',
-        '--jq', '[.[] | select(.event == "schedule" or .event == "push")] | length').trim();
-      if (measured !== '0') selfCoverage = false;
-    }
+    // Only the scheduled run may reuse a measurement of this exact commit.
+    const measured = name === 'schedule' && sha && coverageMaps(sha).length > 0;
+    const selfCoverage = decision.run && !decision.released && !measured;
     if (decision.pending) post(sha, SLOW, 'pending', decision.pending);
     if (decision.deferred) post(sha, SLOW, 'success', decision.deferred);
     if (decision.reused) post(sha, SLOW, 'success', reusedDescription(decision.reused));
     if (decision.run) post(sha, SLOW, 'pending', `Running: ${decision.reason}`);
     output({ run: decision.run, full: Boolean(decision.full), 'self-coverage': selfCoverage, 'self-coverage-only': Boolean(decision.selfCoverageOnly), released: decision.released ?? '', sha });
     if (process.env.GITHUB_STEP_SUMMARY) {
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Slow tier\n\n${decision.run ? 'Runs' : 'Does not run'}: ${decision.reason}.${selfCoverage || !decision.run ? '' : ' Self Coverage measured this commit on its push already.'}\n`);
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Slow tier\n\n${decision.run ? 'Runs' : 'Does not run'}: ${decision.reason}.${selfCoverage || !decision.run ? '' : ' Self Coverage already measured this commit.'}\n`);
     }
   } else if (command === 'report') {
     const [context] = rest;
@@ -419,7 +462,7 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     console.error('Run both tiers on it: gh workflow run ci.yml --ref main && gh workflow run slow-tier.yml --ref main');
     process.exit(1);
   } else {
-    console.error('usage: ci-tiers.mjs decide | report <context> | verify-release [<commit>]');
+    console.error('usage: ci-tiers.mjs maps [<commit>] | decide | report <context> | verify-release [<commit>]');
     process.exit(2);
   }
 }
