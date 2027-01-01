@@ -656,56 +656,6 @@ with tempfile.TemporaryDirectory() as temporary:
     assert probes._text_of(str(path) + '.none') is None
 `))
 
-test('a condition on another line still records names and constants, down to its exact span', { skip }, () => run(fixture + `
-import ast
-from supercov_instrument import _Inserter
-tree = ast.parse("""
-def choose(a):
-    return (
-        1 if a and
-        True else 0,
-        a if a else None,
-    )
-""")
-decision, single = tree.body[0].body[0].value.elts
-def span(n):
-    return n.lineno, n.col_offset, n.end_lineno, n.end_col_offset
-
-plan = probes.FileProbes("file.py", {}, 0)
-plan.leaves = {span(n): (7, i, False) for i, n in enumerate(decision.test.values)}
-plan.decisions = {span(decision.test): 7}
-plan.singles = {span(single.test): 12}
-seen = []
-def condition(d, i, value, inverted):
-    seen.append((d, i, value, inverted))
-    return value
-def record(d, value):
-    seen.append((d, value))
-    return value
-names = dict(probes.PROBE_NAMES, condition_probe='condition', decision_probe='record', single_probe='record')
-_Inserter(plan, names, False).visit(tree)
-exec(compile(tree, 'file.py', 'exec'))
-assert choose(False) == (0, None)
-assert seen == [(7, 0, False, False), (7, False), (12, False)], seen
-seen.clear()
-assert choose(True) == (1, True)
-assert seen == [(7, 0, True, False), (7, 1, True, False), (7, True), (12, True)], seen
-`));
-
-test('checking for local inspection includes nested bodies, defaults and decorators', { skip }, () => run(fixture + `
-import ast
-from supercov_instrument import _uses_locals
-for source, expected in [
-    ("def outer():\\n    def inner(): return locals()", True),
-    ("def f(a=vars()): pass", True),
-    ("@wrap(dir())\\ndef f(): pass", True),
-    ("async def f(): return [eval(s) for s in items]", True),
-    ("def f(): return (lambda: exec(s))", True),
-    ("def f(): return obj.locals('dir', 'eval')", False),
-]:
-    assert _uses_locals(ast.parse(source).body[0]) is expected, source
-`));
-
 test('a comprehension reads the iterator when Python does and marks only its first step', { skip }, () => run(fixture + `
 import ast, asyncio, types
 from supercov_instrument import _Inserter

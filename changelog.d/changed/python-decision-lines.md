@@ -1,1 +1,0 @@
-- Python prepares coverage faster by checking expression positions only on lines where a condition or decision begins.
