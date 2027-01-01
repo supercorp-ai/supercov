@@ -1108,8 +1108,9 @@ if (diagnose) {
     shell(plainDir, `sudo -n ${process.env.SUPERCOV_PYSPY_BIN} record --rate 500 --format raw -o ${diag}/plain.txt -- ${project.test}`, 'diag-python-pyspy-plain', true);
   }
   if (name.startsWith('rust-')) {
-    const { seconds } = shell(dir, `${diagnose.path} -- ${project.test} 2>&1 | ts -s '%.s' || true`, 'diag-rust-ts', true);
-    record({ project: name, variant: 'diag-rust-ts', round: 0, kind: 'diag', seconds });
+    const elapsed = join(import.meta.dirname, 'elapsed.mjs');
+    const { seconds, status } = shell(dir, `node "${elapsed}" "${diagnose.path}" -- ${project.test}`, 'diag-rust-ts');
+    record({ project: name, variant: 'diag-rust-ts', round: 0, kind: 'diag', seconds, status });
   }
 }
 
