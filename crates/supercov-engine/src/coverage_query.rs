@@ -4692,6 +4692,7 @@ struct Search<'a> {
 impl Search<'_> {
     fn visit(
         &mut self,
+        start: usize,
         selected: TestSet,
         skipped: BTreeSet<usize>,
         skipped_by_metric: BTreeMap<ObligationMetric, usize>,
@@ -4718,30 +4719,28 @@ impl Search<'_> {
         if !self.seen.insert(state) {
             return Ok(());
         }
-        // The unmet obligation with the fewest options left, then the least
-        // id: the first of a stable sort by those, found without sorting them
-        // all (`min_by_key` keeps the first of equals). A large run's search
-        // sorted a few hundred thousand obligations at every state.
-        let Some(obligation) = self
-            .obligations
+        // Every earlier obligation is covered or skipped. Neither set
+        // shrinks down a path. A skipped id can also occur later in the list.
+        let Some((offset, obligation)) = self.obligations[start..]
             .iter()
             .copied()
-            .filter(|obligation| {
+            .enumerate()
+            .find(|(_, obligation)| {
                 !skipped.contains(&obligation.key) && !obligation_satisfied(obligation, &selected)
             })
-            .min_by_key(|obligation| (feasible(obligation), &obligation.id))
         else {
             self.best = selected;
             self.best_len = selected_len;
             return Ok(());
         };
+        let resume = start + offset + 1;
         for addition in additions(obligation, &selected) {
             if selected_len + addition.len() >= self.best_len {
                 continue;
             }
             let mut next = selected.clone();
             addition.iter().for_each(|test| next.insert(*test));
-            self.visit(next, skipped.clone(), skipped_by_metric.clone())?;
+            self.visit(resume, next, skipped.clone(), skipped_by_metric.clone())?;
         }
         let skipped_count = skipped_by_metric
             .get(&obligation.metric)
@@ -4758,7 +4757,7 @@ impl Search<'_> {
             next_skipped.insert(obligation.key);
             let mut next_counts = skipped_by_metric;
             next_counts.insert(obligation.metric, skipped_count + 1);
-            self.visit(selected, next_skipped, next_counts)?;
+            self.visit(resume, selected, next_skipped, next_counts)?;
         }
         Ok(())
     }
@@ -4808,7 +4807,7 @@ pub fn minimum_test_set(
         .collect::<Vec<_>>();
     let model = build_obligations(view, &numbered);
     let all_candidates = TestSet::full(numbered.len());
-    let obligations = model
+    let mut obligations = model
         .obligations
         .iter()
         .filter(|obligation| obligation.metric.selected(metric))
@@ -4864,6 +4863,9 @@ pub fn minimum_test_set(
             });
         }
     }
+    // The option count of an unmet obligation is fixed. Order once, keeping
+    // the first of equal keys so even a bounded search visits the same states.
+    obligations.sort_by_cached_key(|&obligation| (feasible(obligation), &obligation.id));
     let mut search = Search {
         obligations: &obligations,
         skip_limits,
@@ -4877,6 +4879,7 @@ pub fn minimum_test_set(
         metric,
     };
     search.visit(
+        0,
         TestSet::empty(numbered.len()),
         BTreeSet::new(),
         BTreeMap::new(),
@@ -6837,6 +6840,22 @@ mod tests {
         let minimized =
             minimum_test_set(&report.view, None, MinimizeMetric::Statements, 1_000).unwrap();
         assert_eq!(minimized.selected, ["a", "b", "c"]);
+        // All four statements have two choices. Their ids break ties, even
+        // when the view lists them in reverse. Keep the same budget boundary.
+        assert_eq!(minimized.explored_states, 8);
+        let mut reversed = report.view;
+        reversed.points.reverse();
+        assert_eq!(
+            minimum_test_set(&reversed, None, MinimizeMetric::Statements, 8).unwrap(),
+            minimized
+        );
+        assert!(matches!(
+            minimum_test_set(&reversed, None, MinimizeMetric::Statements, 7),
+            Err(QueryError::ComplexityLimit {
+                explored_states: 8,
+                ..
+            })
+        ));
     }
 
     /// A branch declared with no outcomes has no alternatives to be covered
