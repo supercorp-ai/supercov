@@ -861,14 +861,22 @@ impl<'a> Judge<'a> {
         }
     }
 
+    fn failing_test(outcome: &Outcome) -> Option<i64> {
+        let ran = outcome.ran.iter().rev().find(|row| !row.2 && row.0 >= 0);
+        ran.map(|row| row.0)
+    }
+
     /// Notes that a catch held, with how it came out now.
     fn confirm(&self, case: &mut Case, mut caught: Catch, outcome: Outcome) {
         self.count(|counts| counts.confirmed += 1);
         if outcome.outcome == "failed" {
-            let ran = outcome.ran.iter().rev().find(|row| !row.2 && row.0 >= 0);
-            caught.own = ran.map(|row| row.0).or(caught.own);
-            caught.outcome = outcome;
+            caught.own = Self::failing_test(&outcome).or(caught.own);
+        } else {
+            // A timeout in the file does not confirm the failure of one
+            // of its tests. That test may have just passed on its own.
+            caught.own = None;
         }
+        caught.outcome = outcome;
         case.caught = Some(caught);
     }
 
@@ -876,9 +884,18 @@ impl<'a> Judge<'a> {
     /// hold.
     fn again(&self, case: &mut Case, mut caught: Catch, strict: bool) -> Result<(), Ended> {
         if let Some(outcome) = self.repeated(case, &caught, strict, (true, true))? {
-            // No answer until the time limit has to happen in a new process
-            // too.
-            caught.confirmed = strict || outcome.outcome != "late";
+            // Lateness needs a new process. A failure seen for the first
+            // time on a retry needs its own confirmation too.
+            caught.confirmed = strict
+                || match outcome.outcome.as_str() {
+                    "late" => false,
+                    "failed" => {
+                        caught.outcome.outcome == "failed"
+                            && Self::failing_test(&outcome)
+                                .is_none_or(|test| caught.own == Some(test))
+                    }
+                    _ => true,
+                };
             self.confirm(case, caught, outcome);
             return Ok(());
         }
@@ -1844,6 +1861,55 @@ mod tests {
         }));
         assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
         assert_eq!(said.counts.in_new_processes, 1);
+    }
+
+    /// A timeout and a test failure in either order are both detections,
+    /// but a test that failed only once cannot be named as the killer.
+    #[test]
+    fn a_timeout_does_not_confirm_a_failing_test() {
+        for failure in [0, 1] {
+            let said = judged(world(move |ask| {
+                if ask.first {
+                    return began(vec![waiting(0, true, true), row(1, true), row(2, true)]);
+                }
+                ask.is(1, &[0]).then(|| {
+                    Ok(if ask.time == failure {
+                        failed(0)
+                    } else {
+                        outcome("stuck", Vec::new())
+                    })
+                })
+            }));
+            assert_eq!(
+                said.verdicts,
+                ["1 timeout: test/a_test.dart: its tests wait for what no longer happens"]
+            );
+            assert_eq!(said.counts.confirmed, failure + 1);
+        }
+    }
+
+    /// On retry the first test passes and a different one fails. A
+    /// different failure still needs to hold before it gets the credit.
+    #[test]
+    fn two_different_failures_do_not_confirm_each_other() {
+        for holds in [false, true] {
+            let said = judged(World {
+                mutants: vec![(1, vec![1, 0], Vec::new())],
+                ..world(move |ask| match (ask.mutant, ask.tests, ask.time) {
+                    (1, [0, 1], 0) => Some(Ok(failed_as(slow(0)))),
+                    (1, [0, 1], 1) => Some(Ok(failed(1))),
+                    (1, [1], _) if holds => Some(Ok(failed(1))),
+                    _ => None,
+                })
+            });
+            let expected = if holds {
+                "1 killed by a/y: no"
+            } else {
+                "1 survived"
+            };
+            assert_eq!(said.verdicts, [expected]);
+            assert!(said.asked.contains(&"0/1/1".to_owned()));
+        }
     }
 
     /// Silence that does not come again is no catch, whoever kept it.
