@@ -119,7 +119,7 @@ test('no speed from a failed, partial or duplicated comparison', () => {
   assert.match(evaluate(samples, (id) => swift(id === 'second-0-native' ? 1 : 7)).reason, /counts/);
   assert.match(score('swift-log', '', samples, () => swift(7), { cold: 3 }).reason, /expected 3 cold/);
   assert.match(evaluate(samples, () => '').reason, /counts/);
-  assert.equal(score('cpp-a', 'a.cpp', samples, logs(() => '')).countsChecked, false);
+  assert.match(score('cpp-a', 'a.cpp', samples, logs(() => '')).reason, /CTest/);
 });
 
 test('a timed suite cannot lose its summary or change between rounds', () => {
@@ -162,10 +162,41 @@ test('Python timings need one complete summary with the same passes, skips and e
   assert.match(pytest('X [ 10%]\n.....sxx [100%]').reason, /Python test outcomes/);
 });
 
+const ctest = [
+  '    Start  2: yaml-cpp::test',
+  '    Start  1: parse string',
+  ' 1/2 Test  #1: parse string ..........   Passed    0.01 sec',
+  ' 2/2 Test  #2: yaml-cpp::test ........   Passed    0.11 sec',
+  '100% tests passed, 0 tests failed out of 2',
+].join('\n');
+
+test('CTest must finish the same programs, in any order, even with matching totals', () => {
+  const check = (changed, when = 'warm-0-native') =>
+    score('cpp-a', 'a.cpp', samples, logs((id) => id.startsWith(when) ? changed : ctest));
+  const opposite = ctest.replace('1/2 Test  #1: parse string', '1/2 Test  #2: yaml-cpp::test')
+    .replace('2/2 Test  #2: yaml-cpp::test', '2/2 Test  #1: parse string');
+  assert.equal(check(opposite.replaceAll('\n', '\r\n')).reason, undefined);
+  assert.match(check(ctest.replaceAll('parse string', 'other'), 'edited-1-').reason, /CTest.*edited round 1/);
+  assert.match(check(ctest.replaceAll('parse string', 'other'), 'second-0-plain').reason, /CTest.*second/);
+  for (const changed of [
+    ctest.replace('parse string', 'other'),
+    ctest.replaceAll('parse string', 'yaml-cpp::test'),
+    ctest.replace('Passed', 'Skipped'),
+    ctest.replace('1/2', '1/3'),
+    ctest.replace('2/2', '1/2'),
+    ctest.replace('#1', '#2'),
+    ctest.replace('Start  1', 'Start  2'),
+    ctest.replace(/^ .*Start.*\n/m, ''),
+    ctest.replace(/^ .*Test .*?\n/m, ''),
+    ctest.replace('100%', '50%'),
+    ctest + '\n' + ctest,
+  ]) assert.match(check(changed).reason, /CTest.*warm round 0/);
+});
+
 test('outcomes saved by either build must agree through the warm-up and edits', () => {
   const before = samples.filter((r) => r.variant === 'supercov').map((r) => ({ ...r, variant: 'before' }));
   const check = (changed, query) => score('cpp-a', 'a.c', [...samples, ...before], (id) => {
-    if (!id.endsWith('-first-query')) return '100% tests passed, 0 tests failed out of 22';
+    if (!id.endsWith('-first-query')) return ctest;
     return id.startsWith(changed) ? query : outcomes(158, 1);
   });
   assert.equal(check('none', undefined).reason, undefined);
