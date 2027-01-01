@@ -134,6 +134,34 @@ const outcomes = (passed, skipped = 0, todo = 0) => summary({
   testOutcomes: { passed, skipped, todo, failed: 0, flaky: 0, timedOut: 0, interrupted: 0, unknown: 0, unstarted: 0 },
 });
 
+test('Python timings need one complete summary with the same passes, skips and expected failures', () => {
+  const project = 'python-markdown';
+  const log = '.....sss\nRan 8 tests in 1.2s\n\nOK (skipped=3)';
+  const check = (changed, query = outcomes(5, 3)) => score(project, 'a.py', samples, (key) =>
+    key.endsWith('-first-query') ? query : key === 'second-1-native' ? changed : log);
+  assert.equal(check(log).reason, undefined);
+  assert.match(check(log.replace('.....sss', '...sss..')).reason, /Python test outcomes/);
+  assert.match(check(log.replace('.....sss', '.x...sss')).reason, /Python test outcomes/);
+  assert.match(check(log.replace('.....sss', '')).reason, /Python test outcomes/);
+  assert.match(check('F\n' + log).reason, /Python test outcomes/);
+  assert.match(check(log, outcomes(6, 2)).reason, /runner reported/);
+  assert.match(check(log.replace('skipped=3', 'expected failures=3')).reason, /counts.*second round 1/);
+  assert.deepEqual(testCounts(project, 'Ran 1 test in 0.001s\n\nOK'), [1, 0, 0]);
+  for (const bad of [log.split('\n')[0], log.replace('OK', 'FAILED'), log + '\n' + log,
+    log.replace('skipped=3', 'skipped=9'), log.replace('skipped=3', 'unexpected successes=3')]) {
+    assert.match(check(bad).reason, /Python summary.*second round 1/);
+  }
+  for (const bad of ['5 passed, 1 failed in 1.0s', '5 passed, 2 xpassed in 1.0s',
+    '5 passed in 1.0s\n5 passed in 1.0s', '']) {
+    assert.match(score('python-click', 'a.py', samples, logs(() => bad)).reason, /Python summary/);
+  }
+  const pytest = (marks) => score('python-click', 'a.py', samples, (key) => key.endsWith('-first-query')
+    ? outcomes(5, 3) : marks + '\n5 passed, 1 skipped, 2 xfailed, 3 warnings in 0.02s');
+  assert.equal(pytest('...s [ 50%]\n.xx. [100%]').reason, undefined);
+  assert.match(pytest('.....ssx [100%]').reason, /Python test outcomes/);
+  assert.match(pytest('X [ 10%]\n.....sxx [100%]').reason, /Python test outcomes/);
+});
+
 test('outcomes saved by either build must agree through the warm-up and edits', () => {
   const before = samples.filter((r) => r.variant === 'supercov').map((r) => ({ ...r, variant: 'before' }));
   const check = (changed, query) => score('cpp-a', 'a.c', [...samples, ...before], (id) => {
@@ -164,7 +192,9 @@ test('consistent timing logs can still conceal tests missing from every report',
     ['dart-flutter-a', '+7 ~1: All other tests passed!', 7, 1],
     ['jvm-a', 'JUnit totals: 897 40 0 0', 857, 40],
     ['csharp-a', '  Skipped one [1 ms]\n  Skipped two [1 ms]\nFailed: 0, Passed: 9, Skipped: 1, Total: 10', 9, 2],
-    ['python-a', '5 passed, 1 skipped, 2 xfailed in 1.2s', 5, 3],
+    ['python-a', '.....sxx [100%]\n5 passed, 1 skipped, 2 xfailed in 1.2s', 5, 3],
+    ['python-markdown', '.'.repeat(1218) + 's'.repeat(52) + '\nRan 1270 tests in 4.120s\n\nOK (skipped=52)', 1218, 52],
+    ['python-markdown', '.....sxx\r\nRan 8 tests in 1.2s\r\n\r\nOK (skipped=1, expected failures=2)', 5, 3],
     ['ruby-a', '9 runs, 20 assertions, 0 failures, 0 errors, 2 skips', 7, 2],
     ['ruby-money', '5 examples, 0 failures, 1 pending', 4, 1],
     ['php-parser', 'OK (8 tests, 20 assertions)', 8, 0],

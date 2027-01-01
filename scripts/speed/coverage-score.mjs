@@ -15,7 +15,7 @@ export function languageOf(project, edit) {
 const isRack = (project) => project === 'ruby-rack' || project === 'ruby-rack-lines';
 const minitest = /^(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?$/gm;
 
-// The pinned Ruby and PHP commands have one summary per invocation.
+// The pinned commands using this check have one summary per invocation.
 function singleSummary(text, ...patterns) {
   const matches = patterns.flatMap((pattern) => [...text.matchAll(pattern)]);
   if (matches.length === 1) return matches[0].slice(1).map((count) => Number(count ?? 0));
@@ -74,6 +74,38 @@ function swiftGroups(log) {
   if (!xctest.length && !swift.length && groups.length) return groups.sort();
 }
 
+// Python-Markdown uses unittest. Its total includes skips and expected
+// failures, unlike pytest's pass count. Keep the two kinds of skip distinct
+// when comparing rounds, even though both are saved as skipped.
+function pythonCounts(project, text) {
+  if (project !== 'python-markdown') {
+    if (text.match(/^\d+ (?:failed|errors?|passed)\b/gm)?.length !== 1) return;
+    return singleSummary(text,
+      /^(\d+) passed(?:, (\d+) skipped)?(?:, (\d+) xfailed)?(?:, \d+ warnings?)? in \d+(?:\.\d+)?s(?: \([\d:]+\))?$/gm);
+  }
+  if (text.match(/^Ran \d+ tests? in /gm)?.length !== 1 || text.match(/^(?:OK|FAILED)\b/gm)?.length !== 1) return;
+  const counts = singleSummary(text,
+    /^Ran (\d+) tests? in \d+(?:\.\d+)?s\r?\n\r?\nOK(?: \(skipped=(\d+)(?:, expected failures=(\d+))?\)| \(expected failures=(\d+)\))?$/gm);
+  if (!counts) return;
+  const [total, skipped, withSkips, alone] = counts;
+  const expected = withSkips + alone;
+  if (skipped + expected <= total) return [total - skipped - expected, skipped, expected];
+}
+
+// Both pinned runners print one character per result in test order.
+// Check it against the summary and compare the sequence across commands.
+function pythonProgress(project, log, counts) {
+  const pattern = project === 'python-markdown' ? /^([.sxFEu]+)$/gm : /^([.sxFEX]+) +\[ *\d+%\]$/gm;
+  const marks = [...stripVTControlCharacters(log).matchAll(pattern)].map((match) => match[1]).join('');
+  const remaining = [...counts];
+  for (const mark of marks) {
+    const index = '.sx'.indexOf(mark);
+    if (index < 0) return;
+    remaining[index]--;
+  }
+  if (marks && remaining.every((n) => n === 0)) return marks;
+}
+
 // Keep counts of skipped and failed tests as well where printed. A missing
 // summary is different from a suite that ran no tests.
 export function testCounts(project, log) {
@@ -112,9 +144,7 @@ export function testCounts(project, log) {
     case 'php':
       return singleSummary(text, /^OK \((\d+) tests?, (\d+) assertions?\)$/gm,
         /^Tests: (\d+), Assertions: (\d+)(?:, Skipped: (\d+))?(?:, Incomplete: (\d+))?\.$/gm);
-    case 'python':
-      return add(/^(\d+) passed(?:, (\d+) skipped)?(?:, (\d+) xfailed)?[^\n]* in [\d.]+s/gm)
-        ?? add(/^Ran (\d+) tests? in /gm);
+    case 'python': return pythonCounts(project, text);
     case 'dart':
       return add(/(\d+) tests? passed(?:, (\d+) skipped)?\./g)
         ?? add(/\+(\d+)(?: ~(\d+))?: All (?:other )?tests passed!/g);
@@ -333,10 +363,7 @@ function runnerOutcomes(project, counts) {
     case 'csharp': return [b, counts[4] ?? c];
     case 'jvm': return [a - b - c - d, b];
     case 'swift': return [a - b - c + d, b];
-    case 'python':
-      // pytest reports expected failures separately. Supercov saves them
-      // as skipped. unittest's "Ran N tests" gives no breakdown.
-      return counts.length === 3 ? [a, b + c] : undefined;
+    case 'python': return [a, b + c];
     // The pinned URL suite also runs one custom binary outside libtest.
     case 'rust': return [a + Number(urlSuite(project)), c];
     case 'js':
@@ -423,7 +450,7 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       const counts = rack ? rack.map((result) => result.total) : logs.map((log) => testCounts(project, log));
       if (counts.some((value) => !value)) {
         if (language === 'Swift') return omit(`check Swift test counts in ${kind} round ${round}`);
-        if (language === 'Ruby' || language === 'PHP') return omit(`check ${language} summary in ${kind} round ${round}`);
+        if (['Ruby', 'PHP', 'Python'].includes(language)) return omit(`check ${language} summary in ${kind} round ${round}`);
         row.countsChecked = false;
       }
       if (language === 'Ruby' && counts.some((value) => value.length === 5 ? value[2] || value[3] : value[1])) {
@@ -433,6 +460,12 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       if (!matchesSuite('counts', counts) || counts.some((value) => value?.every((n) => n === 0))) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
         return omit(`check test counts in ${kind} round ${round} (${results}, first plain ${reference.get('counts') ?? '?'})`);
+      }
+      if (language === 'Python') {
+        const progress = logs.map((log, i) => pythonProgress(project, log, counts[i]));
+        if (!progress[0] || !matchesSuite('Python', progress)) {
+          return omit(`check Python test outcomes in ${kind} round ${round}`);
+        }
       }
       if (language === 'Swift') {
         const groups = logs.map(swiftGroups);
