@@ -119,10 +119,18 @@ export function junitCounts(reports) {
   return sums;
 }
 
-// Go prints the packages that ran, but only names tests with -json or -v.
-// Compare those names and outcomes in a separate run outside the timings.
+// These commands use -count=1. A cached result or a package that ran no
+// tests can still say "ok", but neither is a timing for the suite.
 export function goPackages(text) {
-  return [...text.matchAll(/^ok\s+(\S+)/gm)].map((match) => match[1]).sort();
+  const packages = new Set();
+  for (const line of stripVTControlCharacters(text).split(/\r?\n/)) {
+    if (/^FAIL(?:\s|$)/.test(line)) return undefined;
+    if (!/^ok(?:\s|$)/.test(line)) continue;
+    const match = line.match(/^ok\s+(\S+)\s+\d+(?:\.\d+)?s(?:\s+coverage: (?:\d+(?:\.\d+)?% of statements|\[no statements\]))?\s*$/);
+    if (!match || packages.has(match[1])) return undefined;
+    packages.add(match[1]);
+  }
+  return [...packages].sort();
 }
 
 // Testify formats Go values into subtest names. Preserve types, pointer
@@ -136,12 +144,35 @@ function goTestName(pkg, name) {
   }).replace(/^(TestObjectsAreEqualValues\/ObjectsAreEqualValues\()(time\.Date\([^)]+,_time\.Local\)),_\2\)$/, '$1now,_now)');
 }
 
-export function goResults(text) {
-  const results = [];
+function* goOutcomes(text) {
   for (const line of text.split('\n')) {
     if (!line.startsWith('{')) continue;
-    const { Test, Package, Action } = JSON.parse(line);
-    if (Test && ['pass', 'fail', 'skip'].includes(Action)) results.push([Package, goTestName(Package, Test), Action]);
+    const event = JSON.parse(line);
+    if (['pass', 'fail', 'skip'].includes(event.Action)) yield event;
+  }
+}
+
+// Testify deliberately runs failing subtests. Keep those outcomes for
+// comparison, but use the final package result to tell whether it passed.
+function verifiedGoPackages(text) {
+  const tested = new Set();
+  const ended = new Set();
+  for (const { Test, Package, Action } of goOutcomes(text)) {
+    if (typeof Package !== 'string' || !Package || ended.has(Package)) return undefined;
+    if (Test) tested.add(Package);
+    else {
+      if (Action === 'fail' || (Action === 'pass') !== tested.has(Package)) return undefined;
+      ended.add(Package);
+    }
+  }
+  if (!tested.size || [...tested].some((pkg) => !ended.has(pkg))) return undefined;
+  return [...tested].sort();
+}
+
+export function goResults(text) {
+  const results = [];
+  for (const { Test, Package, Action } of goOutcomes(text)) {
+    if (Test) results.push([Package, goTestName(Package, Test), Action]);
   }
   return results.sort();
 }
@@ -294,6 +325,18 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
   // Every phase runs the same suite. Comparing only within a round misses a
   // whole round that lost tests, even when all tools agree on that round.
   const reference = new Map();
+  if (language === 'Go') {
+    // A package missing from every timed command would pass a comparison
+    // between rounds. Use the independent, untimed plain Go test results.
+    let packages;
+    try {
+      packages = verifiedGoPackages(readLog('verify-plain'));
+    } catch {
+      return omit('missing or malformed Go verification results');
+    }
+    if (!packages) return omit('incomplete or failed Go verification results');
+    reference.set('packages', JSON.stringify(packages));
+  }
   let printed, saved;
   const matchesSuite = (key, rows) => {
     const values = rows.map((value) => JSON.stringify(value));
@@ -321,7 +364,7 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       const logs = variants.map((variant) => readLog(`${kind}-${round}-${variant}`));
       if (language === 'Go') {
         const packages = logs.map(goPackages);
-        if (!packages[0].length || !matchesSuite('packages', packages)) {
+        if (!matchesSuite('packages', packages)) {
           return omit(`check Go packages in ${kind} round ${round}`);
         }
       }

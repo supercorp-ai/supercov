@@ -23,6 +23,15 @@ const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.s
   },
 });
 const logs = (log) => (name) => name.endsWith('-first-query') ? summary() : log(name);
+const goLogs = (log) => logs((name) => name === 'verify-plain' ? [
+  '{"Action":"fail","Package":"a","Test":"TestA/inner"}',
+  '{"Action":"pass","Package":"a","Test":"TestA"}',
+  '{"Action":"pass","Package":"a","Test":"TestB"}',
+  '{"Action":"pass","Package":"a"}',
+  '{"Action":"skip","Package":"b","Test":"TestC"}',
+  '{"Action":"pass","Package":"b"}',
+  '{"Action":"skip","Package":"c"}',
+].join('\n') : log(name));
 const libtest = [
   'test one ... ok', 'test two - should panic ... ok', 'test three ... ignored, requires nightly',
   'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out',
@@ -170,14 +179,34 @@ test('Rack compares the whole suite and each file but saves one outcome per test
 });
 
 test('each round keeps the same Go packages and Rust URL cases', () => {
-  const go = (read) => score('go-a', '', samples, logs(read));
-  const order = (id) => id.startsWith('warm-') ? 'ok b\nok a' : 'ok a\nok b';
+  const go = (read) => score('go-a', '', samples, goLogs(read));
+  const order = (id) => id.startsWith('warm-') ? 'ok b 1s\nok a 0.006s' : 'ok a 2s\nok b 1s';
   assert.equal(go(order).reason, undefined);
-  assert.match(go((id) => id.startsWith('edited-') ? 'ok a' : order(id)).reason, /Go packages.*edited round 0/);
+  assert.match(go((id) => id.startsWith('edited-') ? 'ok a 1s' : order(id)).reason, /Go packages.*edited round 0/);
   const rust = (id) => libtest + '\n' +
     (id.startsWith('second-') ? '<b> ... ✅' : '<a> ... ✅');
   assert.match(score('rust-url', '', samples, id => id.endsWith('-first-query') ? outcomes(3, 1) : rust(id)).reason,
     /web-platform tests.*second round 0/);
+});
+
+test('Go timings must run the packages that reported tests, even when every round agrees', () => {
+  const go = (text) => score('go-a', '', samples, goLogs(() => text));
+  const native = 'ok  a\t0.002s\tcoverage: 99.1% of statements\r\nok\tb\t0.003s\tcoverage: [no statements]';
+  assert.equal(go(native).reason, undefined);
+  for (const bad of [
+    'ok a 0.1s', 'ok a 0.1s\nok c 0.1s', native + '\nok b 0.004s', native + '\nFAIL',
+    native.replace('0.002s', '(cached)'), native + '\t[no tests to run]',
+    native.replace('0.003s', ''), 'ok a\n0.1s\nok b 0.2s',
+  ]) assert.match(go(bad).reason, /Go packages.*cold round 0/);
+  const ran = '{"Package":"a","Test":"TestA","Action":"pass"}\n';
+  const end = '{"Package":"a","Action":"pass"}\n';
+  for (const reference of [
+    '', '{', ran, end, ran + end + end, ran + end + ran, ran + end.replace('pass', 'fail'), ran + end.replace('pass', 'skip'),
+  ]) {
+    assert.match(score('go-a', '', samples, logs(() => reference)).reason, /Go verification/);
+  }
+  const warmup = (id) => id === 'second-0-supercov' ? native.replace('0.003s', '(cached)') : native;
+  assert.match(score('go-a', '', samples, goLogs(warmup)).reason, /Go packages.*second round 0/);
 });
 
 test('geometric mean of ratios, one median per runner, no rounding before the target check', () => {
@@ -239,7 +268,7 @@ test('quiet runs use suite reports or a separate check of the Go tests', () => {
   assert.deepEqual(goPackages('ok  b  1s\n? c [no test files]\nok  a  2s'), ['a', 'b']);
   const results = goResults('diagnostic\n{"Action":"pass","Package":"a"}\n{"Action":"skip","Package":"a","Test":"TestA"}\n');
   assert.deepEqual(results, [['a', 'TestA', 'skip']]);
-  assert.match(score('go-a', '', samples, (id) => id.endsWith('native') ? 'ok b' : 'ok a').reason, /Go packages/);
+  assert.match(score('go-a', '', samples, goLogs((id) => id.endsWith('native') ? 'ok b 1s' : 'ok a 1s\nok b 1s')).reason, /Go packages/);
 });
 
 test('a size limit can split saved Go outcomes across uneven pages', () => {
@@ -326,7 +355,7 @@ test('Testify names retain pointer aliasing, arguments, outcomes and duplicates'
 });
 
 test('checking individual Go results separately does not imply totals in timed logs', () => {
-  const go = score('go-a', '', samples, logs(() => 'ok a'));
+  const go = score('go-a', '', samples, goLogs(() => 'ok a 0.001s\nok b 1s'));
   const output = report([{ ...go, goTestCount: 7, goSavedTestCount: 4 }]);
   assert.match(output, /go-a \(4\)/);
   assert.match(output, /Test totals checked in every timed run/);
