@@ -419,6 +419,30 @@ test('a changing JavaScript worker cannot hide a stable change in a test or its 
   for (const change of ['status', 'order', 'large']) assert.equal(write(change), 'different', change);
 });
 
+test('a changing journal still exposes a missing hit, vector, outcome or phase', (t) => {
+  const dir = samplesDirectory(t);
+  const write = (change) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const scope = { testId: 'tap:a', retry: 0, attemptId: name };
+      const altered = (kind) => name.startsWith('supercov') && change === kind;
+      const events = [
+        { type: 'values', scope },
+        { type: 'hit', id: name },
+        { type: 'decision', id: 'if', vector: { outcome: true, values: altered('vector') ? [false, true] : [true, false] } },
+        { type: 'logical', id: 'or', outcome: !altered('logical') },
+        { type: 'values', scope: { ...scope, phase: 'setup' } },
+        { type: 'values', scope: { ...scope, phase: 'call' } },
+      ];
+      if (!altered('hit')) events.splice(altered('phase') ? 5 : 6, 0, { type: 'hit', id: 'line' });
+      const evidence = { [`server/attempts/${name}.jsonl`]: events };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(write('none'), 'variable');
+  for (const change of ['hit', 'vector', 'logical', 'phase']) assert.equal(write(change), 'different', change);
+});
+
 test('rust-url includes each web-platform test and result outside the libtest totals', () => {
   const ordinary = 'test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n';
   const lines = ['<a> ... ✅', '<b> ... ✅ (expected fail)'];
