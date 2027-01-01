@@ -23970,7 +23970,7 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
         &["--", "cargo", "test", "-q"],
         &[
             "fs.canonicalize@1",
-            "fs.read_dir@2",
+            "fs.read_dir#rust-run.collect-project-inputs => rust-run.collect-project-inputs",
             "fs.file_type@1",
             "fs.create_dir_all#rust-owned-doctests.packages => rust-owned-doctests.packages",
             "fs.open_with#lifecycle.publish-metadata => lifecycle.publish-metadata",
@@ -24004,12 +24004,12 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.create_dir_all@2",
             "fs.read@5",
             "fs.open@1",
-            "fs.read_dir@5",
+            "fs.read_dir#workspace.recover-cached-workspace => workspace.recover-cached-workspace",
             "fs.create_dir_all#rust-build-cache.target => rust-build-cache.target",
             "fs.write#rust-build-cache.write-kind => rust-build-cache.write-kind",
             "fs.create_dir_all#rust-build-cache.owner-directory => rust-build-cache.owner-directory",
-            "fs.read_dir@11",
-            "fs.read_dir#7@3",
+            "fs.read_dir#workspace.walk-output-files.read-dir@1 => workspace.walk-output-files.read-dir",
+            "fs.read_dir#workspace.walk-output-files.read-dir@3 => workspace.walk-output-files.read-dir",
             "fs.create_dir_all#evidence-archive.write-entries.create-dir-all => evidence-archive.write-entries.create-dir-all",
             "fs.create_dir_all#rust-run.discard-evidence => rust-run.discard-evidence",
             "fs.create_dir_all#rust-run.finalize => rust-run.finalize",
@@ -24017,13 +24017,14 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
             "fs.canonicalize#13",
             "fs.canonicalize#14",
             "fs.create_dir#rust-test-runner.test-evidence-directory => rust-test-runner.test-evidence-directory",
-            "fs.read_dir#8",
+            // Either the libtest or the doctest can finish first.
+            "fs.read_dir#rust-runtime.read-rust-region-directory@1 => rust-runtime.read-rust-region-directory",
             // The doctest runner: Supercov's own path resolved, the packages
             // it recorded listed and read, a doctest's evidence listed.
             "fs.canonicalize#15",
-            "fs.read_dir#rust-owned-doctests.list-packages",
+            "fs.read_dir#rust-owned-doctests.list-packages => rust-owned-doctests.list-packages",
             "fs.read#rust-owned-doctests.run-doctests.read-file => rust-owned-doctests.run-doctests.read-file",
-            "fs.read_dir#rust-runtime.read-rust-region-directory@2",
+            "fs.read_dir#rust-runtime.read-rust-region-directory@2 => rust-runtime.read-rust-region-directory",
             // The processes the run starts: Cargo's metadata, the test
             // build, rustc's libdir and sysroot, a test binary's listing,
             // the test processes and the doctests'.
@@ -24098,9 +24099,9 @@ fn a_rust_run_whose_own_step_fails(share: (usize, usize)) {
                 "fs.create_dir_all#rust-owned-nextest.attempts => rust-owned-nextest.attempts",
                 "fs.canonicalize#12",
                 "fs.canonicalize#rust-cargo-configuration.root@2 => rust-cargo-configuration.root",
-                "fs.read_dir#8",
+                "fs.read_dir#rust-owned-nextest.read-attempts => rust-owned-nextest.read-attempts",
                 "fs.read#8",
-                "fs.read_dir#9",
+                "fs.read_dir#rust-runtime.read-rust-region-directory => rust-runtime.read-rust-region-directory",
                 // nextest's version, rustc after initial source discovery,
                 // the test list, Cargo's metadata, the run.
                 "spawn#rust-owned-nextest.run-nextest.launch-output-1 => rust-owned-nextest.run-nextest.launch-output-1",

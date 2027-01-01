@@ -2,7 +2,7 @@
 
 use crate::fault_fs as fs;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     io::Write,
     path::{Path, PathBuf},
     time::Instant,
@@ -122,23 +122,38 @@ fn is_coverage_output(name: &str) -> bool {
 /// Every path the walk visits was joined onto the root it started from.
 const UNDER_ROOT: &str = "a walked path lies under the root";
 
+#[derive(Default)]
+struct ProjectInputs {
+    files: Vec<PathBuf>,
+    links: Vec<String>,
+    excluded: HashSet<PathBuf>,
+}
+
 fn collect_project_inputs(
     root: &Path,
     directory: &Path,
     root_level: bool,
-    regular: &mut Vec<PathBuf>,
-    links: &mut Vec<String>,
+    inputs: &mut ProjectInputs,
 ) -> Result<(), String> {
-    // fault-site: rust-run.collect-project-inputs
-    let mut entries = fs::read_dir(directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    entries.sort_by_key(fs::DirEntry::file_name);
+    let entries =
+        // fault-site: rust-run.collect-project-inputs
+        fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    let mut named = Vec::new();
     for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        // Check for wasm-bindgen output while listing the directory. A
+        // matching file at the project root never excludes the project.
+        if !root_level && name.to_str().is_some_and(|name| name.ends_with("_bg.wasm")) {
+            inputs.excluded.insert(directory.to_owned());
+            return Ok(());
+        }
+        named.push((name, entry));
+    }
+    named.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    for (name, entry) in named {
         let path = entry.path();
-        let name = entry
-            .file_name()
+        let name = name
             .into_string()
             .map_err(|_| format!("Rust project contains a non-UTF-8 path: {}", path.display()))?;
         if (root_level && ROOT_INPUT_EXCLUSIONS.contains(&name.as_str()))
@@ -147,24 +162,24 @@ fn collect_project_inputs(
             || matches!(name.as_str(), ".supercov" | ".mcdc-pool" | ".wrangler")
             || is_coverage_output(&name)
         {
+            inputs.excluded.insert(path);
             continue;
         }
         let file_type = fs::file_type(&entry).map_err(|error| error.to_string())?;
         if file_type.is_dir() {
-            // What a build wrote, wherever it lies: a Cargo target directory
-            // of a crate in a subdirectory, the wasm wasm-bindgen generated.
-            // Rebuilding is not a change to the project.
-            if build_output_directory(&path) {
+            // A crate in a subdirectory can have its own target directory.
+            if cargo_output_directory(&path) {
+                inputs.excluded.insert(path);
                 continue;
             }
-            collect_project_inputs(root, &path, false, regular, links)?;
+            collect_project_inputs(root, &path, false, inputs)?;
         } else if file_type.is_file() {
             let relative = path.strip_prefix(root).expect(UNDER_ROOT);
-            regular.push(relative.to_owned());
+            inputs.files.push(relative.to_owned());
         } else if file_type.is_symlink() {
             let relative = path.strip_prefix(root).expect(UNDER_ROOT);
             let target = fs::read_link(&path).map_err(|error| error.to_string())?;
-            links.push(format!(
+            inputs.links.push(format!(
                 "{}=>{}",
                 relative.to_string_lossy().replace('\\', "/"),
                 target.to_string_lossy().replace('\\', "/")
@@ -179,29 +194,17 @@ fn collect_project_inputs(
     Ok(())
 }
 
-/// A Cargo target directory, told by what Cargo keeps in it, or the output
-/// of wasm-bindgen, told by its `<name>_bg.wasm`.
-fn build_output_directory(path: &Path) -> bool {
-    if path.join(".rustc_info.json").is_file()
+/// A Cargo target directory, told by what Cargo keeps in it.
+fn cargo_output_directory(path: &Path) -> bool {
+    path.join(".rustc_info.json").is_file()
         || path.join(".cargo-lock").is_file()
         || fs::read(path.join("CACHEDIR.TAG"))
             .is_ok_and(|tag| tag.windows(5).any(|window| window == b"cargo"))
-    {
-        return true;
-    }
-    fs::read_dir(path).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.ends_with("_bg.wasm"))
-        })
-    })
 }
 
 /// The files the project's `.gitignore` files leave in, relative to `root`;
 /// None outside a git repository, where nothing is ignored.
-fn kept_by_gitignore(root: &Path) -> Option<BTreeSet<PathBuf>> {
+fn kept_by_gitignore(root: &Path, excluded: HashSet<PathBuf>) -> Option<HashSet<PathBuf>> {
     if !root
         .ancestors()
         .any(|ancestor| ancestor.join(".git").exists())
@@ -216,6 +219,9 @@ fn kept_by_gitignore(root: &Path) -> Option<BTreeSet<PathBuf>> {
         ))
         .require_git(true)
         .follow_links(false)
+        // Only files from the first walk can become inputs. In particular,
+        // don't walk .git/objects or a Cargo output tree to filter them.
+        .filter_entry(move |entry| !excluded.contains(entry.path()))
         .build();
     Some(
         walker
@@ -229,44 +235,43 @@ pub(crate) fn collect_integrity_inputs(
     root: &Path,
     command: &[String],
 ) -> Result<ExplicitIntegrityInputs, String> {
-    let mut files = Vec::new();
-    let mut links = Vec::new();
-    collect_project_inputs(root, root, true, &mut files, &mut links)?;
+    let mut inputs = ProjectInputs::default();
+    collect_project_inputs(root, root, true, &mut inputs)?;
+    let ProjectInputs {
+        mut files,
+        mut links,
+        excluded,
+    } = inputs;
     // What the project's own `.gitignore` excludes is no input a checkout
     // carries: a `.zig-cache/` cargo-zigbuild leaves, a local `.env`. Counted
     // as configuration, it made a run copied to CI read as stale. Only the
     // project's `.gitignore` files decide, inside a git repository, as for
     // source discovery: global excludes differ between machines.
-    let tracked = kept_by_gitignore(root);
+    let tracked = kept_by_gitignore(root, excluded);
     files.retain(|file| tracked.as_ref().is_none_or(|kept| kept.contains(file)));
     files.sort();
     files.dedup();
     links.sort();
     links.dedup();
-    let source_files = files
-        .iter()
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("rs"))
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut source_files = Vec::new();
+    let mut dependency_files = Vec::new();
+    let mut configuration_files = Vec::new();
+    for file in files {
+        if file.extension().and_then(|value| value.to_str()) == Some("rs") {
+            source_files.push(file);
+        } else if matches!(
+            file.file_name().and_then(|value| value.to_str()),
+            Some("Cargo.toml" | "Cargo.lock")
+        ) {
+            dependency_files.push(file);
+        } else {
+            configuration_files.push(file);
+        }
+    }
     // Inline `#[cfg(test)]` modules make every Rust source file a possible test
     // input. Hashing the same file in both domains is intentional and prevents
     // stale reuse when only an inline test changes.
     let test_files = source_files.clone();
-    let dependency_files = files
-        .iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|name| matches!(name, "Cargo.toml" | "Cargo.lock"))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let source_set = source_files.iter().cloned().collect::<BTreeSet<_>>();
-    let dependency_set = dependency_files.iter().cloned().collect::<BTreeSet<_>>();
-    let configuration_files = files
-        .into_iter()
-        .filter(|path| !source_set.contains(path) && !dependency_set.contains(path))
-        .collect();
     let mut execution_configuration = command.join("\0").into_bytes();
     for link in links {
         execution_configuration.push(0);
@@ -956,8 +961,9 @@ mod tests {
             fs::write(root.join(file), text).unwrap();
         }
         std::os::unix::fs::symlink("src/lib.rs", root.join("alias.rs")).unwrap();
-        let (mut files, mut links) = (Vec::new(), Vec::new());
-        collect_project_inputs(&root, &root, true, &mut files, &mut links).unwrap();
+        let mut inputs = ProjectInputs::default();
+        collect_project_inputs(&root, &root, true, &mut inputs).unwrap();
+        let ProjectInputs { files, links, .. } = inputs;
         let files = files
             .iter()
             .map(|file| file.to_string_lossy().replace('\\', "/"))
@@ -986,13 +992,70 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let refused = collect_project_inputs(&root, &root, true, &mut Vec::new(), &mut Vec::new())
-            .unwrap_err();
+        let refused =
+            collect_project_inputs(&root, &root, true, &mut ProjectInputs::default()).unwrap_err();
         assert!(
             refused.contains("unsupported Rust project input"),
             "{refused}"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gitignore_walk_skips_outputs_but_keeps_nested_sources_and_exceptions() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for (file, contents) in [
+            (".git/objects/data", ""),
+            (".gitignore", "ignored/\n"),
+            ("ignored/library.rs", ""),
+            ("root_bg.wasm", ""),
+            ("target/built.rs", ""),
+            ("member/Cargo.toml", ""),
+            ("member/Cargo.lock", ""),
+            ("member/target/source.rs", ""),
+            ("member/src/.gitignore", "*.rs\n!lib.rs\n"),
+            ("member/src/lib.rs", ""),
+            ("member/src/local.rs", ""),
+            ("member/out/.rustc_info.json", ""),
+            ("member/out/deps/generated.rs", ""),
+            ("member/pkg/main_bg.wasm", ""),
+            ("member/pkg/bindings.rs", ""),
+            ("member/pkg-src/main_bg.wasm.txt", ""),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let mut walked = ProjectInputs::default();
+        collect_project_inputs(root, root, true, &mut walked).unwrap();
+        let kept = kept_by_gitignore(root, walked.excluded).unwrap();
+        for output in [".git", "target", "member/out", "member/pkg"] {
+            assert!(
+                !kept.iter().any(|path| path.starts_with(output)),
+                "{output}"
+            );
+        }
+        let inputs = collect_integrity_inputs(root, &["cargo".into(), "test".into()]).unwrap();
+        assert_eq!(
+            inputs.source_files,
+            ["member/src/lib.rs", "member/target/source.rs"].map(PathBuf::from)
+        );
+        assert_eq!(inputs.test_files, inputs.source_files);
+        assert_eq!(
+            inputs.dependency_files,
+            ["member/Cargo.lock", "member/Cargo.toml"].map(PathBuf::from)
+        );
+        assert_eq!(
+            inputs.configuration_files,
+            [
+                ".gitignore",
+                "member/pkg-src/main_bg.wasm.txt",
+                "member/src/.gitignore",
+                "root_bg.wasm"
+            ]
+            .map(PathBuf::from)
+        );
     }
 
     /// A build cache the project's `.gitignore` excludes is no configuration:
