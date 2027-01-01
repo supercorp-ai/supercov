@@ -1,3 +1,15 @@
+import {gunzipSync} from "node:zlib";
+function packed(file) {
+ const data=gunzipSync(readFileSync(file));
+ for(let pos=data.indexOf(10)+1;pos<data.length;){
+  const n=data.readUInt32BE(pos);
+  pos+=4;
+  const entry=JSON.parse(data.subarray(pos,pos+n).toString());
+  if(entry.path==='result-ids.json') return true;
+  pos+=n+entry.bytes;
+ }
+ return false;
+}
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {appendFileSync, readdirSync, existsSync} from 'node:fs';
@@ -67,10 +79,10 @@ for (const [project,[file,countTests]] of Object.entries(cases)) {
      row.timing=Object.fromEntries([...timing.matchAll(/([a-z]+)=([0-9.]+)ms/g)].map(([,k,v])=>[k,Number(v)]));
      assert(Number.isFinite(row.timing.publication));
      row.size=statSync(join(dir,fresh[0],'evidence.raw.gz')).size;
-     row.packed=entries.some(e=>e.path==='result-ids.json');
+     row.packed=packed(join(dir,fresh[0],'evidence.raw.gz'));
      const snapshots=results.flatMap(r=>r.runtime.map(unpacked));
      row.hits=snapshots.reduce((n,s)=>n+s.hits.length,0);
-     row.events=snapshots.reduce((n,s)=>n+s.events.length,0);
+     row.events=snapshots.reduce((n,s)=>n+(s.events??[]).length,0);
      if(project==='indexmap'){
       row.selected=results.filter(x=>x.test.startsWith('tests/quick.rs::')).map(x=>[x.test,x.runtime.map(unpacked).map(s=>[s.hits,s.decisions])]);
      }
