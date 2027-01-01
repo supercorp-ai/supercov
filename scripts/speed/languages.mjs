@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { allPages } from './query-pages.mjs';
 import { readArchive } from './archive.mjs';
 import { dartResults, dartSaved } from './dart-results.mjs';
+import { rustSaved } from './rust-results.mjs';
 import { failedCommands, goResults, goSaved, goTopLevel, junitCounts, median, score } from './coverage-score.mjs';
 import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
@@ -917,6 +918,8 @@ function timed(directory, command, kind, round, variant) {
 
 const verifyGo = process.env.SPEED_SCORE && name.startsWith('go-');
 const savedGo = new Map();
+const verifyRust = process.env.SPEED_SCORE && name.startsWith('rust-');
+let rustTests;
 const verifyDart = process.env.SPEED_SCORE && name.startsWith('dart-') && !name.startsWith('dart-flutter-');
 const savedDart = new Map();
 function measure(variant, round, kind) {
@@ -939,7 +942,7 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
-  const { seconds, status } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, kind, round, variant);
+  const { seconds, status, text } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, kind, round, variant);
   const run = newestRun(dir);
   assert.ok(run, `${variant} did not produce a coverage run`);
   const timings = runTimings(dir, run);
@@ -948,7 +951,7 @@ function measure(variant, round, kind) {
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
   // And what each test ran, which the workflow compares across binaries.
   shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
-  if (verifyGo) {
+  if (verifyGo || verifyRust) {
     // Read each run before the next cold checkout discards it. Keep this
     // query outside both the measured command and the first query.
     const label = `${kind}-${round}-${variant}-outcomes`;
@@ -959,7 +962,12 @@ function measure(variant, round, kind) {
       assert.equal(page.data.run, run);
       return page;
     });
-    savedGo.set(label, goSaved(data.tests));
+    if (verifyGo) savedGo.set(label, goSaved(data.tests));
+    if (verifyRust) {
+      const current = rustSaved(name, text, data.tests);
+      rustTests ??= current;
+      assert.deepEqual(current, rustTests, `Rust test IDs or outcomes changed in ${label}`);
+    }
   }
   if (verifyDart) {
     const records = readArchive(join(dir, '.supercov', 'runs', run, 'evidence.raw.gz'));
@@ -1163,6 +1171,7 @@ if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
   if (goTestCount) Object.assign(row, { goTestCount, goSavedTestCount });
+  if (rustTests) row.rustTestCount = rustTests.length;
   if (dartTestCount) row.dartTestCount = dartTestCount;
   if (dartMismatch && !row.reason) row.reason = dartMismatch;
   if (!row.reason && labels.includes('before')) {

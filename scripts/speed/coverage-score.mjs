@@ -1,6 +1,7 @@
 // One row per runner. Compare runner summaries across tools and rounds.
 // Check the saved outcomes separately where both count individual tests.
 import { stripVTControlCharacters } from 'node:util';
+import { rustGroups, urlSuite } from './rust-results.mjs';
 
 export function languageOf(project, edit) {
   const family = project.split('-')[0];
@@ -272,9 +273,8 @@ function runnerOutcomes(project, counts) {
       // pytest reports expected failures separately. Supercov saves them
       // as skipped. unittest's "Ran N tests" gives no breakdown.
       return counts.length === 3 ? [a, b + c] : undefined;
-    case 'rust':
-      if (project !== 'rust-url' && project !== 'rust-url-tarpaulin') return [a, c];
-      break;
+    // The pinned URL suite also runs one custom binary outside libtest.
+    case 'rust': return [a + Number(urlSuite(project)), c];
     case 'js':
       // Jest and Vitest put the skip count on opposite sides of passes.
       if (counts.length === 3) return [b, a + c];
@@ -325,7 +325,13 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
           return omit(`check Go packages in ${kind} round ${round}`);
         }
       }
-      if (project === 'rust-url' || project === 'rust-url-tarpaulin') {
+      if (language === 'Rust') {
+        const groups = logs.map((log) => rustGroups(log));
+        if (!groups[0] || !matchesSuite('libtest', groups)) {
+          return omit(`check Rust test names and outcomes in ${kind} round ${round}`);
+        }
+      }
+      if (urlSuite(project)) {
         // url_wpt uses its own main, so none of its cases appear in the
         // libtest summary. The order of the setter tests varies per process.
         const cases = logs.map((log) => stripVTControlCharacters(log).split(/\r?\n/)

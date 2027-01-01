@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareSamples } from './compare-samples.mjs';
 import { allPages } from './query-pages.mjs';
+import { rustGroups, rustSaved } from './rust-results.mjs';
 import { allMutants } from './mutant-pages.mjs';
 import { failedCommands, goPackages, goResults, goSaved, goTopLevel, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
@@ -22,6 +23,10 @@ const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.s
   },
 });
 const logs = (log) => (name) => name.endsWith('-first-query') ? summary() : log(name);
+const libtest = [
+  'test one ... ok', 'test two - should panic ... ok', 'test three ... ignored, requires nightly',
+  'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out',
+].join('\n');
 const evaluate = (runs, log = () => swift(7)) => score('swift-log', 'log.swift', runs, logs(log));
 
 test('the target is separate for languages that share an adapter', () => {
@@ -115,7 +120,7 @@ test('consistent timing logs can still conceal tests missing from every report',
     ['php-parser', 'OK (8 tests, 20 assertions)', 8, 0],
     ['php-psr7', 'Tests: 10, Assertions: 24, Skipped: 2, Incomplete: 1.', 7, 3],
     ['php-psr7-xdebug', 'Tests: 10, Assertions: 24, Incomplete: 1.', 9, 1],
-    ['rust-a', 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out', 2, 1],
+    ['rust-a', libtest, 2, 1],
     ['js-a', ' Tests  42 passed | 5 skipped (47)', 42, 5],
     ['js-b', 'ℹ pass 20\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0', 20, 1],
     ['swift-log', swift(7), 7, 0],
@@ -169,9 +174,10 @@ test('each round keeps the same Go packages and Rust URL cases', () => {
   const order = (id) => id.startsWith('warm-') ? 'ok b\nok a' : 'ok a\nok b';
   assert.equal(go(order).reason, undefined);
   assert.match(go((id) => id.startsWith('edited-') ? 'ok a' : order(id)).reason, /Go packages.*edited round 0/);
-  const rust = (id) => 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n' +
+  const rust = (id) => libtest + '\n' +
     (id.startsWith('second-') ? '<b> ... ✅' : '<a> ... ✅');
-  assert.match(score('rust-url', '', samples, logs(rust)).reason, /web-platform tests.*second round 0/);
+  assert.match(score('rust-url', '', samples, id => id.endsWith('-first-query') ? outcomes(3, 1) : rust(id)).reason,
+    /web-platform tests.*second round 0/);
 });
 
 test('geometric mean of ratios, one median per runner, no rounding before the target check', () => {
@@ -599,12 +605,50 @@ test('a changing journal still exposes a missing hit, vector, outcome or phase',
   for (const change of ['hit', 'vector', 'logical', 'phase']) assert.equal(write(change), 'different', change);
 });
 
+test('Rust checks named results per binary, even with repeated names and equal totals', () => {
+  const second = libtest.replace('two', 'four');
+  const log = libtest + '\n' + second;
+  const changed = (text) => score('rust-example', '', samples, id =>
+    id.endsWith('-first-query') ? outcomes(4, 2) : id === 'second-0-native' ? text : log);
+  const reversed = second + '\n' + libtest.replace('test one ... ok\ntest two - should panic ... ok',
+    'test two - should panic ... ok\ntest one ... ok');
+  assert.equal(changed(reversed).reason, undefined);
+  for (const bad of [
+    log.replace('two', 'other'), log.replace('two', 'one'), log.replace(' - should panic', ''),
+    log.replace('two', 'three').replace('three ... ignored', 'two ... ignored'),
+    log.replace('one', 'four').replace('four - should', 'one - should'),
+    log.replace('0 failed', '1 failed'), log.replace('2 passed', '1 passed'),
+    log.replace('ok.', 'FAILED.'), log + '\ntest extra ... ok', log + '\ntest extra ... FAILED',
+  ]) assert.match(changed(bad).reason, /Rust test names.*second round 0/);
+  assert.equal(rustGroups('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'), undefined);
+});
+
+test('Rust saved IDs, paths and skips have to match the tests that ran', () => {
+  const entry = (id, outcome = 'passed', runner = 'rust-libtest') =>
+    ({ id, name: id, outcome, provenance: { runner } });
+  const ids = [entry('a.rs::one'), entry('a.rs::two'), entry('a.rs::three', 'skipped')];
+  const read = (rows, name = 'rust-example') => rustSaved(name, libtest, rows);
+  assert.deepEqual(read([...ids].reverse()), read(ids));
+  const other = ids.map(row => ({ ...row, name: row.name.replace('a.', 'b.'), id: row.id.replace('a.', 'b.') }));
+  assert.notDeepEqual(read(other), read(ids));
+  const custom = entry('url/tests/wpt.rs::url_wpt', 'passed', 'rust-custom');
+  assert.equal(read([...ids, custom], 'rust-url').length, 4);
+  assert.throws(() => read(ids, 'rust-url-tarpaulin'));
+  assert.throws(() => read([...ids, { ...custom, outcome: 'skipped' }], 'rust-url'));
+  assert.throws(() => read([...ids, custom]));
+  for (const row of [
+    entry('a.rs::two'), entry('a.rs::other'), entry('b.rs::one'), entry('one'),
+    entry('a.rs::one', 'skipped'), entry('a.rs::one', 'passed', 'another'),
+    { ...ids[0], name: 'another' },
+  ]) assert.throws(() => read([row, ...ids.slice(1)]));
+});
+
 test('rust-url includes each web-platform test and result outside the libtest totals', () => {
-  const ordinary = 'test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n';
+  const ordinary = libtest + '\n';
   const lines = ['<a> ... ✅', '<b> ... ✅ (expected fail)'];
   for (const project of ['rust-url', 'rust-url-tarpaulin']) {
     const run = (ours, other = lines) => score(project, 'url/src/parser.rs', samples,
-      logs((name) => ordinary + (name.endsWith('supercov') ? ours : other).join('\n')));
+      name => name.endsWith('-first-query') ? outcomes(3, 1) : ordinary + (name.endsWith('supercov') ? ours : other).join('\n'));
     assert.equal(run([...lines].reverse()).reason, undefined);
     for (const cases of [[], [lines[0]], [lines[0], lines[0]], ['<a> ... ❌', lines[1]]]) {
       assert.match(run(cases).reason, /web-platform/);
