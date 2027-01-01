@@ -155,14 +155,23 @@ pub(crate) fn furnish(
     copy: &TimedCopy,
     last: Option<&Path>,
     project: &PreparedDartProject,
+    command: &[String],
 ) -> Result<bool, String> {
     let workspace = &copy.workspace;
     let runtime = workspace.join(RUNTIME);
     let evidence = runtime.join("evidence");
     // fault-site: dart-workspace.furnish.create-dir-all
     at(&evidence, fs::create_dir_all(&evidence))?;
+    let selectors = crate::dart_command::selectors(command)
+        .into_iter()
+        .map(|(kind, value)| {
+            let text = dart_string(value).replace('\n', "\\n").replace('\r', "\\r");
+            format!("['{kind}', {text}]")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let settings = format!(
-        "/// What this run is told: where its record goes, and how many numbers there are.\nlibrary supercov.settings;\n\nconst String evidence = {};\nconst int numbers = {};\n",
+        "/// Where to write, which tests to include and how many numbers there are.\nlibrary supercov.settings;\n\nconst String evidence = {};\nconst selectors = <List<String>>[{selectors}];\nconst int numbers = {};\n",
         dart_string(&evidence.to_string_lossy()),
         project.numbers.count(),
     );
@@ -397,14 +406,15 @@ mod tests {
             fs::create_dir_all(place.join("lib")).unwrap();
         }
         assert_eq!(
-            furnish(&root, &copy(&one), None, &prepared(&root)),
+            furnish(&root, &copy(&one), None, &prepared(&root), &[]),
             Ok(false)
         );
         for file in ["lib/a.dart", "lib/b.dart", ".supercov/dart/supercov.dart"] {
             age(&one.join(file), 1);
         }
         write(&root, &[("lib/b.dart", "int b() => 2 + 3;\n")]);
-        furnish(&root, &copy(&two), Some(&one), &prepared(&root)).unwrap();
+        let command = ["dart", "test", "--name", "a\n'b\\c$\r"].map(String::from);
+        furnish(&root, &copy(&two), Some(&one), &prepared(&root), &command).unwrap();
         for (file, same) in [
             ("lib/a.dart", true),
             ("lib/b.dart", false),
@@ -414,6 +424,10 @@ mod tests {
             assert_eq!(times.0 == times.1, same, "{file}");
         }
         let settings = fs::read_to_string(two.join(".supercov/dart/settings.dart")).unwrap();
+        assert!(
+            settings.contains(r"['name', 'a\n\'b\\c\$\r']"),
+            "{settings}"
+        );
         assert!(settings.ends_with("const int numbers = 2;\n"), "{settings}");
         assert!(two.join(".supercov/dart/evidence").is_dir());
     }
@@ -429,7 +443,7 @@ mod tests {
         let workspace = directory(&[]);
         fs::create_dir_all(workspace.join("lib")).unwrap();
         assert_eq!(
-            furnish(&root, &copy(&workspace), None, &prepared(&root)),
+            furnish(&root, &copy(&workspace), None, &prepared(&root), &[]),
             Ok(true)
         );
         let flutter = workspace.join(".fvm/flutter_sdk/bin/flutter");
@@ -561,7 +575,7 @@ mod tests {
             let mut copy = copy(&workspace);
             copy.left_out.insert("lib/a.dart".to_owned(), source);
             let project = prepared(&root);
-            let failed = crate::fault::during(fault, || furnish(&root, &copy, None, &project));
+            let failed = crate::fault::during(fault, || furnish(&root, &copy, None, &project, &[]));
             let Err(error) = failed else {
                 panic!("{fault}");
             };

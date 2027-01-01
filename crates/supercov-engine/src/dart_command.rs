@@ -33,9 +33,128 @@ pub(crate) fn is_project(root: &Path) -> bool {
     MANIFESTS.iter().any(|name| root.join(name).is_file())
 }
 
+/// Only a direct invocation of package:test gives these flags their meaning
+/// here. In particular, Flutter uses `-t` for a target file.
+pub(crate) fn selectors(command: &[String]) -> Vec<(&'static str, &str)> {
+    let [program, args @ ..] = command else {
+        return vec![];
+    };
+    let program = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    if !program.eq_ignore_ascii_case("dart") && !program.eq_ignore_ascii_case("dart.exe") {
+        return vec![];
+    }
+    let args = match args {
+        [test, rest @ ..] if test == "test" => rest,
+        [run, test, rest @ ..] if run == "run" && test == "test" => rest,
+        _ => return vec![],
+    };
+    let mut args = args.iter().map(String::as_str);
+    let mut selectors = Vec::new();
+    let mut by_suite = false;
+    let mut file_filter = false;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--shard-by-suite" {
+            by_suite = true;
+            continue;
+        }
+        let (option, value) = if arg.starts_with("--") {
+            arg.split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)))
+        } else if let Some(short) = arg.get(..2).filter(|s| s.starts_with('-')) {
+            (short, (arg.len() > 2).then(|| &arg[2..]))
+        } else {
+            if arg.ends_with(".dart") || arg.contains(".dart?") {
+                file_filter |= arg.contains(".dart?");
+                selectors.push(("file", arg));
+            }
+            continue;
+        };
+        let kind = match option {
+            "-n" | "--name" => "name",
+            "-N" | "--plain-name" => "plain-name",
+            "-t" | "--tags" | "--tag" => "tags",
+            "-x" | "--exclude-tags" | "--exclude-tag" => "exclude-tags",
+            "--shard-index" => "shard-index",
+            "--total-shards" => "total-shards",
+            _ => continue,
+        };
+        if let Some(value) = value.or_else(|| args.next()) {
+            if matches!(kind, "tags" | "exclude-tags") {
+                selectors.extend(value.split(',').map(|tag| (kind, tag)));
+            } else {
+                selectors.push((kind, value));
+            }
+        }
+    }
+    // A file named with and without a query takes all its tests. For
+    // ordinary file lists there is no need to tell the isolate any paths.
+    selectors.retain(|(kind, _)| match *kind {
+        "file" => file_filter,
+        "shard-index" | "total-shards" => !by_suite,
+        _ => true,
+    });
+    selectors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shard_of_suites_leaves_each_whole() {
+        let args = [
+            "dart",
+            "test",
+            "--total-shards=2",
+            "--shard-index",
+            "0",
+            "test/a.dart?name=x",
+            "--shard-by-suite",
+        ]
+        .map(String::from);
+        assert_eq!(selectors(&args), [("file", "test/a.dart?name=x")]);
+        assert_eq!(
+            selectors(&args[..6]),
+            [
+                ("total-shards", "2"),
+                ("shard-index", "0"),
+                ("file", "test/a.dart?name=x")
+            ]
+        );
+    }
+
+    #[test]
+    fn selections_keep_name_patterns_whole_and_split_tag_lists() {
+        let command = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(selectors(&[]).is_empty());
+        let expected = [
+            ("name", "^a,b$"),
+            ("plain-name", "x,y"),
+            ("tags", "a"),
+            ("tags", "b"),
+            ("exclude-tags", "c||d"),
+            ("name", "a"),
+            ("exclude-tags", "e"),
+            ("tags", "f"),
+        ];
+        for start in ["dart test", "/bin/dart run test", r"C:\sdk\dart.exe test"] {
+            let args = command(&format!(
+                "{start} test/a.dart --name=^a,b$ -Nx,y -t a,b --exclude-tag=c||d -na -xe --tag f -- -n ignore"
+            ));
+            assert_eq!(selectors(&args), expected);
+        }
+        for start in [
+            "flutter test",
+            "melos test",
+            "dart run build_runner test",
+            "dart analyze",
+        ] {
+            assert!(selectors(&command(&format!("{start} -t target"))).is_empty());
+        }
+    }
 
     #[test]
     fn a_command_that_runs_dart_tests_is_told_by_its_words() {
