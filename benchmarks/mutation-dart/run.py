@@ -19,7 +19,9 @@ MUTANT = "bcd0234b1a1f21318011e2da87cc589fcf64035f"
 
 def run(project, work, out):
     repository, commit, package, edit = PROJECTS[project]
-    test = ["flutter", "test", "--no-pub"] if project == "flutter_bloc" else ["dart", "test"]
+    # This revision of mutant always invokes flutter test, including on
+    # pure Dart packages. Give both tools the same runner.
+    test = ["flutter", "test", "--no-pub"]
     binary = os.environ["SUPERCOV_BIN"]
     out.mkdir(parents=True)
     source = work / "source"
@@ -43,6 +45,8 @@ def run(project, work, out):
         if stage == "edit":
             with (root / edit).open("a") as file:
                 file.write("\n// benchmark edit\n")
+        tests = sorted(path.relative_to(root).as_posix() for path in (root / "test").rglob("*_test.dart")
+                       if path.is_file())
         label = f"{stage}-{tool}"
         print(label, args, flush=True)
         with (out / f"{label}.log").open("w") as log, (out / f"{label}.stdout").open("w") as stdout:
@@ -50,7 +54,8 @@ def run(project, work, out):
             result = subprocess.run(args, cwd=root, stdout=stdout, stderr=log)
             elapsed = time.monotonic() - start
         row = dict(project=project, commit=commit, stage=stage, tool=tool, file=edit if stage == "edit" else None,
-                   seconds=elapsed, exitCode=result.returncode)
+                   seconds=elapsed, exitCode=result.returncode, runner="flutter" if tool == "mutant" else test[0],
+                   testFiles=tests)
         with (out / "times.jsonl").open("a") as file:
             print(json.dumps(row), file=file)
         print(row, flush=True)

@@ -105,6 +105,34 @@ def measured_tests(log):
     return int(counts[0])
 
 
+def measured_command(log):
+    commands = re.findall(r"^\[supercov\] measuring first \([^)]+\): (.+)$", log, re.MULTILINE)
+    if len(commands) != 1 or commands[0] not in ("flutter test --no-pub", "dart test"):
+        raise ValueError("missing, ambiguous or partial Supercov test command")
+    return commands[0]
+
+
+def check_commands(times, clean, edit, full_files, edit_files):
+    if clean != edit:
+        raise ValueError("test command changed after the edit")
+    if len(set(full_files)) != len(full_files) or len(set(edit_files)) != len(edit_files):
+        raise ValueError("duplicate baseline test files")
+    if not set(edit_files) <= set(full_files):
+        raise ValueError("unexpected test files after the edit")
+    if any("runner" in row or "testFiles" in row for row in times):
+        if clean != "flutter test --no-pub" or any(row.get("runner") != "flutter" for row in times):
+            raise ValueError("expected both tools to use flutter test")
+        for row in times:
+            files = row.get("testFiles")
+            if not isinstance(files, list) or Counter(files) != Counter(full_files):
+                raise ValueError("baseline test files do not match the package")
+    # Earlier artifacts had no package inventory. They still record the
+    # actual Supercov command. The pinned mutant runs flutter test itself.
+    if clean == "dart test":
+        return "Supercov ran `dart test` and mutant ran `flutter test`. These timings include different test runners."
+    return "Both tools used `flutter test --no-pub`."
+
+
 def changes(rows, key, file):
     # The only edit is a comment appended to one file. Compare each
     # tool with itself: the two tools can generate different mutations.
@@ -145,7 +173,8 @@ def read_stage(out, stage, times):
             or summary["mutants"] != len(candidate) or any(not m["strong"] for m in candidate)
             or len({m["id"] for m in candidate}) != len(candidate)):
         raise ValueError("incomplete Supercov strong pass")
-    tests = measured_tests((out / f"{stage}-supercov.log").read_text())
+    log = (out / f"{stage}-supercov.log").read_text()
+    tests = measured_tests(log)
     compared = compare(reference, candidate)
     counts = Counter(pair["verdict"] for pair in compared["pairs"])
     if not counts["agree"] + counts["different"]:
@@ -158,7 +187,8 @@ def read_stage(out, stage, times):
     line = (f"| {stage} | {a['seconds']:.2f} s | {b['seconds']:.2f} s | {a['seconds']/b['seconds']:.2f}× "
             f"| {len(reference)} | {len(candidate)} | {counts['agree'] - other_status} | {other_status} | {counts['different']} | {counts['undecided']} "
             f"| {len(compared['mutantOnly'])} / {len(compared['supercovOnly'])} |")
-    return line, dict(mutant=reference, supercov=candidate, tests=tests)
+    return line, dict(mutant=reference, supercov=candidate, tests=tests, log=log,
+                      files=rival["baseline"]["testFiles"])
 
 
 def report(out):
@@ -171,7 +201,9 @@ def report(out):
     first, clean = read_stage(out, "clean", times)
     second, edit = read_stage(out, "edit", times)
     check_edit(clean, edit, next(row["file"] for row in times if row["stage"] == "edit"))
+    note = check_commands(times, measured_command(clean["log"]), measured_command(edit["log"]), clean["files"], edit["files"])
     print(f"### {times[0]['project']} at {times[0]['commit']}\n")
+    print(f"{note} The mutant baseline covered {len(clean['files'])} test files on the full run and {len(edit['files'])} on the edit.\n")
     print("Elapsed time includes each tool’s own mutants and Supercov’s measured test run. Speed is mutant time divided by Supercov time. "
           "The edit reruns one source file. Kills and timeouts both count as detected. The table treats noCoverage and no-coverage as the same status. Other statuses with the same detection result are separate. Invalid and unviable pairs are undecided. "
           "The comparison JSON files include all unmatched changes and each paired verdict.\n")
