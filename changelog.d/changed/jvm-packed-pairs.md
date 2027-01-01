@@ -1,0 +1,1 @@
+- Java and Kotlin write test coverage in the compact form they already keep in memory. This cuts the size of the temporary files a test process writes.
