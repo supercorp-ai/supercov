@@ -81,7 +81,8 @@ pub(crate) fn repeated<'a>(
     let named = results
         .iter()
         .flat_map(|result| result.runtime.iter().chain(&result.browser))
-        .map(|snapshot| snapshot.hits.len() + snapshot.events.len())
+        // A decision names its id once, however many vectors it holds.
+        .map(|snapshot| snapshot.hits.len() + snapshot.events.len() + snapshot.decisions.len())
         .sum::<usize>();
     // Native Rust attempts keep assertion events as references outside the
     // snapshots. They benefit from packing too, just like expanded events.
