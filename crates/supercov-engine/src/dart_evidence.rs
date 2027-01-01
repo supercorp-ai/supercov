@@ -30,7 +30,7 @@ const OUTSIDE: &str = "#<outside every test>";
 
 /// Earlier reports joined distinct declarations with the same title. Their
 /// cached verdicts can name a test that is no longer in the plan.
-pub(crate) const DART_FRONTEND_VERSION: &str = "dart-owned-v2";
+pub(crate) const DART_FRONTEND_VERSION: &str = "dart-owned-v3";
 
 const DART: &str = "dart-test";
 const FLUTTER: &str = "flutter-test";

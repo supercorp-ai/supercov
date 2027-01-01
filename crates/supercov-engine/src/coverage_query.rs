@@ -4411,8 +4411,6 @@ enum Options {
 
 struct Obligation {
     id: String,
-    /// Its id's number: obligations of one id are skipped together.
-    key: usize,
     metric: ObligationMetric,
     options: Options,
 }
@@ -4519,14 +4517,10 @@ fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationMode
             .or_insert_with(|| std::rc::Rc::new(set))
             .clone()
     };
-    let mut keys = HashMap::<String, usize>::new();
     let mut obligations = Vec::new();
     let mut push = |id: String, metric: ObligationMetric, options: Options| {
-        let next = keys.len();
-        let key = *keys.entry(id.clone()).or_insert(next);
         obligations.push(Obligation {
             id,
-            key,
             metric,
             options,
         });
@@ -4692,8 +4686,9 @@ struct Search<'a> {
 impl Search<'_> {
     fn visit(
         &mut self,
+        start: usize,
         selected: TestSet,
-        skipped: BTreeSet<usize>,
+        mut skipped: Vec<usize>,
         skipped_by_metric: BTreeMap<ObligationMetric, usize>,
     ) -> Result<(), QueryError> {
         self.explored_states += 1;
@@ -4711,37 +4706,31 @@ impl Search<'_> {
         if selected_len >= self.best_len {
             return Ok(());
         }
-        let state = (
-            selected.0.clone(),
-            skipped.iter().copied().collect::<Vec<_>>(),
-        );
+        let state = (selected.0.clone(), skipped.clone());
         if !self.seen.insert(state) {
             return Ok(());
         }
-        // The unmet obligation with the fewest options left, then the least
-        // id: the first of a stable sort by those, found without sorting them
-        // all (`min_by_key` keeps the first of equals). A large run's search
-        // sorted a few hundred thousand obligations at every state.
-        let Some(obligation) = self
-            .obligations
+        // Every earlier obligation is covered or skipped. Record skips by
+        // position in this fixed order: two distinct branch arms can have
+        // the same sort key, and each counts separately toward the target.
+        let Some(offset) = self.obligations[start..]
             .iter()
-            .copied()
-            .filter(|obligation| {
-                !skipped.contains(&obligation.key) && !obligation_satisfied(obligation, &selected)
-            })
-            .min_by_key(|obligation| (feasible(obligation), &obligation.id))
+            .position(|obligation| !obligation_satisfied(obligation, &selected))
         else {
             self.best = selected;
             self.best_len = selected_len;
             return Ok(());
         };
+        let position = start + offset;
+        let obligation = self.obligations[position];
+        let resume = position + 1;
         for addition in additions(obligation, &selected) {
             if selected_len + addition.len() >= self.best_len {
                 continue;
             }
             let mut next = selected.clone();
             addition.iter().for_each(|test| next.insert(*test));
-            self.visit(next, skipped.clone(), skipped_by_metric.clone())?;
+            self.visit(resume, next, skipped.clone(), skipped_by_metric.clone())?;
         }
         let skipped_count = skipped_by_metric
             .get(&obligation.metric)
@@ -4754,11 +4743,10 @@ impl Search<'_> {
                 .copied()
                 .unwrap_or(0)
         {
-            let mut next_skipped = skipped;
-            next_skipped.insert(obligation.key);
+            skipped.push(position);
             let mut next_counts = skipped_by_metric;
             next_counts.insert(obligation.metric, skipped_count + 1);
-            self.visit(selected, next_skipped, next_counts)?;
+            self.visit(resume, selected, skipped, next_counts)?;
         }
         Ok(())
     }
@@ -4808,7 +4796,7 @@ pub fn minimum_test_set(
         .collect::<Vec<_>>();
     let model = build_obligations(view, &numbered);
     let all_candidates = TestSet::full(numbered.len());
-    let obligations = model
+    let mut obligations = model
         .obligations
         .iter()
         .filter(|obligation| obligation.metric.selected(metric))
@@ -4864,6 +4852,9 @@ pub fn minimum_test_set(
             });
         }
     }
+    // The option count of an unmet obligation is fixed. Order once, keeping
+    // the first of equal keys so even a bounded search visits the same states.
+    obligations.sort_by_cached_key(|&obligation| (feasible(obligation), &obligation.id));
     let mut search = Search {
         obligations: &obligations,
         skip_limits,
@@ -4877,8 +4868,9 @@ pub fn minimum_test_set(
         metric,
     };
     search.visit(
+        0,
         TestSet::empty(numbered.len()),
-        BTreeSet::new(),
+        Vec::new(),
         BTreeMap::new(),
     )?;
     let best = search
@@ -5380,6 +5372,30 @@ mod tests {
             minimum_test_set(&report.view, Some(f64::NAN), MinimizeMetric::Mcdc, 5_000),
             Err(QueryError::InvalidTarget(_))
         ));
+    }
+
+    #[test]
+    fn skipping_one_arm_keeps_another_with_the_same_sort_key() {
+        let mut request = two_runner_request();
+        request.manifest.decisions.clear();
+        for result in &mut request.raw_results {
+            result.runtime[0].decisions.clear();
+        }
+        let mut missed = request.manifest.branches[0].clone();
+        // Both keys read "branch:ready:other:arm-taken", but only the
+        // second arm is unreachable. The first is covered by test "arm".
+        request.manifest.branches[0].id = "ready:other".into();
+        missed.line = 6;
+        missed.alternatives[0].id = "other:arm-taken".into();
+        request.manifest.branches.push(missed);
+        let view = analyze_coverage_results(&request).unwrap().view;
+        assert_eq!(view.summary.branches.total, 2);
+        assert_eq!(view.summary.branches.percentage, 50.0);
+        for target in [None, Some(50.0)] {
+            let kept = minimum_test_set(&view, target, MinimizeMetric::Branches, 10).unwrap();
+            assert_eq!(kept.summary.branches, view.summary.branches);
+            assert_eq!(kept.selected, ["arm"]);
+        }
     }
 
     #[test]
@@ -6837,6 +6853,22 @@ mod tests {
         let minimized =
             minimum_test_set(&report.view, None, MinimizeMetric::Statements, 1_000).unwrap();
         assert_eq!(minimized.selected, ["a", "b", "c"]);
+        // All four statements have two choices. Their ids break ties, even
+        // when the view lists them in reverse. Keep the same budget boundary.
+        assert_eq!(minimized.explored_states, 8);
+        let mut reversed = report.view;
+        reversed.points.reverse();
+        assert_eq!(
+            minimum_test_set(&reversed, None, MinimizeMetric::Statements, 8).unwrap(),
+            minimized
+        );
+        assert!(matches!(
+            minimum_test_set(&reversed, None, MinimizeMetric::Statements, 7),
+            Err(QueryError::ComplexityLimit {
+                explored_states: 8,
+                ..
+            })
+        ));
     }
 
     /// A branch declared with no outcomes has no alternatives to be covered

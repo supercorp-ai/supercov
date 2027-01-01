@@ -63,8 +63,9 @@ env:
   CARGO_NET_RETRY: "10"
 
 # A push to main also starts the slow tier and can refresh the caches.
-# Keep this tier to 14 runners (nine across the matrices and five single
-# jobs). The reports run after their tests finish.
+# Keep this tier to 11 runners on a push and nine on the nightly run.
+# Run the five short checks in two sequences. The extra dependencies
+# only control when a job starts. A failure or skip must not hide a check.
 jobs:
   # Which jobs this change can affect (scripts/ci-affected.mjs): on a pull
   # request, the jobs whose tests Self Coverage's map of main says the change
@@ -105,7 +106,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      max-parallel: 5
+      max-parallel: ${{ github.event_name == 'schedule' && 3 || 5 }}
       fail-fast: false
       matrix:
         # Every supported Node, here only: the Compatibility workflow's Node
@@ -436,8 +437,8 @@ jobs:
   # generates, and real projects' files parse with it, but for the ones
   # `scripts/kotlin-corpus-failures.txt` names.
   kotlin-grammar:
-    needs: plan
-    if: ${{ (inputs.only == '' || contains(format(',{0},', inputs.only), ',kotlin-grammar,')) && fromJSON(needs.plan.outputs.jobs)['kotlin-grammar'].run }}
+    needs: [plan, rust-wasm-js]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.only == '' || contains(format(',{0},', inputs.only), ',kotlin-grammar,')) && fromJSON(needs.plan.outputs.jobs)['kotlin-grammar'].run }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -517,8 +518,8 @@ jobs:
   # Rust compiled to wasm that JavaScript tests load: node:test through the
   # nodejs glue, Playwright from a web page.
   rust-wasm-js:
-    needs: plan
-    if: ${{ (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust-wasm-js,')) && fromJSON(needs.plan.outputs.jobs)['rust-wasm-js'].run }}
+    needs: [plan, clang-mcdc-oracle]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust-wasm-js,')) && fromJSON(needs.plan.outputs.jobs)['rust-wasm-js'].run }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -560,8 +561,8 @@ jobs:
   # Rust tests compiled to wasm, run where Cargo runs them: Node through
   # wasm-bindgen-test-runner, WASI through wasmtime.
   rust-wasm:
-    needs: plan
-    if: ${{ (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust-wasm,')) && fromJSON(needs.plan.outputs.jobs)['rust-wasm'].run }}
+    needs: [plan, lint]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (inputs.only == '' || contains(format(',{0},', inputs.only), ',rust-wasm,')) && fromJSON(needs.plan.outputs.jobs)['rust-wasm'].run }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

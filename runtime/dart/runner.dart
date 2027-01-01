@@ -85,7 +85,7 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
   final usual = job['limit'] as int?;
   int? limit;
   var quiet = 0;
-  void finish(String outcome) => done({
+  Json result(String outcome) => {
         'id': job['id'],
         'outcome': outcome,
         'reached': s.reached,
@@ -96,7 +96,8 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
         'failed': failed,
         'message': message,
         'ran': ran,
-      });
+      };
+  void finish(String outcome) => done(result(outcome));
   s.stop = () => finish('loop');
   // An endless chain of futures is never silent and holds no loop to count.
   final most = job['turns'] as int;
@@ -180,7 +181,25 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
       live.onMessage.listen((said) {
         if (printed.length < 100000) printed.writeln(said.text);
       });
+      // An assertion can fail before an expectAsync callback that will
+      // never run. The isolate can then exit without live.run returning.
+      // Keep that failure in reserve while the test finishes normally.
+      var ended = false;
+      if (!watched) {
+        live.onError.listen((error) {
+          if (ended) return;
+          Timer.run(() {
+            if (ended || !live.state.result.isFailing) return;
+            final name = title(test);
+            tell(result('failed')
+              ..['failed'] = name
+              ..['message'] = '${error.error}'
+              ..['ran'] = [...ran, [number, name, false, clock.elapsedMicroseconds - began, waited, s.collected]]);
+          });
+        });
+      }
       await Future.microtask(live.run);
+      ended = true;
       await Future(() {});
       final passed = live.state.result.isPassing;
       ran.add([number, title(test), passed, clock.elapsedMicroseconds - began, waited, s.collected]);
@@ -319,6 +338,8 @@ class Watch {
         answered = clock.elapsedMilliseconds;
       } else if (message is String) {
         end(jsonDecode(message) as Json);
+      } else if (message is Json) {
+        failure ??= message;
       } else if (message is List && message.length == 2 && message[0] is String) {
         end({'id': job['id'], 'outcome': 'failed', 'failed': '', 'message': message[0]});
       } else if (message == null) {
@@ -348,6 +369,7 @@ class Watch {
   SendPort? check;
   int answered = 0;
   bool asked = false;
+  Json? failure;
   void Function()? stop;
   bool _over = false;
   void end(Json result) {
@@ -355,7 +377,8 @@ class Watch {
     _over = true;
     _watches.remove(this);
     port.close();
-    answer(result);
+    final timedOut = result['outcome'] == 'stuck' || result['outcome'] == 'late';
+    answer(timedOut ? failure ?? result : result);
     last?.call();
   }
 

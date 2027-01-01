@@ -1,10 +1,9 @@
 //! Turning what a Supercov-owned runtime wrote into the model the report reads.
 //!
-//! Go, Java and Kotlin all write the same transport, because there is no
-//! reason for them to differ and every reason not to: one format means one
-//! reader, one set of edge cases, and no way for two languages to disagree
-//! about what an evaluation was. Only the frontend declaration is per
-//! language, because only that differs in substance.
+//! Go, Java and Kotlin share a reader. A JVM already holds a test's pairs
+//! in a compact form to keep its heap small. The header `SCVJVP01` means it
+//! wrote those bytes directly. Without it, including in older JVM files,
+//! each number in a pair occupies eight bytes.
 //!
 //! The transport itself is deliberately dumb — sparse pairs of probe ids and packed
 //! vector words — because everything it could have computed instead is cheaper
@@ -205,7 +204,7 @@ impl Cursor<'_> {
         Ok(u64::from_le_bytes(slice.try_into().expect("eight bytes")))
     }
 
-    fn text(&mut self, length: usize, part: &'static str) -> Result<String, OwnedEvidenceError> {
+    fn take(&mut self, length: usize, part: &'static str) -> Result<&[u8], OwnedEvidenceError> {
         let end = self
             .offset
             .checked_add(length)
@@ -215,8 +214,60 @@ impl Cursor<'_> {
             .get(self.offset..end)
             .ok_or(OwnedEvidenceError::Truncated(part))?;
         self.offset = end;
+        Ok(slice)
+    }
+
+    fn text(&mut self, length: usize, part: &'static str) -> Result<String, OwnedEvidenceError> {
+        let slice = self.take(length, part)?;
         // A test's name can hold bytes that are no text: PHP's strings are bytes.
         Ok(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    /// The length bounds both the allocation and the numbers we can read.
+    /// A partial pair cannot borrow bytes from the next part of the file.
+    fn packed<T>(
+        &mut self,
+        part: &'static str,
+        mut pair: impl FnMut(u32, u64) -> Option<T>,
+    ) -> Result<Vec<T>, OwnedEvidenceError> {
+        let missing = || OwnedEvidenceError::Truncated(part);
+        // A length too large for this platform cannot fit in the
+        // remaining slice. Let take reject it without wrapping.
+        let length = usize::try_from(self.u64(part)?).unwrap_or(usize::MAX);
+        let mut rest = self.take(length, part)?;
+        let mut pairs = Vec::with_capacity(length / 2);
+        let mut id = 0_u32;
+        while !rest.is_empty() {
+            let delta = unsigned(&mut rest).and_then(|n| u32::try_from(n).ok());
+            id = delta.and_then(|n| id.checked_add(n)).ok_or_else(missing)?;
+            let next = unsigned(&mut rest).and_then(|value| pair(id, value));
+            pairs.push(next.ok_or_else(missing)?);
+        }
+        Ok(pairs)
+    }
+}
+
+/// One unsigned variable-length integer as `Supercov.packed` writes it.
+/// The last byte must end the number and fit in the remaining bits.
+fn unsigned(bytes: &mut &[u8]) -> Option<u64> {
+    let (&first, rest) = bytes.split_first()?;
+    *bytes = rest;
+    if first < 128 {
+        return Some(u64::from(first));
+    }
+    let mut value = u64::from(first & 127);
+    let mut shift = 7;
+    loop {
+        let (&next, rest) = bytes.split_first()?;
+        *bytes = rest;
+        if shift == 63 && next > 1 {
+            return None;
+        }
+        value |= u64::from(next & 127) << shift;
+        if next < 128 {
+            return (next != 0).then_some(value);
+        }
+        shift += 7;
     }
 }
 
@@ -224,7 +275,11 @@ impl Cursor<'_> {
 /// a run that was killed half way through has partial evidence, and reporting
 /// it as though it were complete would understate coverage as a fact.
 pub fn read_evidence(bytes: &[u8]) -> Result<OwnedEvidence, OwnedEvidenceError> {
-    let mut cursor = Cursor { bytes, offset: 0 };
+    let compact = bytes.strip_prefix(b"SCVJVP01");
+    let mut cursor = Cursor {
+        bytes: compact.unwrap_or(bytes),
+        offset: 0,
+    };
     let probe_count = cursor.u64("probe totals")? as usize;
     let mut global = Vec::with_capacity(cursor.capacity(probe_count));
     for _ in 0..probe_count {
@@ -256,22 +311,40 @@ pub fn read_evidence(bytes: &[u8]) -> Result<OwnedEvidence, OwnedEvidenceError> 
                 tags.push(tag);
             }
         }
-        let hits = cursor.u64("test probes")? as usize;
-        let probes = (0..hits)
-            .map(|_| {
-                let index = cursor.u64("test probes")? as u32;
-                Ok((index, cursor.u64("test probes")? as u32))
-            })
-            .collect::<Result<Probes, OwnedEvidenceError>>()?;
-        let vector_count = cursor.u64("test vectors")? as usize;
-        let mut vectors = Vec::with_capacity(cursor.capacity(vector_count));
-        for _ in 0..vector_count {
-            let decision = cursor.u64("test vectors")? as u32;
-            vectors.push(PackedVector {
-                decision,
-                key: cursor.u64("test vectors")?,
-            });
-        }
+        let (probes, vectors) = if compact.is_some() {
+            // The sweep emits one entry per slot. Only a decision may
+            // have several different vectors at the same id.
+            let mut last = None;
+            let probes = cursor.packed("test probes", |id, bits| {
+                if id as usize >= probe_count || last == Some(id) {
+                    return None;
+                }
+                last = Some(id);
+                Some((id, u32::try_from(bits).ok()?))
+            })?;
+            let vectors = cursor.packed("test vectors", |decision, key| {
+                Some(PackedVector { decision, key })
+            })?;
+            (Probes(probes), vectors)
+        } else {
+            let hits = cursor.u64("test probes")? as usize;
+            let probes = (0..hits)
+                .map(|_| {
+                    let index = cursor.u64("test probes")? as u32;
+                    Ok((index, cursor.u64("test probes")? as u32))
+                })
+                .collect::<Result<Probes, OwnedEvidenceError>>()?;
+            let vector_count = cursor.u64("test vectors")? as usize;
+            let mut vectors = Vec::with_capacity(cursor.capacity(vector_count));
+            for _ in 0..vector_count {
+                let decision = cursor.u64("test vectors")? as u32;
+                vectors.push(PackedVector {
+                    decision,
+                    key: cursor.u64("test vectors")?,
+                });
+            }
+            (probes, vectors)
+        };
         tests.push(OwnedTestEvidence {
             package: String::new(),
             name,
@@ -1533,6 +1606,78 @@ mod tests {
         let evidence = read_evidence(&bytes).unwrap();
         assert_eq!(evidence.tests[0].tags, ["api", "e2e"]);
         assert_eq!(evidence.tests[0].runner, "junit-platform");
+    }
+
+    #[test]
+    fn packed_jvm_pairs_read_like_the_original_words() {
+        // Three probes, one test with no strings, two ends of one decision.
+        let header = write(&[3, 1, 0, 130, 1, 0, 0, 0, 0, 0]);
+        let table = write(&[1, 2, 2, 1, 257]);
+        let mut words = header.clone();
+        words.extend(write(&[2, 0, 1, 2, 130, 2, 0, 1, 0, 257]));
+        words.extend(&table);
+        let mut bytes = b"SCVJVP01".to_vec();
+        bytes.extend(&header);
+        for (length, data) in [
+            (u64::MAX, &[][..]),
+            (6, &[0, 0x80, 0x80, 0x80, 0x80, 0x10][..]),
+        ] {
+            let mut damaged = bytes.clone();
+            damaged.extend(write(&[length]));
+            damaged.extend(data);
+            assert!(matches!(
+                read_evidence(&damaged),
+                Err(OwnedEvidenceError::Truncated("test probes"))
+            ));
+        }
+        bytes.extend(write(&[5]));
+        let second = bytes.len() + 2;
+        bytes.extend([0, 1, 2, 0x82, 1]);
+        bytes.extend(write(&[5]));
+        bytes.extend([0, 1, 0, 0x81, 2]);
+        bytes.extend(table);
+        assert_eq!(
+            read_evidence(&bytes).unwrap(),
+            read_evidence(&words).unwrap()
+        );
+        for cut in 0..bytes.len() {
+            assert!(read_evidence(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        for invalid in [0, 3] {
+            bytes[second] = invalid;
+            assert!(read_evidence(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn packed_numbers_end_inside_their_own_list_and_fit_their_slots() {
+        let block = |bytes: &[u8]| {
+            let mut list = write(&[bytes.len() as u64]);
+            list.extend(bytes);
+            list.extend(write(&[1, 0]));
+            let mut cursor = Cursor {
+                bytes: &list,
+                offset: 0,
+            };
+            cursor.packed("test probes", |id, bits| {
+                Some((id, u32::try_from(bits).ok()?))
+            })
+        };
+        let largest = [0xff, 0xff, 0xff, 0xff, 15];
+        let first = [largest.as_slice(), &[1]].concat();
+        assert_eq!(block(&first).unwrap(), [(u32::MAX, 1)]);
+        assert!(block(&[&first[..], &[1, 1]].concat()).is_err());
+        assert!(block(&[0x80, 0x80, 0x80, 0x80, 0x10, 1]).is_err());
+        assert!(block(&[1, 0x80, 0x80, 0x80, 0x80, 0x10]).is_err());
+        assert!(block(&[1, 0x80, 0]).is_err());
+        assert!(block(&[1]).is_err());
+        assert!(block(&[1, 0x81]).is_err());
+        assert!(block(&[0xff; 10]).is_err());
+        assert_eq!(
+            unsigned(&mut &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1][..]),
+            Some(u64::MAX)
+        );
+        assert!(block(&[]).unwrap().is_empty());
     }
 
     #[test]

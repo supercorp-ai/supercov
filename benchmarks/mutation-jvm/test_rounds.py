@@ -16,27 +16,29 @@ class Rounds(unittest.TestCase):
             pair = self.root / "rounds" / str(number)
             pair.mkdir(parents=True)
             run = f"run_{number}"
-            tests = dict(passed=5, skipped=1, failed=0, timedOut=0, unknown=0, flaky=0, unstarted=0, interrupted=0)
-            measured = dict(run=run, valid=True, stale=False, testExitCode=0, testOutcomes=tests,
+            tests = dict(passed=5, skipped=1, todo=0, failed=0, timedOut=0, unknown=0, flaky=0, unstarted=0, interrupted=0)
+            measured = dict(run=run, valid=True, stale=False, testExitCode=0, tests=6, testOutcomes=tests,
                             measurement={"evidenceCorruptions": 0})
             summary = dict(mutants=1, killed=0, survived=0, noCoverage=0, timeout=0, equivalent=0,
                            unviable=0, unplaceable=0, error=0, notRun={}, commandExitCode=0)
             summary[status] = 1
+            survivors = dict(total=summary["survived"], shown=[{"id": "edit"}] if status == "survived" else [])
             timing = dict(project="sample", threads=2)
             records = {
-                "summary": {"data": measured},
+                "summary": {"ok": True, "command": "coverage.summary", "data": measured},
                 "supercov": dict(timing, scenario="supercov", measureMs=10, strongMs=20),
                 "pit": dict(timing, scenario="pit", ms=90),
                 "supercov-pit": dict(run=run, pit=1, supercov=1, matched=1, agree=number - 1, notCompared={},
                                       onlyPit={"total": 0}, onlySupercov={"total": 0},
                                       soundnessViolations={"total": 2 - number}),
-                "supercov-strong": dict(run=run, summary=summary),
-                "strong-mutation": dict(run=run, mutants={"edit": {"status": status}}),
+                "supercov-strong": dict(run=run, mutantSet="pitest@1.17.1", summary=summary, survivors=survivors),
+                "strong-mutation": dict(run=run, mutantSet="pitest@1.17.1", mutants={"edit": {"status": status}}),
             }
             (pair / "pit.log").write_text(
                 '>> Generated 1 mutations Killed 1 (100%)\n>> Mutations with no coverage 0. Test strength 100%\n')
             (pair / "pit.xml").write_text(
-                '<mutations><mutation detected="true" status="KILLED"><mutatedClass>A</mutatedClass>'
+                '<mutations><mutation detected="true" status="KILLED" numberOfTestsRun="1">'
+                '<killingTest>A.test</killingTest><mutatedClass>A</mutatedClass>'
                 '<mutatedMethod>f</mutatedMethod><methodDescription>()V</methodDescription>'
                 '<mutator>B</mutator><indexes><index>1</index></indexes></mutation></mutations>')
             for name, value in records.items():
@@ -44,7 +46,7 @@ class Rounds(unittest.TestCase):
 
     def test_reports_pit_changes_separately(self):
         path = self.root / "rounds/1/pit.xml"
-        path.write_text(path.read_text().replace("KILLED", "TIMED_OUT"))
+        path.write_text(path.read_text().replace("KILLED", "TIMED_OUT").replace("A.test", ""))
         report, _ = check(self.root, "sample", 2, True)
         self.assertEqual(report["pitChanged"], {"A f ()V B 1": ["TIMED_OUT", "KILLED"]})
         self.assertEqual(report["changed"], {"edit": ["survived", "killed"]})
@@ -55,7 +57,7 @@ class Rounds(unittest.TestCase):
         pair = self.root / "rounds/1"
         path = pair / "pit.xml"
         body = path.read_text()[len("<mutations>"):-len("</mutations>")]
-        extra = body.replace("KILLED", "MEMORY_ERROR").replace(">1<", ">2<")
+        extra = body.replace("KILLED", "MEMORY_ERROR").replace("A.test", "").replace(">1<", ">2<")
         path.write_text("<mutations>" + body + extra + "</mutations>")
         log = pair / "pit.log"
         log.write_text(log.read_text() * 2)
@@ -71,7 +73,7 @@ class Rounds(unittest.TestCase):
         path = pair / "pit.xml"
         xml = path.read_text().replace('detected="true"', 'detected="false"')
         for status, uncovered in (("SURVIVED", 0), ("NO_COVERAGE", 1)):
-            path.write_text(xml.replace("KILLED", status))
+            path.write_text(xml.replace("KILLED", status).replace("A.test", ""))
             (pair / "pit.log").write_text(
                 f">> Generated 1 mutations Killed 0 (0%)\n>> Mutations with no coverage {uncovered}.\n")
             report, _ = check(self.root, "sample", 1, True)
@@ -90,6 +92,46 @@ class Rounds(unittest.TestCase):
         path.write_text(path.read_text().replace('detected="true"', 'detected="false"'))
         with self.assertRaisesRegex(ValueError, "PIT detection"):
             check(self.root, "sample", 1, True)
+
+    def test_pit_can_report_a_failed_provider_before_any_test_starts(self):
+        path = self.root / "rounds/1/pit.xml"
+        xml = path.read_text().replace('numberOfTestsRun="1"', 'numberOfTestsRun="0"')
+        path.write_text(xml)
+        check(self.root, "sample", 1, True)
+        path.write_text(xml.replace("A.test", " "))
+        with self.assertRaisesRegex(ValueError, "PIT killing test"):
+            check(self.root, "sample", 1, True)
+
+    def test_rejects_duplicate_json_verdicts(self):
+        path = self.root / "rounds/1/strong-mutation.json"
+        path.write_text(path.read_text().replace('"edit":', '"edit": {"status":"killed"}, "edit":'))
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key edit"):
+            check(self.root, "sample", 1, False)
+
+    def test_verifies_the_test_total_even_in_a_single_round(self):
+        path = self.root / "rounds/1/summary.json"
+        original = json.loads(path.read_text())
+        for key, value in [("tests", 5), ("testOutcomes", {**original["data"]["testOutcomes"], "skipped": True})]:
+            path.write_text(json.dumps({**original, "data": {**original["data"], key: value}}))
+            with self.assertRaisesRegex(ValueError, "test totals"):
+                check(self.root, "sample", 1, False)
+
+    def test_checks_the_mutant_set_and_survivor_sample(self):
+        path = self.root / "rounds/1/supercov-strong.json"
+        original = json.loads(path.read_text())
+        for field, value, reason in [
+            ("mutantSet", "other", "mutant set"),
+            ("survivors", {"total": 0, "shown": []}, "survivor list"),
+            ("survivors", {"total": 1, "shown": [{"id": "unknown"}]}, "survivor list"),
+            ("survivors", {"total": 1, "shown": [{"id": "edit"}] * 2}, "survivor list"),
+        ]:
+            path.write_text(json.dumps({**original, field: value}))
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, reason):
+                check(self.root, "sample", 1, True)
+        # A summary need not display every survivor.
+        original["survivors"]["shown"] = []
+        path.write_text(json.dumps(original))
+        check(self.root, "sample", 1, True)
 
     def test_checks_xml_against_pit_statistics_even_when_the_join_balances(self):
         path = self.root / "rounds/1/pit.log"

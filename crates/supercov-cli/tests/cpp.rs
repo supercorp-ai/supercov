@@ -606,6 +606,8 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
         // What is in the copy before the command runs, and after it.
         "fs.read_dir#workspace.walk-output-files.read-dir",
         "fs.read_dir#workspace.walk-output-files.read-dir@4",
+        #[cfg(unix)]
+        "signal-install",
         "spawn",
         "fs.read_dir#cpp-evidence.read-dir",
         "fs.read#cpp-evidence.read-log",
@@ -1180,24 +1182,29 @@ fn a_command_that_reads_what_a_program_said_judges_its_mutants() {
     if !has(&MAKE) {
         return;
     }
-    let project = project(
-        "cpp-mutant-said",
-        &[
-            (
-                "Makefile",
-                "test: t\n\t./t > said.txt\n\tgrep -q two said.txt\nt: src/w.c tests/w_test.c\n\t$(CC) -o $@ $^\n.PHONY: test\n",
-            ),
-            ("src/w.c", "int two(int n) { return n == 2; }\n"),
-            (
-                "tests/w_test.c",
-                "#include <stdio.h>\nint two(int);\nint main(void) { puts(two(2) ? \"two\" : \"more\"); return 0; }\n",
-            ),
-        ],
-    );
-    let ran = project.supercov(&["mutants", "--", "make", "test"]);
-    let said = verdicts(&project);
-    let expected = ["src/w.c:1 n == 2 -> n != 2: killed"];
-    assert_eq!(said, expected, "{} {}", ran.stdout(), ran.stderr());
+    for check in [
+        "./t > said.txt\n\tgrep -q two said.txt",
+        "./t | grep -q two",
+    ] {
+        let makefile = format!(
+            "test: t\n\t{check}\nt: src/w.c tests/w_test.c\n\t$(CC) -o $@ $^\n.PHONY: test\n"
+        );
+        let project = project(
+            "cpp-mutant-said",
+            &[
+                ("Makefile", &makefile),
+                ("src/w.c", "int two(int n) { return n == 2; }\n"),
+                (
+                    "tests/w_test.c",
+                    "#include <stdio.h>\nint two(int);\nint main(void) { puts(two(2) ? \"two\" : \"more\"); return 0; }\n",
+                ),
+            ],
+        );
+        let ran = project.supercov(&["mutants", "--", "make", "test"]);
+        let said = verdicts(&project);
+        let expected = ["src/w.c:1 n == 2 -> n != 2: killed"];
+        assert_eq!(said, expected, "{check}: {} {}", ran.stdout(), ran.stderr());
+    }
 }
 
 /// What Automake runs is a test each: a script by what it returns, whatever

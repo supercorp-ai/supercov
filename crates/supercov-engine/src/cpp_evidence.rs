@@ -19,6 +19,7 @@ use supercov_contracts::{
 use crate::coverage_report::{CoverageModelDeclaration, RawTestResult};
 use crate::cpp_manifest::Measured;
 use crate::cpp_msvc::{command_line, letters};
+use crate::cpp_streams::Pipes;
 use crate::fault_fs as fs;
 use crate::owned_evidence::{
     ARM_TAKEN, OwnedEvidence, OwnedTestEvidence, OwnedTestOutcome, PackedVector, ended,
@@ -211,7 +212,7 @@ fn legible(text: &[u8]) -> String {
 }
 
 /// What a process recorded: `memory` is what it wrote since its last record.
-fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
+fn process(pid: u64, log: &[u8], memory: &[u8], pipes: &Pipes) -> Process {
     let mut process = Process {
         pid,
         ..Process::default()
@@ -282,7 +283,7 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
             9 => {
                 let told = String::from_utf8_lossy(record.name);
                 let of_the_command = told.len() < 2 || told[1..].starts_with("/dev/");
-                process.redirected |= !of_the_command && !crate::cpp_streams::is_ours(&told);
+                process.redirected |= !of_the_command && !pipes.is_ours(&told);
             }
             10 => process.directory = PathBuf::from(letters(record.name)),
             13 => {
@@ -328,7 +329,7 @@ fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
 }
 
 /// Reads what the processes of a run wrote in `directory`.
-pub(crate) fn read_processes(directory: &Path) -> Result<Vec<Process>, String> {
+pub(crate) fn read_processes(directory: &Path, pipes: &Pipes) -> Result<Vec<Process>, String> {
     let unreadable = |error: std::io::Error| format!("{}: {error}", directory.display());
     // fault-site: cpp-evidence.read-dir
     let entries = fs::read_dir(directory)
@@ -344,7 +345,12 @@ pub(crate) fn read_processes(directory: &Path) -> Result<Vec<Process>, String> {
         let log = fs::read(path)?;
         // fault-site: cpp-evidence.read-memory
         let memory = fs::read(path.with_extension("m"))?;
-        Ok(process(pid.parse().unwrap_or_default(), &log, &memory))
+        Ok(process(
+            pid.parse().unwrap_or_default(),
+            &log,
+            &memory,
+            pipes,
+        ))
     });
     let read = read.into_iter().collect::<std::io::Result<Vec<_>>>();
     let mut processes = read.map_err(unreadable)?;
@@ -1087,6 +1093,10 @@ pub(crate) fn name_kinds(results: &mut [RawTestResult]) {
 mod tests {
     use super::*;
 
+    fn process(pid: u64, log: &[u8], memory: &[u8]) -> Process {
+        super::process(pid, log, memory, &Pipes::default())
+    }
+
     #[test]
     fn what_is_reached_twice_or_out_of_order_is_kept_once_in_order() {
         let mut reached = Reached::default();
@@ -1633,12 +1643,22 @@ mod tests {
     #[test]
     fn a_program_that_writes_where_the_command_does_judges_itself() {
         let (reader, _writer) = std::io::pipe().unwrap();
-        crate::cpp_streams::given(&reader);
+        let mut pipes = Pipes::default();
+        pipes.given(&reader);
         let own = format!("1{}", crate::cpp_streams::names(&reader)[0]);
+        let mut terminal = started(1, 1, &["/w/all"]);
+        terminal.extend(record(9, 0, 1, "1/dev/tty", &[]));
+        assert!(!process(1, &terminal, &[]).redirected);
         for (told, redirected) in [(own.as_str(), false), ("1|other", true)] {
             let mut log = started(1, 1, &["/w/all"]);
             log.extend(record(9, 0, 1, told, &[]));
-            assert_eq!(process(1, &log, &[]).redirected, redirected, "{told}");
+            assert_eq!(
+                super::process(1, &log, &[], &pipes).redirected,
+                redirected,
+                "{told}"
+            );
+            // Another command can give the same name to a script's own pipe.
+            assert!(process(1, &log, &[]).redirected);
         }
     }
 

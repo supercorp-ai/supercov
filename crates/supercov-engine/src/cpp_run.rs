@@ -32,9 +32,11 @@ use crate::lifecycle::{
     recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
 };
 use crate::mutant_list::{CandidateMutant, MutantsFile};
-use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan};
+use crate::orchestration::{
+    ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan_with_supervisor,
+};
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
-use crate::process_supervision::{CommandSpec, SupervisionOptions};
+use crate::process_supervision::{CommandSpec, ProcessSupervisor, SupervisionOptions};
 use crate::project_discovery::expanded_command;
 use crate::run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings};
 use crate::source_discovery::{
@@ -120,29 +122,40 @@ pub(crate) fn state_of(root: &Path, workspace: &Path) -> State {
     State(beside.join(format!(".{name}.cpp")))
 }
 
-/// Every file below `at`, and every link to a file below `root`, by its path
-/// from `root`, but for directories a build does not write in.
-fn files_below(root: &Path, at: &Path, found: &mut Vec<PathBuf>) {
-    // fault-site: cpp-run.files-below
-    for entry in fs::read_dir(at).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        match entry.file_type() {
-            Ok(kind)
-                if kind.is_dir()
-                    && !matches!(name.as_ref(), ".git" | ".supercov" | "node_modules") =>
-            {
-                files_below(root, &path, found);
+/// Files and links to files in the tree. A build directory that is moved
+/// or discarded as a whole needs no inspection of its individual files.
+fn files_below(root: &Path, skipped: &BTreeSet<&Path>) -> Vec<PathBuf> {
+    fn walk(root: &Path, at: &Path, skipped: &BTreeSet<&Path>, found: &mut Vec<PathBuf>) {
+        // fault-site: cpp-run.files-below
+        for entry in fs::read_dir(at).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .expect("a directory entry is below its root");
+            if skipped.contains(relative) {
+                continue;
             }
-            // Libtool links to the libraries it makes. An environment of
-            // Python's, for one, links to what is of the system.
-            Ok(kind) if kind.is_file() || kind.is_symlink() && links_within(root, &path) => {
-                found.extend(path.strip_prefix(root).ok().map(Path::to_owned));
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            match entry.file_type() {
+                Ok(kind)
+                    if kind.is_dir()
+                        && !matches!(name.as_ref(), ".git" | ".supercov" | "node_modules") =>
+                {
+                    walk(root, &path, skipped, found);
+                }
+                // Libtool links to the libraries it makes. An environment of
+                // Python's, for one, links to what is of the system.
+                Ok(kind) if kind.is_file() || kind.is_symlink() && links_within(root, &path) => {
+                    found.push(relative.to_owned());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
+    let mut found = Vec::new();
+    walk(root, root, skipped, &mut found);
+    found
 }
 
 fn links_within(root: &Path, link: &Path) -> bool {
@@ -154,9 +167,12 @@ fn links_within(root: &Path, link: &Path) -> bool {
 /// The files of the project that it was built into: in the copy they would
 /// look up to date, and have no probes in them. One that somebody committed
 /// is a part of the project.
-fn built_files(root: &Path, committed: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut files = Vec::new();
-    files_below(root, root, &mut files);
+fn built_files(
+    root: &Path,
+    committed: &BTreeSet<String>,
+    shared: &BTreeSet<&Path>,
+) -> BTreeSet<String> {
+    let files = files_below(root, shared);
     let built = crate::threads::parallel_map(&files, |file| {
         let name = file.to_string_lossy().replace('\\', "/");
         (!committed.contains(&name) && is_built(&root.join(file))).then_some(name)
@@ -190,12 +206,9 @@ fn name_the_copy(root: &Path, workspace: &Path, committed: &BTreeSet<String>, ca
     let names = from.iter().filter(|name| !name.is_empty());
     let names = names.flat_map(|name| spellings(name, &to));
     let names = names.collect::<Vec<_>>();
-    let mut files = Vec::new();
-    files_below(workspace, workspace, &mut files);
-    files.retain(|file| {
-        !carried.iter().any(|carried| file.starts_with(carried))
-            && !committed.contains(&*file.to_string_lossy().replace('\\', "/"))
-    });
+    let moved = carried.iter().map(PathBuf::as_path).collect();
+    let mut files = files_below(workspace, &moved);
+    files.retain(|file| !committed.contains(&*file.to_string_lossy().replace('\\', "/")));
     crate::threads::parallel_map(&files, |file| {
         let path = workspace.join(file);
         // fault-site: cpp-run.name-the-copy
@@ -258,8 +271,7 @@ fn named(text: &str, names: &[(String, String)]) -> String {
 /// A header that is kept compiled is for the options it was compiled with, and
 /// those of a build with mutants are others.
 fn forget_compiled_headers(workspace: &Path) {
-    let mut files = Vec::new();
-    files_below(workspace, workspace, &mut files);
+    let files = files_below(workspace, &BTreeSet::new());
     for file in files {
         if file
             .extension()
@@ -269,13 +281,6 @@ fn forget_compiled_headers(workspace: &Path) {
             let _ = fs::remove_file(workspace.join(file));
         }
     }
-}
-
-/// The files of the last copy.
-fn made_in(previous: &Path) -> Vec<PathBuf> {
-    let mut made = Vec::new();
-    files_below(previous, previous, &mut made);
-    made
 }
 
 /// What of the last copy, which has the files `made`, a build goes on from:
@@ -298,11 +303,8 @@ fn carried(
         carried.clear();
     }
     let made = made.into_iter().filter(|file| {
-        !builds
-            .iter()
-            .any(|build| !build.is_empty() && file.starts_with(build))
-            && (built.contains(&file.to_string_lossy().replace('\\', "/"))
-                || fs::symlink_metadata(root.join(file)).is_err())
+        (built.contains(&file.to_string_lossy().replace('\\', "/"))
+            || fs::symlink_metadata(root.join(file)).is_err())
             && is_built(&previous.join(file))
     });
     carried.extend(made.collect::<Vec<_>>());
@@ -356,16 +358,25 @@ impl InCopy<'_> {
         let current = needed
             .iter()
             .all(|build| build.is_current(&state, root, &previous));
-        // The project's own builds are of sources without probes.
+        // A build directory in the project is left out of the copy. If the
+        // old copy also built there, it supplies the whole directory or none
+        // of it. Neither tree needs the list of built files inside it.
+        let configured = configured_in(&previous);
+        let old = configured.iter().map(Path::new).collect::<BTreeSet<_>>();
+        let shared = files
+            .builds
+            .iter()
+            .map(Path::new)
+            .filter(|path| old.contains(path))
+            .collect();
         let ((committed, mut left), made) = crate::threads::both(
             || {
                 let committed = committed(root);
-                let built = built_files(root, &committed);
+                let built = built_files(root, &committed, &shared);
                 (committed, built)
             },
-            || made_in(&previous),
+            || files_below(&previous, &old),
         );
-        let configured = configured_in(&previous);
         let mut reused = carried(root, &previous, made, &configured, current, &left);
         // The copy a link is in is replaced: it is made again, not moved.
         let links = reused
@@ -516,7 +527,11 @@ impl InCopy<'_> {
         // the build and tests, including when a mutation run builds a copy.
         crate::lifecycle::sweep_replaced_beside_tests(root);
         let started = SystemTime::now();
-        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
+        let supervisor = ProcessSupervisor::new().map_err(said)?.recording_pipes();
+        let execution =
+            execute_plan_with_supervisor(&supervisor, &plan, options, diagnostics, |_, _| Ok(()))
+                .map_err(said)?;
+        let pipes = supervisor.into_pipes();
         let phases = execution.phases.iter();
         let prepared = phases.filter(|phase| phase.kind != PhaseKind::Test);
         let instrumented_build_ms = prepared.map(|phase| phase.duration_ms as f64).sum::<f64>();
@@ -533,7 +548,7 @@ impl InCopy<'_> {
                 .then(|| sync_outputs_of(kind, root, &workspace, &before, &rewritten))
         };
         // What the processes wrote is beside the copy, not in it.
-        let (outputs, processes) = crate::threads::both(sync, || read_processes(&evidence));
+        let (outputs, processes) = crate::threads::both(sync, || read_processes(&evidence, &pipes));
         if let Some(outputs) = outputs {
             for line in describe_command_outputs(&outputs.map_err(said)?) {
                 let _ = writeln!(diagnostics, "{line}");
@@ -942,8 +957,7 @@ mod tests {
             std::os::unix::fs::symlink(to, at.join(link)).unwrap();
         }
         let _socket = std::os::unix::net::UnixListener::bind(at.join("s"));
-        let mut found = Vec::new();
-        files_below(&at, &at, &mut found);
+        let mut found = files_below(&at, &BTreeSet::new());
         found.sort();
         assert_eq!(found, ["a.o", "b/c", "own"].map(PathBuf::from));
         assert!(!links_within(Path::new("/none/at/all"), &at.join("own")));
@@ -951,11 +965,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_whole_build_is_left_out_of_the_file_list() {
+        let root = directory(
+            "whole",
+            &[
+                "a/obj/files/q.o",
+                "a/obj2/r.o",
+                "obj/s.o",
+                "x.o",
+                ".git/config",
+                ".supercov/results",
+                "a/node_modules/lib.o",
+            ],
+        );
+        let skipped = [Path::new("a/obj"), Path::new("x.o"), Path::new("")].into();
+        let mut found = files_below(&root, &skipped);
+        found.sort();
+        assert_eq!(found, ["a/obj2/r.o", "obj/s.o"].map(PathBuf::from));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn headers_kept_compiled_are_forgotten() {
         let root = directory("kept", &["a.pch", "b/c.gch", "d.o", "e"]);
         forget_compiled_headers(&root);
-        let mut left = Vec::new();
-        files_below(&root, &root, &mut left);
+        let mut left = files_below(&root, &BTreeSet::new());
         left.sort();
         assert_eq!(left, ["d.o", "e"].map(PathBuf::from));
         std::fs::remove_dir_all(&root).unwrap();
@@ -1004,18 +1038,22 @@ mod tests {
 
     #[test]
     fn a_build_goes_on_from_what_is_its_own() {
-        let root = directory("carried", &["old/out/a.o", "old/a.o", "old/b.o", "b.o"]);
+        let root = directory(
+            "carried",
+            &["old/out/a.o", "old/a.o", "old/b.o", "b.o", "old/removed.c"],
+        );
         let program = std::env::current_exe().unwrap();
         for file in ["old/out/a.o", "old/a.o", "old/b.o"] {
             std::fs::copy(&program, root.join(file)).unwrap();
         }
         let builds = [String::new(), "out".to_owned()];
+        let skipped = builds.iter().map(Path::new).collect();
         let of = |current, built: &[&str]| {
             let built = built.iter().map(|file| (*file).to_owned()).collect();
             let mut carried = carried(
                 &root,
                 &root.join("old"),
-                made_in(&root.join("old")),
+                files_below(&root.join("old"), &skipped),
                 &builds,
                 current,
                 &built,
@@ -1028,7 +1066,7 @@ mod tests {
         let none = carried(
             &root,
             &root.join("none"),
-            made_in(&root.join("none")),
+            files_below(&root.join("none"), &skipped),
             &builds,
             true,
             &BTreeSet::new(),

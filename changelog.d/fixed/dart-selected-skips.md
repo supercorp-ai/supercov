@@ -1,0 +1,1 @@
+- In files where a test ran, `dart test` now counts skips after applying name and tag filters and selecting the shard. Tests with a shared title keep their numbers when filtered.

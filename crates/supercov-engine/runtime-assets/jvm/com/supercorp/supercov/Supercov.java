@@ -782,17 +782,19 @@ public final class Supercov {
     }
   }
 
-  private static void putPairs(Output out, long[] pairs) throws IOException {
-    putLong(out, pairs.length / 2);
-    for (long value : pairs) {
-      putLong(out, value);
-    }
+  /** A test already keeps these pairs in order, packed by delta. */
+  private static void putPairs(Output out, byte[] packed) throws IOException {
+    putLong(out, packed.length);
+    out.write(packed);
   }
 
   /** Writes the evidence transport the engine reads. */
   public static synchronized void write(String path) throws IOException {
     harvest();
     try (Output out = new Output(path)) {
+      // The header tells the reader that each test's two lists of pairs
+      // carry their packed byte lengths in place of their pair counts.
+      out.write("SCVJVP01".getBytes("US-ASCII"));
       putLong(out, global.length);
       for (int value : global) {
         putLong(out, value);
@@ -827,8 +829,8 @@ public final class Supercov {
           putLong(out, bytes.length);
           out.write(bytes);
         }
-        putPairs(out, unpacked(record.probes));
-        putPairs(out, unpacked(record.vectors));
+        putPairs(out, record.probes);
+        putPairs(out, record.vectors);
       }
       putLong(out, widths.length);
       for (int id = 0; id < widths.length; id++) {

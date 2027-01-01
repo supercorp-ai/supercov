@@ -3672,16 +3672,25 @@ impl<'a> CoverageIndex<'a> {
                 lines: Vec::new(),
             })
             .collect::<Vec<_>>();
-        let position = |record: &[u8]| -> Result<Option<usize>, CoverageIndexError> {
+        // A test usually has many consecutive observations. Once a test ID
+        // has been read and matched, the same string index names it again.
+        let mut last = None;
+        let mut position = |record: &[u8]| -> Result<Option<usize>, CoverageIndexError> {
             if CoverageViewId::try_from(record[0])? != view {
                 return Ok(None);
             }
-            let id = self.string(get_u32(record, 4))?;
-            positions
+            let key = get_u32(record, 4);
+            if let Some((previous, at)) = last
+                && previous == key
+            {
+                return Ok(Some(at));
+            }
+            let id = self.string(key)?;
+            let at = *positions
                 .get(&id)
-                .copied()
-                .map(Some)
-                .ok_or(CoverageIndexError::InvalidRecord("unknown test relation"))
+                .ok_or(CoverageIndexError::InvalidRecord("unknown test relation"))?;
+            last = Some((key, at));
+            Ok(Some(at))
         };
         let descriptor = self.section(SECTION_TEST_RETRIES);
         for index in 0..descriptor.count {

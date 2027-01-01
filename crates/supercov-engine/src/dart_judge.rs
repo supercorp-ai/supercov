@@ -148,6 +148,8 @@ struct Catch {
     outcome: Outcome,
     /// Whether how busy the machine was may have caused it.
     doubtful: bool,
+    /// The failure needed a process with the mutant on in child programs too.
+    children: bool,
     confirmed: bool,
 }
 
@@ -573,6 +575,7 @@ impl<'a> Judge<'a> {
             own: own.filter(|own| *own >= 0 && outcome.outcome == "failed"),
             outcome,
             doubtful,
+            children: false,
             confirmed: false,
         }))
     }
@@ -607,7 +610,10 @@ impl<'a> Judge<'a> {
         let caught = self.decide_beyond(case, &mut tally);
         case.tests += tally.tests;
         case.micros += tally.micros;
-        case.caught = caught?;
+        case.caught = caught?.map(|caught| Catch {
+            children: true,
+            ..caught
+        });
         Ok(())
     }
 
@@ -624,7 +630,12 @@ impl<'a> Judge<'a> {
             let mut starting = BTreeSet::new();
             let mut before = None;
             for number in &first.numbers {
-                self.run(&*runners, self.job(file, first, 0, &[*number]))?;
+                let outcome = self.run(&*runners, self.job(file, first, 0, &[*number]))?;
+                // A failed probe may never have reached the child program.
+                // Keep this test for a run with the mutant on in children.
+                if !outcome.passed() || !outcome.ran.iter().any(|row| row.0 == *number) {
+                    starting.insert(*number);
+                }
                 if note.exists() {
                     // What the one before left running may say so only now.
                     starting.extend(before.into_iter().chain([*number]));
@@ -837,7 +848,7 @@ impl<'a> Judge<'a> {
             let outcome = if strict {
                 self.count(|counts| counts.in_new_processes += 1);
                 self.always(Some(case), &data, TIMES, false)?
-            } else if self.own(case).is_some() {
+            } else if caught.children || self.own(case).is_some() {
                 self.always(Some(case), &data, 1, false)?
             } else {
                 Some(self.run(&*self.runners, data)?).filter(|outcome| !outcome.passed())
@@ -861,14 +872,22 @@ impl<'a> Judge<'a> {
         }
     }
 
+    fn failing_test(outcome: &Outcome) -> Option<i64> {
+        let ran = outcome.ran.iter().rev().find(|row| !row.2 && row.0 >= 0);
+        ran.map(|row| row.0)
+    }
+
     /// Notes that a catch held, with how it came out now.
     fn confirm(&self, case: &mut Case, mut caught: Catch, outcome: Outcome) {
         self.count(|counts| counts.confirmed += 1);
         if outcome.outcome == "failed" {
-            let ran = outcome.ran.iter().rev().find(|row| !row.2 && row.0 >= 0);
-            caught.own = ran.map(|row| row.0).or(caught.own);
-            caught.outcome = outcome;
+            caught.own = Self::failing_test(&outcome).or(caught.own);
+        } else {
+            // A timeout in the file does not confirm the failure of one
+            // of its tests. That test may have just passed on its own.
+            caught.own = None;
         }
+        caught.outcome = outcome;
         case.caught = Some(caught);
     }
 
@@ -876,9 +895,18 @@ impl<'a> Judge<'a> {
     /// hold.
     fn again(&self, case: &mut Case, mut caught: Catch, strict: bool) -> Result<(), Ended> {
         if let Some(outcome) = self.repeated(case, &caught, strict, (true, true))? {
-            // No answer until the time limit has to happen in a new process
-            // too.
-            caught.confirmed = strict || outcome.outcome != "late";
+            // Lateness needs a new process. A failure seen for the first
+            // time on a retry needs its own confirmation too.
+            caught.confirmed = strict
+                || match outcome.outcome.as_str() {
+                    "late" => false,
+                    "failed" => {
+                        caught.outcome.outcome == "failed"
+                            && Self::failing_test(&outcome)
+                                .is_none_or(|test| caught.own == Some(test))
+                    }
+                    _ => true,
+                };
             self.confirm(case, caught, outcome);
             return Ok(());
         }
@@ -1846,6 +1874,55 @@ mod tests {
         assert_eq!(said.counts.in_new_processes, 1);
     }
 
+    /// A timeout and a test failure in either order are both detections,
+    /// but a test that failed only once cannot be named as the killer.
+    #[test]
+    fn a_timeout_does_not_confirm_a_failing_test() {
+        for failure in [0, 1] {
+            let said = judged(world(move |ask| {
+                if ask.first {
+                    return began(vec![waiting(0, true, true), row(1, true), row(2, true)]);
+                }
+                ask.is(1, &[0]).then(|| {
+                    Ok(if ask.time == failure {
+                        failed(0)
+                    } else {
+                        outcome("stuck", Vec::new())
+                    })
+                })
+            }));
+            assert_eq!(
+                said.verdicts,
+                ["1 timeout: test/a_test.dart: its tests wait for what no longer happens"]
+            );
+            assert_eq!(said.counts.confirmed, failure + 1);
+        }
+    }
+
+    /// On retry the first test passes and a different one fails. A
+    /// different failure still needs to hold before it gets the credit.
+    #[test]
+    fn two_different_failures_do_not_confirm_each_other() {
+        for holds in [false, true] {
+            let said = judged(World {
+                mutants: vec![(1, vec![1, 0], Vec::new())],
+                ..world(move |ask| match (ask.mutant, ask.tests, ask.time) {
+                    (1, [0, 1], 0) => Some(Ok(failed_as(slow(0)))),
+                    (1, [0, 1], 1) => Some(Ok(failed(1))),
+                    (1, [1], _) if holds => Some(Ok(failed(1))),
+                    _ => None,
+                })
+            });
+            let expected = if holds {
+                "1 killed by a/y: no"
+            } else {
+                "1 survived"
+            };
+            assert_eq!(said.verdicts, [expected]);
+            assert!(said.asked.contains(&"0/1/1".to_owned()));
+        }
+    }
+
     /// Silence that does not come again is no catch, whoever kept it.
     #[test]
     fn a_silence_that_does_not_come_again_is_taken_back() {
@@ -2108,6 +2185,38 @@ mod tests {
             })
         });
         assert_eq!(said.verdicts, ["1 error: gone"]);
+    }
+
+    #[test]
+    fn a_failed_isolate_check_does_not_rule_out_a_child_process() {
+        for incomplete in [failed(0), passed(&[]), passed(&[2])] {
+            let said = judged(World {
+                isolates: true,
+                ..world(move |ask| {
+                    if ask.note.is_some() && ask.tests == [0] {
+                        return Some(Ok(incomplete.clone()));
+                    }
+                    (ask.alone && ask.is(1, &[0])).then(|| Ok(failed(0)))
+                })
+            });
+            assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        }
+    }
+
+    #[test]
+    fn a_failure_in_a_child_process_keeps_the_mutant_on_for_confirmation() {
+        let said = judged(World {
+            isolates: true,
+            ..world(|ask| {
+                if let (Some(note), [0]) = (ask.note, ask.tests) {
+                    std::fs::write(note, "").unwrap();
+                }
+                (ask.alone && ask.is(1, &[0])).then(|| Ok(failed_as(slow(0))))
+            })
+        });
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (1, 0));
+        assert!(said.counts.unreliable.is_empty());
     }
 
     /// Code that ran in an isolate a test started has the mutant on only in a

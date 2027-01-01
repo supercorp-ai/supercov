@@ -95,8 +95,9 @@ A difference needs investigation. Compare the two samples from each build
 with one another too. Check which test, phase, hit or ordered decision vector
 changed. Randomized inputs and concurrent tests may require a separate replay
 with fixed inputs. Matching test totals alone cannot establish equal coverage.
-The workflow saves a quick export. For the individual line, decision and test
-queries, follow [the full comparison](../docs/performance.md#prove-a-speed-up-changes-nothing).
+The quick export checks saved attempts before normalizing their IDs. It
+includes the test index, even skipped tests and tests without hits. For
+individual line, decision and test queries, follow [the full comparison](../docs/performance.md#prove-a-speed-up-changes-nothing).
 
 ## Mutation testing
 

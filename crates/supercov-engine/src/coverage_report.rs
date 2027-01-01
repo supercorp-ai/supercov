@@ -4525,6 +4525,24 @@ fn build_view<'r>(
         let phases = phases_by_hit.into_relation(details);
         (tests.join().unwrap_or_else(crate::threads::rethrow), phases)
     });
+    // A frontend can decline a decision after observing some vectors.
+    // Keep the raw observations for deriving any measured branch outcomes,
+    // but no test or phase should refer to a decision the view leaves out.
+    let omitted = manifest
+        .unmeasured
+        .iter()
+        .map(String::as_str)
+        .filter(|id| decision_indexes.contains_key(*id))
+        .collect::<HashSet<_>>();
+    if !omitted.is_empty() {
+        for test in tests_by_id.values_mut() {
+            test.decisions
+                .retain(|slot, _| !omitted.contains(slot_ids[*slot].as_str()));
+        }
+        for phase in &mut phases {
+            phase.decisions.0.retain(|(id, _), _| !omitted.contains(id));
+        }
+    }
     // A frontend may decline one outcome of a branch (a block that can never
     // be entered, a rescue that can never be reached) or the whole branch;
     // a branch whose every outcome is declined is declined itself.
@@ -10766,6 +10784,41 @@ mod tests {
             ordered.insert(vector);
         }
         assert_eq!(ordered.values, vectors);
+    }
+
+    #[test]
+    fn a_declined_decision_leaves_the_test_and_phase_together() {
+        let mut manifest = manifest_of(
+            vec![
+                decision_meta("declined", "lib/nested.rb"),
+                decision_meta("kept", "lib/nested.rb"),
+            ],
+            Vec::new(),
+        );
+        manifest.unmeasured.push("declined".into());
+        let empty = create_coverage_view(&manifest, &[], "time").unwrap();
+        assert_eq!(empty.summary.unmeasured_obligations, Some(1));
+        assert_eq!(empty.decisions.len(), 1);
+        assert!(empty.tests.is_empty());
+        assert!(empty.phases.is_empty());
+
+        let mut test = phase_snapshot();
+        test.runtime[0].decisions = ["declined", "kept"]
+            .map(|id| DecisionSnapshot {
+                id: id.into(),
+                vectors: vec![McdcVector {
+                    values: vec![Some(true)],
+                    outcome: true,
+                }],
+            })
+            .into();
+        let view = create_coverage_view(&manifest, &[test], "time").unwrap();
+        assert_eq!(view.summary.unmeasured_obligations, Some(1));
+        assert_eq!(view.decisions.len(), 1);
+        assert_eq!(view.decisions[0].meta.id, "kept");
+        assert_eq!(view.tests[0].decisions.len(), 1);
+        assert_eq!(view.tests[0].decisions[0].id, "kept");
+        assert_eq!(view.phases[0].decisions, view.tests[0].decisions);
     }
 
     /// A test's decisions are named by their own ids, in id order, with the

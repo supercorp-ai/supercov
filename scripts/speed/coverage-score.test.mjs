@@ -48,7 +48,7 @@ test('runner totals include all processes and skipped tests', () => {
   assert.deepEqual(testCounts('rust-a', result + '\n' + result), [4, 0, 2, 0, 0]);
   assert.deepEqual(testCounts('python-a', '851 passed, 1 skipped in 1.23s'), [851, 1, 0]);
   assert.deepEqual(testCounts('ruby-a', '813 runs, 1957 assertions, 0 failures, 0 errors, 0 skips'), [813, 1957, 0, 0, 0]);
-  assert.deepEqual(testCounts('php-a', 'Tests: 1405, Assertions: 3073, Skipped: 5, Incomplete: 1.'), [1405, 3073, 5]);
+  assert.deepEqual(testCounts('php-a', 'Tests: 1405, Assertions: 3073, Skipped: 5, Incomplete: 1.'), [1405, 3073, 5, 1]);
   assert.deepEqual(testCounts('cpp-a', '100% tests passed, 0 tests failed out of 22'), [0, 22]);
   assert.deepEqual(testCounts('csharp-a', 'Failed: 0, Passed: 9, Skipped: 1, Total: 10'), [0, 9, 1, 10]);
   assert.deepEqual(testCounts('dart-a', '🎉 277 tests passed, 3 skipped.'), [277, 3]);
@@ -110,6 +110,11 @@ test('consistent timing logs can still conceal tests missing from every report',
     ['jvm-a', 'JUnit totals: 897 40 0 0', 857, 40],
     ['csharp-a', '  Skipped one [1 ms]\n  Skipped two [1 ms]\nFailed: 0, Passed: 9, Skipped: 1, Total: 10', 9, 2],
     ['python-a', '5 passed, 1 skipped, 2 xfailed in 1.2s', 5, 3],
+    ['ruby-a', '9 runs, 20 assertions, 0 failures, 0 errors, 2 skips', 7, 2],
+    ['ruby-money', '5 examples, 0 failures, 1 pending', 4, 1],
+    ['php-parser', 'OK (8 tests, 20 assertions)', 8, 0],
+    ['php-psr7', 'Tests: 10, Assertions: 24, Skipped: 2, Incomplete: 1.', 7, 3],
+    ['php-psr7-xdebug', 'Tests: 10, Assertions: 24, Incomplete: 1.', 9, 1],
     ['rust-a', 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out', 2, 1],
     ['js-a', ' Tests  42 passed | 5 skipped (47)', 42, 5],
     ['js-b', 'ℹ pass 20\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0', 20, 1],
@@ -119,6 +124,43 @@ test('consistent timing logs can still conceal tests missing from every report',
     assert.equal(ok.reason, undefined, project);
     const changed = check(project, log, outcomes(passed - 1, skipped + 1));
     assert.match(changed.reason, /runner reported/, project);
+  }
+});
+
+test('Ruby and PHP need a complete summary even when every command exits zero', () => {
+  for (const [project, log] of [
+    ['ruby-liquid', ''],
+    ['ruby-money', '7 examples, 0 failures\n7 examples, 0 failures'],
+    ['php-parser', 'OK (7 tests, 7 assertions)\nTests: 7, Assertions: 7.'],
+    ['ruby-money', '7 examples, 0 failures,'],
+    ['php-psr7', 'Tests: 7, Assertions: 7, Incomplete:'],
+  ]) {
+    assert.match(score(project, '', samples, logs(() => log)).reason, /summary/);
+  }
+});
+
+test('Ruby reports a failure even if its command returns success', () => {
+  for (const log of ['7 examples, 1 failure', '7 runs, 9 assertions, 0 failures, 1 error, 0 skips']) {
+    assert.match(score('ruby-a', '', samples, logs(() => log)).reason, /failures or errors/);
+  }
+});
+
+test('Rack compares the whole suite and each file but saves one outcome per test', () => {
+  const suite = '8 runs, 10 assertions, 0 failures, 0 errors, 1 skip';
+  const a = ['/bin/ruby -w test/spec_a.rb', '3 runs, 5 assertions, 0 failures, 0 errors, 1 skip'];
+  const b = ['/bin/ruby -w test/spec_b.rb', '5 runs, 5 assertions, 0 failures, 0 errors, 0 skips'];
+  const log = [suite, ...a, ...b].join('\n');
+  assert.deepEqual(testCounts('ruby-rack', log), [8, 10, 0, 0, 1]);
+  for (const project of ['ruby-rack', 'ruby-rack-lines']) {
+    const check = (changed, saved = outcomes(7, 1)) => score(project, '', samples, (id) =>
+      id.endsWith('-first-query') ? saved : id === 'second-0-native' ? changed : log);
+    assert.equal(check([suite, ...b, ...a].join('\n')).reason, undefined);
+    assert.match(check(log, outcomes(14, 2)).reason, /runner reported/);
+    for (const bad of [
+      suite, [suite, ...a].join('\n'), log.replace('spec_b', 'spec_a'),
+      log.replace('spec_b', 'spec_c'), log.replace('3 runs', '4 runs').replace('5 runs', '4 runs'),
+      log.replace('3 runs', '2 runs'), log.replace('10 assertions', '9 assertions'),
+    ]) assert.match(check(bad).reason, /Rack file summaries.*second round 0/);
   }
 });
 

@@ -1,0 +1,1 @@
+- Dart mutation testing keeps a mutation active in child programs and isolates when confirming a failure. An incomplete check for child processes no longer rules out testing the mutation there.

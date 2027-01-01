@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from report import check_commands, measured_command, check_baseline, check_edit, compare, measured_tests, read_stage, report
+from report import check_commands, measured_command, check_baseline, check_edit, compare, measured_tests, read_roster, read_stage, check_totals, report
 
 BASELINE = dict(testFiles=["test/request_test.dart"], failures=[], excludedTestFiles={})
 LOG = "[supercov] Dart coverage: 12 test(s) across 3 source file(s)\n"
@@ -76,6 +76,55 @@ class ReportTest(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 check_edit(clean, dict(edit, **changed), FILE)
 
+    def test_same_size_cannot_hide_a_changed_test_or_outcome(self):
+        stage = dict(mutant=[dict(REFERENCE, key="op1")], supercov=[CANDIDATE], tests=2)
+        clean = dict(stage, roster={"one": "passed", "two": "skipped"})
+        check_edit(clean, dict(stage, roster={"two": "skipped", "one": "passed"}), FILE)
+        for roster in [None, {"one": "passed", "three": "skipped"}, {"one": "skipped", "two": "passed"}]:
+            with self.subTest(roster=roster), self.assertRaisesRegex(ValueError, "names or outcomes"):
+                check_edit(clean, dict(stage, roster=roster), FILE)
+
+    def test_measured_roster_is_complete_and_belongs_to_this_run(self):
+        timing = dict(testRoster=1, testFiles=["test/a.dart"])
+        a = ["test/a.dart", "one", "passed"]
+        b = ["test/a.dart", "two", "skipped"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "tests.json")
+            self.assertIsNone(read_roster(path, {}, None, 2, []))
+            with self.assertRaisesRegex(ValueError, "missing"):
+                read_roster(path, timing, "run", 2, [])
+            for data in [dict(run="other", tests=[a, b]), dict(run="run", tests=[a]),
+                         dict(run="run", tests=[a, a]), dict(run="run", tests=[a, []]),
+                         dict(run="run", tests=[a, ["test/a.dart", "two", "failed"]]),
+                         dict(run="run", tests=[a, ["test/b.dart", "two", "skipped"]])]:
+                path.write_text(json.dumps(data))
+                with self.subTest(data=data), self.assertRaises(ValueError):
+                    read_roster(path, timing, "run", 2, [])
+            path.write_text(json.dumps(dict(run="run", tests=[a, b])))
+            with self.assertRaisesRegex(ValueError, "missing"):
+                read_roster(path, {}, "run", 2, [])
+
+    def test_only_a_passing_test_can_be_named_as_detecting_an_edit(self):
+        file = "test/a.dart"
+        timing = dict(testRoster=1, testFiles=[file])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "tests.json")
+            path.write_text(json.dumps(dict(run="run", tests=[
+                [file, "one", "passed"], [file, "two", "skipped"]])))
+
+            def read(status, name):
+                mutant = dict(CANDIDATE, strong=dict(status=status, killedBy=name))
+                return read_roster(path, timing, "run", 2, [mutant])
+
+            expected = {"test/a.dart::one": "passed", "test/a.dart::two": "skipped"}
+            self.assertEqual(read("killed", "test/a.dart::one"), expected)
+            # A test file can fail to load before individual tests start.
+            self.assertEqual(read("killed", None), expected)
+            for status, name in [("killed", "test/a.dart::two"), ("killed", "test/b.dart::one"),
+                                 ("timeout", "test/a.dart::one"), ("survived", "test/a.dart::one")]:
+                with self.subTest(status=status, name=name), self.assertRaisesRegex(ValueError, "invalid detection"):
+                    read(status, name)
+
     def test_operator_inside_the_expression(self):
         for status, verdict in [("killed", "agree"), ("survived", "different"), ("invalid", "undecided")]:
             result = compare([dict(REFERENCE, status=status)], [CANDIDATE])
@@ -99,17 +148,28 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(result["mutantOnly"], refs)
             self.assertEqual(result["supercovOnly"], candidates)
 
+    def test_exported_verdicts_match_the_totals_even_when_some_were_reused(self):
+        check_totals("Supercov", dict(ran=1, killed=2, noCoverage=1), ["killed", "killed", "no-coverage"])
+        check_totals("mutant", dict(killedByGolden=1, invalid=1), ["killedByGolden", "invalid"])
+        for tool, summary, statuses in [
+                ("Supercov", dict(killed=1), ["timeout"]),
+                ("mutant", dict(noTests=1), ["noCoverage"]),
+                ("mutant", dict(killed=1, invalid=1), ["killed"]),
+                ("Supercov", dict(other=1), ["other"])]:
+            with self.subTest(tool=tool, summary=summary), self.assertRaisesRegex(ValueError, "summary"):
+                check_totals(tool, summary, statuses)
+
     def test_edit_uses_only_the_named_file_and_checks_the_strong_count(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
             times = [dict(stage="edit", tool=tool, file=FILE, seconds=2) for tool in ("supercov", "mutant")]
             (out / "edit-mutant").mkdir()
             (out / "edit-mutant" / "report.json").write_text(json.dumps(
-                dict(baseline=BASELINE, summary=dict(total=1), mutants=[REFERENCE])))
+                dict(baseline=BASELINE, summary=dict(total=1, killed=1), mutants=[dict(REFERENCE, key="op1")])))
             (out / "edit-supercov.log").write_text(LOG)
             (out / "edit-supercov.jsonl").write_text(json.dumps(CANDIDATE) + "\n" + json.dumps(dict(file="other", strong=None)))
             for count in (1, 2):
-                summary = dict(mutants=count, commandExitCode=1, error=0, notRun={})
+                summary = dict(mutants=count, commandExitCode=1, timeout=1, error=0, notRun={})
                 (out / "edit-supercov.stdout").write_text(json.dumps(dict(summary=summary)))
                 if count == 1:
                     line, _ = read_stage(out, "edit", times)
@@ -119,6 +179,30 @@ class ReportTest(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         read_stage(out, "edit", times)
+
+    def test_report_requires_the_roster_for_the_measured_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            times = [dict(stage="clean", tool="mutant", file=None, seconds=2),
+                     dict(stage="clean", tool="supercov", file=None, seconds=1,
+                          testRoster=1, testFiles=["test/request_test.dart"])]
+            (out / "clean-supercov.log").write_text(LOG.replace("12", "1"))
+            (out / "clean-supercov.stdout").write_text(json.dumps(dict(
+                run="original", summary=dict(mutants=1, timeout=1, error=0, notRun={}))))
+            (out / "clean-supercov.jsonl").write_text(json.dumps(CANDIDATE))
+            (out / "clean-mutant").mkdir()
+            (out / "clean-mutant/report.json").write_text(json.dumps(dict(
+                baseline=BASELINE, summary=dict(total=1, killed=1), mutants=[dict(REFERENCE, key="op1")])))
+            path = out / "clean-supercov-tests.json"
+            tests = [["test/request_test.dart", "works", "passed"]]
+            with self.assertRaisesRegex(ValueError, "missing"):
+                read_stage(out, "clean", times)
+            path.write_text(json.dumps(dict(run="another", tests=tests)))
+            with self.assertRaisesRegex(ValueError, "another run"):
+                read_stage(out, "clean", times)
+            path.write_text(json.dumps(dict(run="original", tests=tests)))
+            _, stage = read_stage(out, "clean", times)
+            self.assertEqual(stage["roster"], {"test/request_test.dart::works": "passed"})
 
     def test_matching_verdicts_cannot_hide_a_dropped_baseline_file(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -135,7 +219,13 @@ class ReportTest(unittest.TestCase):
                 read_stage(out, "clean", times)
             for status in ("pending", "skipped"):
                 path.write_text(json.dumps(dict(baseline=BASELINE, summary=dict(total=1),
-                                                mutants=[dict(REFERENCE, status=status)])))
+                                                mutants=[dict(REFERENCE, key="op1", status=status)])))
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    read_stage(out, "clean", times)
+
+            for mutants in [[REFERENCE], [dict(REFERENCE, key="op1")] * 2]:
+                path.write_text(json.dumps(dict(baseline=BASELINE, summary=dict(total=len(mutants)),
+                                                mutants=mutants)))
                 with self.assertRaisesRegex(ValueError, "incomplete"):
                     read_stage(out, "clean", times)
 

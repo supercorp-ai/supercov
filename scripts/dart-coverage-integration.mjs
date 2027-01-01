@@ -339,8 +339,14 @@ int ignored() => 9;
 import 'package:test/test.dart';
 
 void main() {
-  test('shared', () => expect(first(), 5));
-  test('shared', () => expect(ignored(), 9), skip: true);
+  test('shared', () {
+    // When the assertion fails, the callback never runs. Keep the
+    // assertion and its test name even if the isolate exits first.
+    final complete = expectAsync0(() {});
+    expect(first(), 5);
+    complete();
+  });
+  test('shared', () => expect(ignored(), 9), skip: true, tags: ['optional']);
   test('shared', () => expect(second(), 6), tags: ['middle']);
   test('shared', () => expect(third(), 7));
   test('shared [2]', () => expect(bracket(), 8));
@@ -359,6 +365,27 @@ void main() {
   measured(project, [...sameTitle, '--tags', 'middle']);
   assert.deepEqual(outcomes(project), { passed: 1, failed: 0, skipped: 0 });
   assert.deepEqual(testsOf(project, 'lib/values.dart:2'), [expected[1]]);
+  // Select on the declared name, including its literal brackets. Titles in
+  // the report keep the same numbers even when the selection omits a test.
+  measured(project, [...sameTitle, '-n', '^shared$', '--plain-name=har']);
+  assert.deepEqual(outcomes(project), { passed: 3, failed: 0, skipped: 1 });
+  assert.deepEqual(query(project, ['test', '', '--limit', '0']).tests
+    .filter((test) => test.outcome === 'skipped').map((test) => test.name), ['shared [3]']);
+  measured(project, [...sameTitle, '--exclude-tags=optional']);
+  assert.deepEqual(outcomes(project), { passed: 4, failed: 0, skipped: 0 });
+  measured(project, [...sameTitle, '-t', 'middle || optional']);
+  assert.deepEqual(outcomes(project), { passed: 1, failed: 0, skipped: 1 });
+  assert.deepEqual(testsOf(project, 'lib/values.dart:2'), [expected[1]]);
+  measured(project, ['dart', 'test', 'suites/repeated_test.dart?full-name=shared%20%5B2%5D']);
+  assert.deepEqual(outcomes(project), { passed: 1, failed: 0, skipped: 0 });
+  assert.deepEqual(testsOf(project, 'lib/values.dart:4'), ['shared [2]']);
+  measured(project, [...sameTitle, '-n', '^shared$', '--total-shards=2', '--shard-index=0']);
+  assert.deepEqual(outcomes(project), { passed: 1, failed: 0, skipped: 1 });
+  measured(project, [...sameTitle, '--total-shards=2', '--shard-index=1']);
+  assert.deepEqual(outcomes(project), { passed: 2, failed: 0, skipped: 0 });
+  measured(project, [...sameTitle, '--run-skipped', '-Nshared']);
+  assert.deepEqual(outcomes(project), { passed: 5, failed: 0, skipped: 0 });
+  assert.deepEqual(testsOf(project, 'lib/values.dart:5'), ['shared [3]']);
   rmSync(repeated);
   rmSync(values);
 
