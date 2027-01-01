@@ -2409,16 +2409,7 @@ pub(crate) fn with_import(source: &str, import: &str) -> Result<String, String> 
     Ok(format!("{before}{import}{after}"))
 }
 
-/// `source` with `import`, and a `main` that runs `call` first, which is true
-/// and has `never` for the other side of a condition: `None` for a file
-/// without a `main` of its own.
-pub(crate) fn with_call_in_main(
-    source: &str,
-    import: &str,
-    call: &str,
-    never: &str,
-) -> Result<Option<String>, String> {
-    let tree = parse(source)?;
+fn main_body<'t>(source: &str, tree: &'t Tree) -> Option<(usize, Node<'t>)> {
     let top = children(tree.root_node());
     let main = top.iter().find(|node| {
         node.kind() == "function_declaration"
@@ -2429,7 +2420,39 @@ pub(crate) fn with_call_in_main(
     let body = main
         .and_then(|main| field(*main, "body"))
         .and_then(|body| children(body).first().copied());
-    let (Some(place), Some(body)) = (import_place(&top), body) else {
+    Some((import_place(&top)?, body?))
+}
+
+/// A test file needs just two insertion points. Try an empty body at the
+/// first likely opening brace. Use the prefix only if the parser confirms
+/// that the brace opens a top-level main. Dart still compiles the entire
+/// unchanged body. This shortcut never applies to code we measure.
+fn main_header(source: &str) -> Option<Tree> {
+    let name = source.find("main(")?;
+    let open = name + source[name..].find('{')?;
+    if open > source.len() / 2 || !source.trim_end().ends_with('}') {
+        return None;
+    }
+    let head = format!("{}}}", &source[..=open]);
+    let tree = parse(&head).ok()?;
+    let (_, body) = main_body(&head, &tree)?;
+    (body.kind() == "block" && body.start_byte() == open).then_some(tree)
+}
+
+/// `source` with `import`, and a `main` that runs `call` first, which is true
+/// and has `never` for the other side of a condition: `None` for a file
+/// without a `main` of its own.
+pub(crate) fn with_call_in_main(
+    source: &str,
+    import: &str,
+    call: &str,
+    never: &str,
+) -> Result<Option<String>, String> {
+    let tree = match main_header(source) {
+        Some(tree) => tree,
+        None => parse(source)?,
+    };
+    let Some((place, body)) = main_body(source, &tree) else {
         return Ok(None);
     };
     let (start, end) = range(body);
@@ -4121,6 +4144,47 @@ var _$3_1='',_$3_2='',_$3_7='';
             assert_eq!(called(source), None, "{source}");
         }
         assert!(with_call_in_main("main() {", "I;", "C", "N").is_err());
+    }
+
+    #[test]
+    fn only_a_proven_top_level_main_can_use_an_empty_body() {
+        let run = |source: &str| with_call_in_main(source, "I;", "C", "N").unwrap();
+        let body = " print('雪'); ".repeat(20);
+        for signature in ["void main()", "Future<void> main(List<String> args) async"] {
+            let source = format!("library t; {signature} {{{body}}}\n");
+            let expected = format!("library t;I; {signature} {{C;{body}}}\n");
+            assert!(main_header(&source).is_some());
+            assert_eq!(run(&source), Some(expected));
+        }
+        for earlier in [
+            "const s = 'main() {';",
+            "class T { void main() {} }",
+            "/* main() { */",
+            "void domain() {}",
+        ] {
+            let source = format!("import 'a.dart'; {earlier} main() {{{body}}}");
+            assert!(main_header(&source).is_none());
+            let expected = format!("I;import 'a.dart'; {earlier} main() {{C;{body}}}");
+            assert_eq!(run(&source), Some(expected));
+        }
+        let source = format!("void main () {{}} void domain() {{{body}}}");
+        assert!(main_header(&source).is_none());
+        assert_eq!(
+            run(&source),
+            Some(format!("I;void main () {{C;}} void domain() {{{body}}}"))
+        );
+        let source = format!("void main() {{{body}}} final field = 1;");
+        assert!(main_header(&source).is_none());
+        assert_eq!(
+            run(&source),
+            Some(format!("I;void main() {{C;{body}}} final field = 1;"))
+        );
+        let source = format!("void main() => f(); void f() {{{body}}}");
+        assert!(main_header(&source).is_none());
+        assert_eq!(
+            run(&source),
+            Some(format!("I;void main() => (C?(f()):N); void f() {{{body}}}"))
+        );
     }
 
     /// Generated code holds chains as long as this, and the stack of a thread
