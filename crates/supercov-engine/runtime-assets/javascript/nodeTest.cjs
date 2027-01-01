@@ -8,10 +8,10 @@ const native = require("node:test");
 const { pathToFileURL } = require("node:url");
 const vm = require("node:vm");
 const { beginBufferedServerEvidence, coverageCarrier, flushBufferedServerEvidence, followNodeTests, takeNodeAssertionPhases, withCoverageCarrier, withStackRoom, } = require("./runtime.mjs");
-const { inTheCheckout, registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
+const { followLocalRequests, inTheCheckout, registeredAs, registrationLocation, runnerExecutionScope, stackAsWritten, writeRunnerEvidence, } = require("./runnerEvidence.cjs");
 const { strongJob } = require("./strongJob.cjs");
 
-followNodeTests();
+followNodeTests(followLocalRequests);
 
 // Milliseconds, by a clock taken before a test can replace it. Reading the
 // global `performance` would load all of `node:perf_hooks` in every process.
@@ -478,12 +478,16 @@ function restoringHook(original, hookName, ofContext = false) {
         if (hookName === "afterEach")
             afterEachTest = true;
         const { test: location } = registrationLocation(supercovNodeTestHook, around?.only);
-        let invocation = 0;
         const execute = (receiver, context, done) => {
             writeFinished();
             const identity = { runner: "node:test", role: "setup", name: `[${hookName}] ${callback.name || "anonymous"}`,
-                ...location, registrationOrdinal: invocation++ };
-            const owner = scope ?? runnerExecutionScope(identity);
+                ...location };
+            // A loop can register two hooks at one place, and each can run
+            // more than once. Count invocations across all matching hooks.
+            const known = scope ? undefined : registeredAs(identity);
+            if (known)
+                identity.registrationOrdinal = known.count++;
+            const owner = scope ?? runnerExecutionScope(identity, known);
             const evidenceDirectory = process.env["SUPERCOV_EVIDENCE_DIR"];
             if (!scope) beginBufferedServerEvidence(owner);
             let emitted = false;

@@ -12,6 +12,7 @@ import {
   encodeCoverageScope,
 } from "../../runtime/javascript/transport.cjs";
 import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.cjs";
+import { measuredFiles } from "../../runtime/javascript/processStart.cjs";
 import { registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
 import {
   discoverWorkspaceMapping,
@@ -67,6 +68,49 @@ test("a test is in the file that led to it, past a library, a helper and the mod
     Error.stackTraceLimit = limit;
     if (context === undefined) delete process.env.NODE_TEST_CONTEXT;
     else process.env.NODE_TEST_CONTEXT = context;
+  }
+});
+
+test("a mapped callback keeps its worker file without guessing a line", () => {
+  const format = Error.prepareStackTrace;
+  const entry = process.argv[1];
+  const root = resolve("sample");
+  const copy = resolve(root, "copy");
+  const file = resolve(copy, "test", "one.js");
+  const saved = new Map(["SUPERCOV_PROJECT_ROOT", "SUPERCOV_SOURCE_PROJECT_ROOT", "NODE_TEST_CONTEXT"]
+    .map(key => [key, process.env[key]]));
+  const sources = measuredFiles();
+  const name = "lib/callback.js";
+  const present = sources.has(name);
+  const at = (...frames) => {
+    Error.prepareStackTrace = () => ["Error", ...frames.map(frame => `    at ${frame}`)].join("\n");
+    return registrationLocation();
+  };
+  try {
+    process.env.NODE_TEST_CONTEXT = "child-v8";
+    process.env.SUPERCOV_PROJECT_ROOT = copy;
+    process.env.SUPERCOV_SOURCE_PROJECT_ROOT = root;
+    process.argv[1] = file;
+    const helper = `${resolve(copy, "test", "helper.js")}:3:2`;
+    const outer = resolve(root, name);
+    const callback = `${outer}:84:11`;
+    sources.delete(name);
+    assert.equal(at(helper, callback).test.file, outer);
+    sources.add(name);
+    assert.deepEqual(at(helper, callback).test, { file });
+    assert.deepEqual(at(helper, `${file}:2:7`, callback).test, { file, line: 2, column: 7 });
+    assert.equal(at(helper, callback, "Module._compile (node:internal/modules/cjs/loader:1:2)").test.file, outer);
+    process.env.NODE_TEST_CONTEXT = "";
+    assert.equal(at(helper, callback).test.file, outer);
+  } finally {
+    if (!present) sources.delete(name);
+    else sources.add(name);
+    process.argv[1] = entry;
+    Error.prepareStackTrace = format;
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -727,6 +771,47 @@ test("background records are written once per turn through one open shard", () =
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("node:test keeps the sender of concurrent local Undici requests without changing the headers", () => {
+  const runtime = pathToFileURL(resolve("runtime/javascript/runtime.mjs")).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import http from "node:http";
+    import assert from "node:assert/strict";
+    // Like a direct import from Undici, this bypasses the global wrapper.
+    const send = globalThis.fetch;
+    const runtime = await import(${JSON.stringify(runtime)});
+    const { followLocalRequests } = await import("./runtime/javascript/runnerEvidence.cjs");
+    runtime.followNodeTests(followLocalRequests);
+    const slot = runtime.strongSlot("src/a.js");
+    const inTest = (id, body) => runtime.withCoverageCarrier({
+      version: 1,
+      scope: { version: 1, runId: "run", workerId: "node:test-1",
+        testId: id, testKey: id, retry: 0, attemptId: id, mutant: "src/a.js#" + id },
+    }, body);
+    const reply = (req, res) => {
+      res.end(JSON.stringify([runtime.coverageCarrier().scope?.attemptId ?? null, slot.a,
+        Object.keys(req.headers).some(key => key.includes("supercov"))]));
+    };
+    const wrapped = runtime.withRequestPhase(reply);
+    const server = http.createServer((req, res) => (req.url === "/" ? reply : wrapped)(req, res));
+    await new Promise(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const url = "http://127.0.0.1:" + server.address().port;
+      const ask = (path, headers) => send(url + path, { headers }).then(r => r.json());
+      for (const path of ["/", "/wrapped", "/"]) {
+        const results = await Promise.all(["3", "5"].map(id => inTest(id, () => ask(path))));
+        assert.deepEqual(results, [["3", 3, false], ["5", 5, false]]);
+        assert.deepEqual(await ask(path), [null, 7, false]);
+        const headers = inTest("9", () => runtime.coverageContextHeaders());
+        assert.deepEqual(await inTest("2", () => ask(path, headers)), ["9", 9, true]);
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise(done => server.close(done));
+    }
+  `], { encoding: "utf8", timeout: 15000, env: { ...process.env, SUPERCOV_ACTIVE_MUTANT: "src/a.js#7" } });
+  assert.equal(child.status, 0, child.stderr);
 });
 
 test("a loopback request that loses its carrier is retained as background evidence", () => {
