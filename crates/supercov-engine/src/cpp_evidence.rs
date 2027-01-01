@@ -1646,6 +1646,9 @@ mod tests {
         let mut pipes = Pipes::default();
         pipes.given(&reader);
         let own = format!("1{}", crate::cpp_streams::names(&reader)[0]);
+        let mut terminal = started(1, 1, &["/w/all"]);
+        terminal.extend(record(9, 0, 1, "1/dev/tty", &[]));
+        assert!(!process(1, &terminal, &[]).redirected);
         for (told, redirected) in [(own.as_str(), false), ("1|other", true)] {
             let mut log = started(1, 1, &["/w/all"]);
             log.extend(record(9, 0, 1, told, &[]));

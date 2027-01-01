@@ -154,6 +154,10 @@ mod tests {
         ] {
             assert!(selectors(&command(&format!("{start} -t target"))).is_empty());
         }
+        // Leave unrelated flags, directories and missing values to the
+        // runner. None is a reason to drop or invent a test selector.
+        let args = command("dart test --reporter expanded test -j 1 -n match --tags");
+        assert_eq!(selectors(&args), [("name", "match")]);
     }
 
     #[test]

@@ -107,6 +107,9 @@ mod tests {
         pipes.given(&reader);
         assert!(pipes.is_ours(&told));
         assert!(!pipes.is_ours("1|"));
+        let input = names(&std::io::stdin());
+        let from = input.first().map_or("|", String::as_str);
+        assert!(pipes.is_ours(&format!("0{from}")));
         let own = [named];
         assert!(is_read_from(&own, &told.replacen('1', "0", 1)) && !is_read_from(&own, &told));
         assert!(is_read_from(&[], "0|") && !is_read_from(&own, "0|") && !is_read_from(&[], "0"));

@@ -3994,10 +3994,10 @@ wait"#.into(),
         use crate::cpp_streams::{Pipes, names};
 
         let root = scratch_directory("command-pipes");
-        let mut pipes = Pipes::default();
         let (before, _writer) = io::pipe().unwrap();
         let previous = format!("1{}", names(&before)[0]);
-        for shared in [true, false] {
+        for (shared, record) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut pipes = Pipes::default();
             pipes.given(&before);
             assert!(pipes.is_ours(&previous));
             let out = std::fs::File::create(root.join("out")).unwrap();
@@ -4019,13 +4019,18 @@ wait"#.into(),
                 ]
             };
             let console = ConsoleNames::default();
-            let relays = Relays::start(&mut child, targets, Some(&console), Some(&mut pipes));
+            let relays = Relays::start(
+                &mut child,
+                targets,
+                Some(&console),
+                record.then_some(&mut pipes),
+            );
             assert!(child.wait().unwrap().success());
             relays.finish();
             for stream in current {
-                assert!(pipes.is_ours(&format!("1{}", stream[0])));
+                assert_eq!(pipes.is_ours(&format!("1{}", stream[0])), record);
             }
-            assert!(!pipes.is_ours(&previous));
+            assert_ne!(pipes.is_ours(&previous), record);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

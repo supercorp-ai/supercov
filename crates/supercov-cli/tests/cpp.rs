@@ -606,6 +606,8 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
         // What is in the copy before the command runs, and after it.
         "fs.read_dir#workspace.walk-output-files.read-dir",
         "fs.read_dir#workspace.walk-output-files.read-dir@4",
+        #[cfg(unix)]
+        "signal-install",
         "spawn",
         "fs.read_dir#cpp-evidence.read-dir",
         "fs.read#cpp-evidence.read-log",

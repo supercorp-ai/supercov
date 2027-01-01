@@ -968,7 +968,15 @@ mod tests {
     fn only_a_whole_build_is_left_out_of_the_file_list() {
         let root = directory(
             "whole",
-            &["a/obj/files/q.o", "a/obj2/r.o", "obj/s.o", "x.o"],
+            &[
+                "a/obj/files/q.o",
+                "a/obj2/r.o",
+                "obj/s.o",
+                "x.o",
+                ".git/config",
+                ".supercov/results",
+                "a/node_modules/lib.o",
+            ],
         );
         let skipped = [Path::new("a/obj"), Path::new("x.o"), Path::new("")].into();
         let mut found = files_below(&root, &skipped);
@@ -1030,7 +1038,10 @@ mod tests {
 
     #[test]
     fn a_build_goes_on_from_what_is_its_own() {
-        let root = directory("carried", &["old/out/a.o", "old/a.o", "old/b.o", "b.o"]);
+        let root = directory(
+            "carried",
+            &["old/out/a.o", "old/a.o", "old/b.o", "b.o", "old/removed.c"],
+        );
         let program = std::env::current_exe().unwrap();
         for file in ["old/out/a.o", "old/a.o", "old/b.o"] {
             std::fs::copy(&program, root.join(file)).unwrap();
