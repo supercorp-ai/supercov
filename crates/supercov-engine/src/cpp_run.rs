@@ -32,9 +32,11 @@ use crate::lifecycle::{
     recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
 };
 use crate::mutant_list::{CandidateMutant, MutantsFile};
-use crate::orchestration::{ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan};
+use crate::orchestration::{
+    ExecutionPhase, ExecutionPlan, PhaseKind, execute_plan_with_supervisor,
+};
 use crate::owned_evidence::{OwnedRunInputs, build_frontend_run};
-use crate::process_supervision::{CommandSpec, SupervisionOptions};
+use crate::process_supervision::{CommandSpec, ProcessSupervisor, SupervisionOptions};
 use crate::project_discovery::expanded_command;
 use crate::run_store::{RawEvidenceMetadata, RunIntegrity, RunMetadata, RunTimings};
 use crate::source_discovery::{
@@ -525,7 +527,11 @@ impl InCopy<'_> {
         // the build and tests, including when a mutation run builds a copy.
         crate::lifecycle::sweep_replaced_beside_tests(root);
         let started = SystemTime::now();
-        let execution = execute_plan(&plan, options, diagnostics, |_, _| Ok(())).map_err(said)?;
+        let supervisor = ProcessSupervisor::new().map_err(said)?.recording_pipes();
+        let execution =
+            execute_plan_with_supervisor(&supervisor, &plan, options, diagnostics, |_, _| Ok(()))
+                .map_err(said)?;
+        let pipes = supervisor.into_pipes();
         let phases = execution.phases.iter();
         let prepared = phases.filter(|phase| phase.kind != PhaseKind::Test);
         let instrumented_build_ms = prepared.map(|phase| phase.duration_ms as f64).sum::<f64>();
@@ -542,7 +548,7 @@ impl InCopy<'_> {
                 .then(|| sync_outputs_of(kind, root, &workspace, &before, &rewritten))
         };
         // What the processes wrote is beside the copy, not in it.
-        let (outputs, processes) = crate::threads::both(sync, || read_processes(&evidence));
+        let (outputs, processes) = crate::threads::both(sync, || read_processes(&evidence, &pipes));
         if let Some(outputs) = outputs {
             for line in describe_command_outputs(&outputs.map_err(said)?) {
                 let _ = writeln!(diagnostics, "{line}");

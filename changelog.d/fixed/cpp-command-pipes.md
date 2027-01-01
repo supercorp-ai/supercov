@@ -1,0 +1,1 @@
+- When a script checks the output of a C or C++ program, Supercov keeps the script in charge of judging its mutants even if the system reuses a pipe from an earlier command.
