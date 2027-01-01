@@ -5434,6 +5434,10 @@ pub(crate) struct EventRef {
 pub(crate) struct AttemptEvents(FastMap<ExecutionScope, Vec<EventRef>>);
 
 impl AttemptEvents {
+    pub(crate) fn count(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+
     pub(crate) fn keep(&mut self, raw: &RawTestResult, events: Vec<EventRef>) {
         let key = raw.scope.as_ref().expect("owned attempt has a scope");
         assert!(
@@ -6046,10 +6050,15 @@ pub(crate) fn archive_tests_and_mutants(
                 visit,
             )
         })?;
-    // Each measured file's point ids: what its sources must give again for
-    // mutants listed from them to be the run's.
+    let points = mutation_sites(&normalized.manifest);
+    Ok((normalized.raw_results, listed, points, workers))
+}
+
+/// Each measured file's point ids, including the branch arms used to
+/// link mutants, whether listed during a run or later from its archive.
+pub(crate) fn mutation_sites(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> {
     let mut points = BTreeMap::<String, BTreeSet<String>>::new();
-    for point in &normalized.manifest.points {
+    for point in &manifest.points {
         points
             .entry(point.file.clone())
             .or_default()
@@ -6057,7 +6066,7 @@ pub(crate) fn archive_tests_and_mutants(
     }
     // A Rust mutant is also linked to the arm it deletes and the guard it
     // forces, where the run measured them.
-    for decision in &normalized.manifest.decisions {
+    for decision in &manifest.decisions {
         if decision.file.ends_with(".rs") {
             points
                 .entry(decision.file.clone())
@@ -6065,8 +6074,9 @@ pub(crate) fn archive_tests_and_mutants(
                 .insert(decision.id.clone());
         }
     }
-    for branch in &normalized.manifest.branches {
-        if branch.file.ends_with(".rs") {
+    for branch in &manifest.branches {
+        // C# uses the null arm to decide whether a ?? fallback ran.
+        if branch.file.ends_with(".rs") || branch.file.ends_with(".cs") {
             let ids = points.entry(branch.file.clone()).or_default();
             ids.extend(
                 branch
@@ -6076,7 +6086,7 @@ pub(crate) fn archive_tests_and_mutants(
             );
         }
     }
-    Ok((normalized.raw_results, listed, points, workers))
+    points
 }
 
 /// A run's tests, its mutants where it listed them, and each measured file's
@@ -10581,6 +10591,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_list_can_use_the_null_arm_that_was_measured() {
+        let manifest = serde_json::from_value(serde_json::json!({
+            "points": [], "decisions": [],
+            "branches": [{
+                "id": "b", "file": "Shop.cs", "line": 1, "column": 1,
+                "kind": "logical-value", "source": "x ?? 0",
+                "alternatives": [{"id": "b:null", "label": "null"}]
+            }]
+        }))
+        .unwrap();
+        assert!(mutation_sites(&manifest)["Shop.cs"].contains("b:null"));
+    }
+
     fn manifest_of(decisions: Vec<DecisionMeta>, branches: Vec<BranchMeta>) -> CoverageManifest {
         CoverageManifest {
             metrics: None,
@@ -10668,6 +10692,54 @@ mod tests {
             attempt_id: "a".into(),
         });
         test
+    }
+
+    #[test]
+    fn packing_counts_each_decision_id_once_for_all_its_vectors() {
+        let manifest = manifest_of(vec![decision_meta("ready", "src/app.js")], vec![]);
+        let mut test = phase_snapshot();
+        test.runtime[0].decisions.push(DecisionSnapshot {
+            id: "ready".into(),
+            vectors: [false, true]
+                .into_iter()
+                .map(|value| McdcVector {
+                    values: vec![Some(value)],
+                    outcome: value,
+                })
+                .collect(),
+        });
+        // A hit and a decision each name one id per result. The second
+        // vector does not repeat the id.
+        let tests = vec![test; 8];
+        assert_eq!(crate::result_ids::repeated(&manifest, &tests[..7], 0), None);
+        assert_eq!(
+            crate::result_ids::repeated(&manifest, &tests, 0),
+            Some(vec!["ready", "work"])
+        );
+    }
+
+    #[test]
+    fn compact_events_count_towards_packing_the_archive() {
+        let manifest = manifest_of(vec![], vec![]);
+        let test = scoped_attempt();
+        let mut events = AttemptEvents::default();
+        let ids = |events: &AttemptEvents| {
+            crate::result_ids::repeated(&manifest, std::slice::from_ref(&test), events.count())
+        };
+        // One hit alone is below the threshold. Seven events witnessing
+        // that hit bring the one id up to eight references.
+        assert_eq!(ids(&events), None);
+        let witnessed = (1..=7)
+            .map(|sequence| EventRef {
+                phase: 0,
+                sequence,
+                reference: 0,
+            })
+            .collect();
+        events.keep(&test, witnessed);
+        assert_eq!(ids(&events), Some(vec!["work"]));
+        events.take(&test);
+        assert_eq!(ids(&events), None);
     }
 
     // Only the native runner supplies this table. It must never silently

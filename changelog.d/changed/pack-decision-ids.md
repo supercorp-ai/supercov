@@ -1,0 +1,1 @@
+- Coverage reports can take less space on suites that record the same decisions in many tests.

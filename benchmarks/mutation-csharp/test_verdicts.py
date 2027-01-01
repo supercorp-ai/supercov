@@ -4,7 +4,8 @@ import unittest
 
 from export import read_edits
 from verdicts import (
-    COMMENT, compare, edited, replay, stryker_rows, test_counts as counts_of_tests, trx_cases, verdicts,
+    COMMENT, compare, edited, in_directory, replay, selected_results, stryker_rows, test_counts as counts_of_tests,
+    trx_cases, verdicts,
 )
 
 
@@ -15,6 +16,29 @@ OTHER = [(PLACE, "true", "false", "Killed", "Boolean")]
 
 
 class Verdicts(unittest.TestCase):
+    def test_select_whole_files_only_in_the_requested_directory(self):
+        rows = [
+            {"file": "src/Web/Z.cs", "id": "a", "strong": {"status": "no-coverage"}},
+            {"file": "src/Web/Z.cs", "id": "b", "strong": {"status": "timeout"}},
+            {"file": "src/Web/More/A.cs", "id": "c", "strong": {"status": "error"}},
+            {"file": "src/WebApi/Z.cs", "id": "d"},
+        ]
+        listed = b"\n".join(json.dumps(r).encode() for r in rows)
+        files, ids = in_directory(listed, "src/Web/")
+        self.assertEqual(files, ["src/Web/More/A.cs", "src/Web/Z.cs"])
+        self.assertEqual(ids, {"a", "b", "c"})
+        result = selected_results(listed, "src/Web/", ids)
+        self.assertEqual(verdicts(result), {"a": "no-coverage", "b": "timeout", "c": "error"})
+        with self.assertRaisesRegex(ValueError, "no mutants"):
+            in_directory(listed, "src/Missing/")
+        with self.assertRaisesRegex(ValueError, "duplicate mutant"):
+            in_directory(listed + b"\n" + listed, "src/Web/")
+        with self.assertRaisesRegex(ValueError, "missing result"):
+            selected_results(listed, "src/WebApi/", {"d"})
+        for other in (ids - {"c"}, ids | {"d"}):
+            with self.assertRaisesRegex(ValueError, "selection changed"):
+                selected_results(listed, "src/Web/", other)
+
     def test_only_repeat_differs(self):
         counts, pairs, ambiguous, conflicts = compare({ID: "killed"}, {ID: "survived"}, OTHER, EDITS)
         self.assertEqual([{"judgedByBoth": 1, "same": n, "inconclusive": []} for n in (1, 0)], counts)

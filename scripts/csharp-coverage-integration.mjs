@@ -369,6 +369,23 @@ try {
   assert.match(unpublished.stderr, /test fault at fs \(lifecycle\.publish-run-with-fault\.rename/u, `${unpublished.stdout}${unpublished.stderr}`);
   assert.doesNotMatch(unpublished.stderr, /panicked/u);
 
+  // Arguments to base and this run before the constructor body. The last
+  // argument is skipped when evaluating the first one throws.
+  const constructors = resolve(temporary, 'constructors');
+  cpSync(resolve(repository, 'tests/fixtures/csharp-constructors'), constructors, { recursive: true });
+  trackFixture(constructors);
+  const messages = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], constructors);
+  assert.equal(messages.status, 0, messages.stdout + messages.stderr);
+  const argumentsTested = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], constructors).trim().split('\n').map((line) => JSON.parse(line));
+  const strings = argumentsTested.filter(({ mutator }) => mutator === 'StringLiteral');
+  assert.deepEqual(strings.map(({ original, weak, strong }) => [original, weak.code, strong?.status]), [
+    [`$"Unknown key '{key}'. "`, 'statement-not-run', 'no-coverage'],
+    ['"Check the settings."', 'statement-not-run', 'no-coverage'],
+    ['$"Missing {key}."', 'reached', 'killed'],
+    ['"retry"', 'reached', 'killed'],
+    ['"never called"', 'statement-not-run', 'no-coverage'],
+  ]);
+
   // Each flag can install a listener. Neither edit alone can call it.
   const callbacks = resolve(temporary, 'callbacks');
   cpSync(resolve(repository, 'tests/fixtures/csharp-callbacks'), callbacks, { recursive: true });
@@ -377,6 +394,23 @@ try {
   assert.equal(together.status, 0, together.stdout + together.stderr);
   const flags = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], callbacks).trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(flags.map(({ strong }) => strong?.status), ['survived', 'survived'], JSON.stringify(flags));
+
+  // The statement ran even when ?? skipped the literal or a nested throw.
+  const coalescing = resolve(temporary, 'coalescing');
+  cpSync(resolve(repository, 'tests/fixtures/csharp-coalesce'), coalescing, { recursive: true });
+  trackFixture(coalescing);
+  const fallback = run(binary, ['mutants', '--', 'dotnet', 'test', 'tests/Checks/Checks.csproj'], coalescing);
+  assert.equal(fallback.status, 0, fallback.stdout + fallback.stderr);
+  const changes = passes(binary, ['runs', 'latest', 'mutants', '--format', 'jsonl'], coalescing).trim().split('\n').map((line) => JSON.parse(line));
+  const skipped = changes.filter(({ weak }) => weak.reach === 'not-reached');
+  assert.deepEqual(skipped.map(({ original }) => original).sort(), [
+    '"not selected"', '"unneeded"', '"unused"', 'name ?? "unused"',
+  ]);
+  assert.ok(skipped.every(({ weak, strong }) => weak.code === 'fallback-not-run' && strong?.status === 'no-coverage'));
+  assert.deepEqual(changes.filter(({ strong }) => strong?.status === 'killed').map(({ original }) => original).sort(), [
+    '"needed"', '"selected"', '"sometimes"', 'name ?? "unneeded"', 'value ?? "not selected"', 'value ?? "sometimes"',
+  ]);
+  assert.equal(changes.filter(({ strong }) => strong?.status === 'survived').length, 2);
 
   // The static field forces a new copy for the control run. A named EF Core
   // store must keep rows across contexts in one copy and lose them between copies.

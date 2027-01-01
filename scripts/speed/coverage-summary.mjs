@@ -112,15 +112,24 @@ export function report(rows) {
       lines.push(`| ${project} | ${pair.warm.plain.toFixed(3)} s | ${pair.warm.supercov.toFixed(3)} s | ${ratios.join(' | ')} |`);
     }
   }
-  lines.push('', '### Time above the repeat target', '',
-    'The last column shows how much time Supercov needs to save on each repeat to reach 1.05×. The project artifacts contain all rounds and the coverage answers.', '',
-    '| Case | Plain | Other tool | Supercov | Repeat | To save |',
-    '| --- | ---: | ---: | ---: | ---: | ---: |');
-  const excess = ({ warm }) => warm.supercov - target * warm.plain;
-  for (const row of valid.filter((row) => excess(row) > 0).sort((a, b) => excess(b) - excess(a))) {
-    const { plain, native, supercov } = row.warm;
-    const times = [plain, native, supercov].map((s) => `${s.toFixed(3)} s`).join(' | ');
-    lines.push(`| ${row.project} | ${times} | ${ratio(supercov / plain)} | ${(1000 * excess(row)).toFixed(1)} ms |`);
+  const gaps = valid.map((row) => {
+    const savings = kinds.map((kind) => {
+      const { plain, supercov } = row[kind];
+      return Math.max(0, supercov / plain - target) * plain * 1000;
+    });
+    return { row, savings, largest: Math.max(...savings) };
+  }).filter(({ largest }) => largest > 0).sort((a, b) => b.largest - a.largest);
+  if (gaps.length) {
+    lines.push('', `### Time above ${target}× plain test time`, '',
+      'Each row shows the time to save in each phase, starting with the largest gap. A dash means the phase meets the target. The last three columns show repeat medians and the ratio to plain tests.', '',
+      '| Case | First | Repeat | After an edit | Plain repeat | Other tool | Supercov repeat |',
+      '| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
+    for (const { row, savings } of gaps) {
+      const needed = savings.map((ms) => ms === 0 ? '—' : ms < 0.1 ? '<0.1 ms' : `${ms.toFixed(1)} ms`);
+      const { plain, native, supercov } = row.warm;
+      const times = [plain, native, supercov].map((s) => `${s.toFixed(3)} s`);
+      lines.push(`| ${row.project} | ${needed.join(' | ')} | ${times.join(' | ')} (${ratio(supercov / plain)}) |`);
+    }
   }
   return lines.join('\n') + '\n';
 }

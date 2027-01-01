@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareSamples } from './compare-samples.mjs';
 import { allPages } from './query-pages.mjs';
+import { allMutants } from './mutant-pages.mjs';
 import { failedCommands, goPackages, goResults, goSaved, goTopLevel, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
 
@@ -66,6 +67,23 @@ test('no speed from a failed, partial or duplicated comparison', () => {
   assert.equal(evaluate(samples, () => '').countsChecked, false);
 });
 
+test('a timed suite cannot lose its summary or change between rounds', () => {
+  assert.match(evaluate(samples, (id) => id === 'second-0-native' ? '' : swift(7)).reason, /counts.*second round 0/);
+  assert.match(evaluate(samples, (id) => id.startsWith('edited-1-') ? '' : swift(7)).reason, /counts.*edited round 1/);
+  assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 1/);
+  assert.match(evaluate(samples, (id) => swift(id.startsWith('warm-1-') ? 6 : 7)).reason, /counts.*warm round 1/);
+});
+
+test('each round keeps the same Go packages and Rust URL cases', () => {
+  const go = (read) => score('go-a', '', samples, logs(read));
+  const order = (id) => id.startsWith('warm-') ? 'ok b\nok a' : 'ok a\nok b';
+  assert.equal(go(order).reason, undefined);
+  assert.match(go((id) => id.startsWith('edited-') ? 'ok a' : order(id)).reason, /Go packages.*edited round 0/);
+  const rust = (id) => 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n' +
+    (id.startsWith('second-') ? '<b> ... ✅' : '<a> ... ✅');
+  assert.match(score('rust-url', '', samples, logs(rust)).reason, /web-platform tests.*second round 0/);
+});
+
 test('geometric mean of ratios, one median per runner, no rounding before the target check', () => {
   const a = evaluate(samples);
   assert.equal(a.warm.plain, 2);
@@ -98,6 +116,25 @@ test('each phase must meet the target in the same case', () => {
   assert.match(output, /Individual cases \| 1\/2 \| 1\/2 \| 2\/2 \| 0\/2/);
 });
 
+test('rank first, repeat and edit gaps even when the repeat already meets the target', () => {
+  const measured = evaluate(samples);
+  const phase = (supercov) => ({ plain: 1, native: 2, supercov });
+  const result = report([
+    measured,
+    { ...measured, project: 'edit', edited: phase(1.05001) },
+    { ...measured, project: 'first', cold: phase(1.3), warm: phase(1.05) },
+    { ...measured, project: 'several', warm: phase(1.15), edited: phase(1.55) },
+    { project: 'failed', reason: 'failed command' },
+  ]);
+  const rows = result.split('### Time above')[1].split('\n').filter((line) => line.startsWith('| ')).slice(2);
+  assert.deepEqual(rows, [
+    '| several | — | 100.0 ms | 500.0 ms | 1.000 s | 2.000 s | 1.150 s (1.150×) |',
+    '| first | 250.0 ms | — | — | 1.000 s | 2.000 s | 1.050 s (1.050×) |',
+    '| edit | — | — | <0.1 ms | 2.000 s | 2.000 s | 2.000 s (1.000×) |',
+  ]);
+  assert.doesNotMatch(report([measured]), /### Time above/u);
+});
+
 test('quiet runs use suite reports or a separate check of the Go tests', () => {
   const xml = '<testsuite name="X" tests="9" failures="0" errors="0" skipped="2">';
   assert.deepEqual(junitCounts([xml, xml]), [18, 4, 0, 0]);
@@ -119,6 +156,35 @@ test('a size limit can split saved Go outcomes across uneven pages', () => {
     page(offset, offset ? tests.slice(offset) : tests.slice(0, 1))).data.tests, tests);
   assert.throws(() => allPages('tests', (offset) => page(offset, offset ? tests.slice(0, 2) : tests.slice(0, 1))));
   assert.throws(() => allPages('tests', () => page(0, [])));
+});
+
+test('the quick export keeps every mutant and the summary of the paged listing', () => {
+  const rows = [{ id: 'a', status: 'survived' }, { id: 'b' }, { id: 'c' }];
+  const offsets = [];
+  const query = args => {
+    const offset = args.includes('--offset') ? Number(args.at(-1)) : 0;
+    offsets.push(offset);
+    return {
+      data: { summary: { total: 3 }, mutants: [rows[offset]] },
+      pagination: { offset, total: 3, returned: 1, hasMore: offset < 2, nextOffset: offset + 1 },
+    };
+  };
+  const paged = allMutants(query);
+  assert.deepEqual(offsets.splice(0), [0, 1, 2]);
+  assert.deepEqual(allMutants(query, () => rows), paged);
+  assert.deepEqual(offsets.splice(0), [0]);
+  assert.deepEqual(allMutants(query, () => undefined), paged);
+  assert.deepEqual(offsets, [0, 1, 2]);
+  assert.throws(() => allMutants(query, () => rows.slice(0, 2)));
+  assert.throws(() => allMutants(query, () => [rows[0], rows[1], rows[1]]));
+  assert.throws(() => allMutants(query, () => [{ id: 'a', status: 'killed' }, ...rows.slice(1)]));
+});
+
+test('one page of mutants needs no export', () => {
+  const page = { data: { mutants: [] }, pagination: { offset: 0, total: 0, returned: 0, hasMore: false } };
+  assert.deepEqual(allMutants(() => page, () => assert.fail('unexpected export')), { ...page, pagination: { ...page.pagination, limit: 0 } });
+  const failure = { failed: 'mutants', status: 1 };
+  assert.equal(allMutants(() => failure, () => assert.fail('unexpected export')), failure);
 });
 
 test('each saved Go test agrees with the full package, name and outcome from plain Go', () => {
@@ -288,6 +354,67 @@ test('one variable test cannot hide a repeatable change to another', (t) => {
   assert.equal(compareSamples(dir, false), 'different');
 });
 
+test('a changing test cannot hide a stable change in the manifest or a query', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const drop = (kind) => after && changed === kind;
+      const evidence = {
+        'manifest.json': [{ points: drop('point') ? [] : [{ id: 'one' }] }],
+        'tap.mcdc.jsonl': [{ testId: 'changing', hits: [name] }],
+      };
+      if (drop('manifest')) delete evidence['manifest.json'];
+      const mutants = { data: { mutants: [{ id: 'x', status: drop('verdict') ? 'survived' : 'killed' }] } };
+      const files = { data: { files: [{ file: 'a', covered: drop('line') ? 0 : 1 }] } };
+      const test = { changing: { hits: [name] } };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence, files, mutants, test }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const change of ['point', 'manifest', 'verdict', 'line']) assert.equal(check(change), 'different', change);
+});
+
+test('one variable mutant cannot hide another mutant changing or disappearing', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const rows = [{ id: 'random', lineTests: [name] }];
+      if (!after || changed !== 'lost') {
+        rows.push({ id: 'other', status: after && changed === 'verdict' ? 'survived' : 'killed' });
+      }
+      const mutants = { data: { mutants: rows } };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ mutants }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const change of ['lost', 'verdict']) assert.equal(check(change), 'different', change);
+});
+
+test('a variable test still needs the same duplicate count and comparison outcomes', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const outcomes = [name, 'eq'];
+      if (!after || changed !== 'comparison') outcomes.push('gt');
+      if (after) outcomes.reverse();
+      const runtime = [{ comparisons: [{ id: 'x', outcomes }] }];
+      const rows = [{ test: 'example', runtime, hits: [name] }];
+      if (!after || changed !== 'count') rows.push({ test: 'example', hits: [name] });
+      if (name.endsWith('-2')) rows.reverse();
+      const evidence = { 'results/00000000/mcdc.json': rows };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const change of ['count', 'comparison']) assert.equal(check(change), 'different', change);
+});
+
 test('a changing hit cannot hide a consistent loss in the same test', (t) => {
   const dir = samplesDirectory(t);
   const check = (changed) => {
@@ -356,6 +483,30 @@ test('a changing JavaScript worker cannot hide a stable change in a test or its 
   };
   assert.equal(write('none'), 'variable');
   for (const change of ['status', 'order', 'large']) assert.equal(write(change), 'different', change);
+});
+
+test('a changing journal still exposes a missing hit, vector, outcome or phase', (t) => {
+  const dir = samplesDirectory(t);
+  const write = (change) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const scope = { testId: 'tap:a', retry: 0, attemptId: name };
+      const altered = (kind) => name.startsWith('supercov') && change === kind;
+      const events = [
+        { type: 'values', scope },
+        { type: 'hit', id: name },
+        { type: 'decision', id: 'if', vector: { outcome: true, values: altered('vector') ? [false, true] : [true, false] } },
+        { type: 'logical', id: 'or', outcome: !altered('logical') },
+        { type: 'values', scope: { ...scope, phase: 'setup' } },
+        { type: 'values', scope: { ...scope, phase: 'call' } },
+      ];
+      if (!altered('hit')) events.splice(altered('phase') ? 5 : 6, 0, { type: 'hit', id: 'line' });
+      const evidence = { [`server/attempts/${name}.jsonl`]: events };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(write('none'), 'variable');
+  for (const change of ['hit', 'vector', 'logical', 'phase']) assert.equal(write(change), 'different', change);
 });
 
 test('rust-url includes each web-platform test and result outside the libtest totals', () => {

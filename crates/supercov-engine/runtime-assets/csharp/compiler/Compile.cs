@@ -341,6 +341,7 @@ sealed partial class Compile(string home, string copy, List<string> request)
                 json.WriteStartObject();
                 json.WriteString("kind", b.Kind);
                 Span(b.At);
+                if (b.Fallback is int start) json.WriteNumber("fallback", start);
                 List("arms", b.Arms, a => Row(first + a.Probe, a.Key, a.Label));
                 json.WriteEndObject();
             });

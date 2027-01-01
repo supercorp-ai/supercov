@@ -299,7 +299,7 @@ impl RustFrontendRun {
         // Where the tests name the same ids over and over, the archive holds
         // each once: ripgrep's thousand tests wrote theirs a million times.
         let results = &self.request.raw_results;
-        let ids = crate::result_ids::repeated(&self.request.manifest, results);
+        let ids = crate::result_ids::repeated(&self.request.manifest, results, events.count());
         let packer = ids
             .as_deref()
             .map(|ids| crate::result_ids::Packer::new(ids, results));
@@ -2573,8 +2573,7 @@ pub(crate) fn rust_runner_declaration(runner: &str) -> FrontendRunnerDeclaration
     }
 }
 
-/// Obligations in files the build never read, declined rather than counted.
-/// Returns the manifest to report against and the files it declined.
+/// Update the build's manifest in place and return the files it declined.
 ///
 /// A file of a crate that was built is behind a `#[cfg]` that was off, as the
 /// module of a feature may be: no test of this build could run it, so nothing
@@ -2583,16 +2582,21 @@ pub(crate) fn rust_runner_declaration(runner: &str) -> FrontendRunnerDeclaration
 /// what the report reads to take an obligation out of the covered/uncovered
 /// denominator without pretending it was never there.
 fn decline_uncompiled_sources(
-    project: &PreparedRustProject,
+    project: &mut PreparedRustProject,
     also_compiled: &BTreeSet<String>,
-) -> (CoverageManifest, BTreeSet<String>) {
-    let mut manifest = project.manifest.clone();
+) -> BTreeSet<String> {
+    // A cached build has already accounted for the files Cargo compiled.
+    // It has no crate roots to match against, so walking target cannot
+    // change its scope. Each run still settles its own cfg gates below.
+    if project.crate_roots.is_empty() {
+        return BTreeSet::new();
+    }
     let Some(compiled) = crate::rust_project::compiled_sources_for_build(
         &project.workspace_root,
         &project.target_directory,
         project.probes.depinfo_marker.as_deref(),
     ) else {
-        return (manifest, BTreeSet::new());
+        return BTreeSet::new();
     };
     let declined = project
         .source_files
@@ -2608,7 +2612,7 @@ fn decline_uncompiled_sources(
             .iter()
             .all(|root| !compiled.contains(root))
     {
-        return (manifest, BTreeSet::new());
+        return BTreeSet::new();
     }
     let left_out = project
         .probes
@@ -2618,6 +2622,7 @@ fn decline_uncompiled_sources(
         .flatten()
         .filter(|file| declined.contains(*file))
         .collect::<BTreeSet<_>>();
+    let manifest = &mut project.manifest;
     let removed = manifest
         .points
         .iter()
@@ -2692,7 +2697,7 @@ fn decline_uncompiled_sources(
                 }
             });
     }
-    (manifest, declined)
+    declined
 }
 
 /// Take out the code a `#[cfg]` kept from every build that ran. Each crate's
@@ -2901,27 +2906,21 @@ fn first_files<'a>(files: impl ExactSizeIterator<Item = &'a str>) -> String {
     format!("{}{more}", files.take(3).collect::<Vec<_>>().join(", "))
 }
 
-/// Says which files the build left out of the denominator.
-/// The project with what this run's build did not compile taken out. The
-/// denominator is what the compiler built, not what the module tree
-/// resolves: a module behind a `#[cfg]` that is off is resolved, never
-/// compiled, and could never be covered. A Rust Worker's crate counts
+/// Count only what the compiler built and report which files it left out.
+/// A module behind a disabled `#[cfg]` can be resolved without being
+/// compiled, so it cannot be covered. A Rust Worker's crate counts
 /// though `cargo test` may never compile it: worker-build does, when a test
 /// starts the Worker, and runs that started different Workers have one
 /// denominator. Asked once the tests have run: nextest and rustdoc build for
 /// themselves, and before they did, the target held only what an earlier
 /// build left (a cached target from before a file existed declined it).
-fn without_uncompiled_sources(
-    project: &PreparedRustProject,
+fn exclude_uncompiled_sources(
+    project: &mut PreparedRustProject,
     diagnostics: &mut dyn Write,
-) -> Result<PreparedRustProject, RustTestRunnerError> {
-    let (manifest, declined) =
+) -> Result<(), RustTestRunnerError> {
+    let declined =
         decline_uncompiled_sources(project, &worker_files(project, &project.probes.workers));
-    report_declined(&declined, diagnostics)?;
-    Ok(PreparedRustProject {
-        manifest,
-        ..project.clone()
-    })
+    report_declined(&declined, diagnostics)
 }
 
 fn report_declined(
@@ -2992,7 +2991,8 @@ pub fn build_prepared_rust_tests(
     let build_started = Instant::now();
     let artifacts = build_test_artifacts(project, &invocation)?.artifacts;
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
-    let project = without_uncompiled_sources(project, diagnostics)?;
+    let mut project = project.clone();
+    exclude_uncompiled_sources(&mut project, diagnostics)?;
     Ok(BuiltRustTests {
         manifest: project.manifest,
         artifact_files: artifacts
@@ -3051,8 +3051,8 @@ pub fn run_prepared_rust_tests(
     diagnostics: &mut dyn Write,
 ) -> Result<RustFrontendRun, RustTestRunnerError> {
     let mut events = AttemptEvents::default();
-    let (mut run, _) = run_project_tests(
-        project,
+    let mut run = run_project_tests(
+        &mut project.clone(),
         command,
         &crate::rust_run::DirectRustRunRequest {
             root: project.workspace_root.clone(),
@@ -3158,11 +3158,12 @@ fn progress(
     }
 }
 
-// Keep the build's manifest from before cfg settlement. Two selections
-// of one build can exercise different configurations of the same crate.
+// Keep the build's manifest in the project, before cfg settlement. Only
+// the run's manifest has its gates settled: two selections of one build
+// can exercise different configurations of the same crate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_project_tests(
-    project: &PreparedRustProject,
+    project: &mut PreparedRustProject,
     command: &[String],
     request: &crate::rust_run::DirectRustRunRequest,
     rust_workers: Option<&crate::rust_worker::CargoTestWorkers>,
@@ -3170,7 +3171,7 @@ pub(crate) fn run_project_tests(
     options: CaseOptions,
     diagnostics: &mut dyn Write,
     events: &mut AttemptEvents,
-) -> Result<(RustFrontendRun, CoverageManifest), RustTestRunnerError> {
+) -> Result<RustFrontendRun, RustTestRunnerError> {
     let run_id = request.run_id.as_str();
     let generated_at = request.started_at.as_str();
     let invocation = cargo_invocation(&project.workspace_root, command)?;
@@ -3247,17 +3248,15 @@ pub(crate) fn run_project_tests(
             diagnostics,
             events,
         )?;
-        let mut project = project.clone();
         let unmeasured_workers = note_unrun_workers(
-            &mut project,
+            project,
             &outcome.built_crates,
             outcome.remote_workers,
             &outcome.started_workers,
         );
-        let project = &project;
         let artifact_count = outcome.artifact_files.len();
-        let project = without_uncompiled_sources(project, diagnostics)?;
-        let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
+        exclude_uncompiled_sources(project, diagnostics)?;
+        let manifest = settle_cfg_gates(project, &evidence_root, diagnostics)?;
         let measured = &project.manifest;
         let mut outcome = outcome;
         drop_settled_alternatives(&mut outcome.results, events, measured, &manifest);
@@ -3287,7 +3286,7 @@ pub(crate) fn run_project_tests(
             build_ms,
             execution_ms: execution_started.elapsed().as_secs_f64() * 1000.0,
         };
-        return Ok((run, project.manifest));
+        return Ok(run);
     }
     // The user's libtest filters, validated against the discovery contract.
     // This was computed and never used: every artifact was listed bare, and
@@ -3548,9 +3547,7 @@ pub(crate) fn run_project_tests(
                 Ok(())
             })?;
     }
-    let mut project = project.clone();
-    let unmeasured_workers = note_unrun_workers(&mut project, &built_crates, remote, &started);
-    let project = &project;
+    let unmeasured_workers = note_unrun_workers(project, &built_crates, remote, &started);
     // What `cargo test` prints for each binary: every test, the failures
     // together, one result.
     // Cargo's `-q` drops its own line for the binary and asks libtest for
@@ -3636,13 +3633,15 @@ pub(crate) fn run_project_tests(
     // Each completed process has its own directory. Read them together,
     // consuming the results (including errors) in libtest order. Assign
     // attempt ids from the original tasks, even for an interrupted run.
-    let snapshot = snapshot_reader(project);
-    let observations = crate::threads::parallel_map(&outcomes, |outcome| {
-        let task = &outcome.task;
-        let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
-        let evidence = snapshot(&task.directory, &attempt_id);
-        (attempt_id, evidence)
-    });
+    let observations = {
+        let snapshot = snapshot_reader(project);
+        crate::threads::parallel_map(&outcomes, |outcome| {
+            let task = &outcome.task;
+            let attempt_id = format!("{run_id}:{:04}:{:08}", task.artifact_index, task.test_index);
+            let evidence = snapshot(&task.directory, &attempt_id);
+            (attempt_id, evidence)
+        })
+    };
     for (outcome, (attempt_id, evidence)) in outcomes.into_iter().zip(observations) {
         let ProcessTask {
             artifact_index,
@@ -3736,10 +3735,10 @@ pub(crate) fn run_project_tests(
         }
         None => Vec::new(),
     };
-    let project = without_uncompiled_sources(project, diagnostics)?;
+    exclude_uncompiled_sources(project, diagnostics)?;
     // Only observed runners may be declared. A run with no tests at all keeps
     // the libtest declaration, as it always has.
-    let manifest = settle_cfg_gates(&project, &evidence_root, diagnostics)?;
+    let manifest = settle_cfg_gates(project, &evidence_root, diagnostics)?;
     let measured = &project.manifest;
     let ran_custom = results
         .iter()
@@ -3793,7 +3792,7 @@ pub(crate) fn run_project_tests(
         build_ms,
         execution_ms: execution_started.elapsed().as_secs_f64() * 1000.0,
     };
-    Ok((run, project.manifest))
+    Ok(run)
 }
 
 impl ArtifactLauncher {
@@ -4734,6 +4733,29 @@ harness = false
     }
 
     #[test]
+    fn a_reused_build_keeps_its_scope_without_reading_depinfo_again() {
+        let root = scratch("cached-scope");
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target/fixture.d"), "fixture: src/lib.rs\n").unwrap();
+        let mut project = PreparedRustProject::empty(root.clone());
+        project.source_files = vec!["src/lib.rs".into(), "src/gated.rs".into()];
+        project.manifest.unmeasured.push("gated".into());
+        let compiled =
+            || crate::rust_project::compiled_sources_for_build(&root, &root.join("target"), None);
+        crate::fault::during(
+            "fs.read_dir#rust-project.collect-depinfo-files.read-dir",
+            || {
+                exclude_uncompiled_sources(&mut project, &mut Vec::new()).unwrap();
+                assert_eq!(project.manifest.unmeasured, ["gated"]);
+                // The first read is still ours to fail.
+                assert!(compiled().is_none());
+            },
+        );
+        assert!(compiled().unwrap().contains("src/lib.rs"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn files_the_build_did_not_read_are_declined_only_on_this_builds_depinfo() {
         let root = scratch("declined-sources");
         fs::create_dir_all(root.join("target/debug/deps")).unwrap();
@@ -4760,7 +4782,9 @@ harness = false
         ];
         // A Worker's crate that `wrangler dev` built counts.
         let also = BTreeSet::from(["src/worker.rs".to_owned()]);
-        let (manifest, declined) = decline_uncompiled_sources(&project, &also);
+        let mut measured = project.clone();
+        let declined = decline_uncompiled_sources(&mut measured, &also);
+        let manifest = measured.manifest;
         assert_eq!(declined, BTreeSet::from(["src/gone.rs".to_owned()]));
         assert_eq!(
             manifest
@@ -4775,11 +4799,14 @@ harness = false
         assert_eq!(entries[1]["status"], "included");
         // Without a scope there is nothing to mark.
         project.manifest.scope = None;
-        assert_eq!(decline_uncompiled_sources(&project, &also).1, declined);
+        assert_eq!(
+            decline_uncompiled_sources(&mut project.clone(), &also),
+            declined
+        );
         // Depinfo that names no crate root of this project is another
         // build's.
         project.crate_roots = vec!["src/main.rs".into()];
-        assert!(decline_uncompiled_sources(&project, &also).1.is_empty());
+        assert!(decline_uncompiled_sources(&mut project, &also).is_empty());
         let mut diagnostics = Vec::new();
         report_declined(
             &["a.rs", "b.rs", "c.rs", "d.rs"].map(String::from).into(),

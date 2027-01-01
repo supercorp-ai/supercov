@@ -11,7 +11,8 @@
 //
 // Supercov's verdicts are read from the module's latest run
 // (`.supercov/runs/<id>/strong-mutation.json`). A mutant is joined by its
-// file, its token's line and column, and its Gremlins mutator.
+// file, its token's line and byte column, and its Gremlins mutator. Check
+// the complete source token and replacement before counting a match.
 //
 // A disagreement is listed with its kind:
 //
@@ -62,15 +63,46 @@ function latestReport() {
   return join(runs, latest.name, "strong-mutation.json");
 }
 
+// Gremlins reports a position and a mutator name, without the replacement.
+// Resolve both against the same checkout using the operators of the version
+// pinned in corpus.sh (0.6.0, internal/engine/mappings.go). In particular
+// two mutations of the very same comparison have different replacements.
+const arithmetic = { "+": "-", "-": "+", "*": "/", "/": "*", "%": "*" };
+const bitwise = { "&": "|", "|": "&", "^": "&", "&^": "&", "<<": ">>", ">>": "<<" };
+const assignments = (operators) => Object.fromEntries(
+  Object.entries(operators).map(([from, to]) => [from + "=", to + "="]),
+);
+const replacements = {
+  ARITHMETIC_BASE: arithmetic,
+  CONDITIONALS_BOUNDARY: { "<": "<=", "<=": "<", ">": ">=", ">=": ">" },
+  CONDITIONALS_NEGATION: { "==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">" },
+  INCREMENT_DECREMENT: { "++": "--", "--": "++" },
+  // Gremlins maps %= to itself.
+  INVERT_ASSIGNMENTS: { ...assignments(arithmetic), "%=": "%=" },
+  INVERT_BITWISE: bitwise,
+  INVERT_BWASSIGN: assignments(bitwise),
+  INVERT_LOGICAL: { "&&": "||", "||": "&&" },
+  INVERT_LOOPCTRL: { break: "continue", continue: "break" },
+  INVERT_NEGATIVES: { "-": "+" },
+  REMOVE_SELF_ASSIGNMENTS: Object.fromEntries(Object.keys({ ...arithmetic, ...bitwise }).map((op) => [op + "=", "="])),
+};
+
+// Match the longest operator. For example, a span containing only the
+// first byte of <<= must not pass as a mutation of <.
+const tokens = [...new Set(Object.values(replacements).flatMap(Object.keys))].sort((a, b) => b.length - a.length);
 const sources = new Map();
 function tokenAt(file, line, column) {
-  if (!sources.has(file)) sources.set(file, readFileSync(join(module, file), "utf8").split("\n"));
-  const text = Buffer.from(sources.get(file)[line - 1] ?? "", "utf8");
-  return text.subarray(column - 1).toString("utf8").match(/^(<=|>=|==|!=|<|>)/)?.[1];
+  if (!sources.has(file)) {
+    const lines = readFileSync(join(module, file), "utf8").split("\n");
+    sources.set(file, lines.map((s) => Buffer.from(s)));
+  }
+  const text = sources.get(file)[line - 1]?.subarray(column - 1).toString();
+  if (!text || column < 1 || text.startsWith("<-")) return;
+  if (/^(break|continue)[\p{L}\p{Nd}_]/u.test(text)) return;
+  return tokens.find((op) => text.startsWith(op));
 }
 
-const boundary = new Set(["<:<=", "<=:<", ">:>=", ">=:>"]);
-function gremlinsType(file, line, column, mutator, replacement) {
+function gremlinsType(mutator, token, replacement) {
   switch (mutator) {
     case "ArithmeticOperator":
     case "UnaryOperator":
@@ -78,7 +110,7 @@ function gremlinsType(file, line, column, mutator, replacement) {
     case "AssignmentOperator":
       return replacement === "=" ? "REMOVE_SELF_ASSIGNMENTS" : "INVERT_ASSIGNMENTS";
     case "EqualityOperator":
-      return boundary.has(`${tokenAt(file, line, column)}:${replacement}`)
+      return replacements.CONDITIONALS_BOUNDARY[token] === replacement
         ? "CONDITIONALS_BOUNDARY"
         : "CONDITIONALS_NEGATION";
     case "LogicalOperator":
@@ -97,8 +129,13 @@ for (const [id, verdict] of Object.entries(verdicts)) {
   }
   const match = id.match(/^(.*):(\d+):(\d+)-(\d+):(\d+):([A-Za-z_]+):(.*)$/);
   if (!match) throw new Error(`unrecognized mutation: ${id}`);
-  const [, file, line, column, , , mutator, replacement] = match;
-  const key = `${file}:${line}:${column} ${gremlinsType(file, +line, +column, mutator, replacement)}`;
+  const [, file, line, column, endLine, endColumn, mutator, replacement] = match;
+  const token = tokenAt(file, +line, +column);
+  const type = gremlinsType(mutator, token, replacement);
+  if (!token || line !== endLine || +endColumn !== +column + token.length || replacements[type]?.[token] !== replacement) {
+    throw new Error(`edit does not match the Go source and Gremlins operator: ${id}`);
+  }
+  const key = `${file}:${line}:${column} ${type}`;
   if (ours.has(key)) throw new Error(`ambiguous Supercov edit: ${key}`);
   ours.set(key, { id, ...verdict });
 }

@@ -214,6 +214,14 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
   if (!language) return omit('unrecognized language');
   const failed = failedCommands(project, edit, samples.filter((run) => variants.includes(run.variant)));
   if (failed) return failed;
+  // Every phase runs the same suite. Comparing only within a round misses a
+  // whole round that lost tests, even when all tools agree on that round.
+  const reference = new Map();
+  const matchesSuite = (key, rows) => {
+    const values = rows.map((value) => JSON.stringify(value));
+    if (!reference.has(key)) reference.set(key, values[0]);
+    return values.every((value) => value === reference.get(key));
+  };
   // The warm-up for the repeat median still has to run the same tests.
   for (const kind of [...kinds, 'second']) {
     const runs = samples.filter((run) => run.kind === kind);
@@ -235,7 +243,7 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       const logs = variants.map((variant) => readLog(`${kind}-${round}-${variant}`));
       if (language === 'Go') {
         const packages = logs.map(goPackages);
-        if (!packages[0].length || new Set(packages.map(String)).size !== 1) {
+        if (!packages[0].length || !matchesSuite('packages', packages)) {
           return omit(`check Go packages in ${kind} round ${round}`);
         }
       }
@@ -244,16 +252,15 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
         // libtest summary. The order of the setter tests varies per process.
         const cases = logs.map((log) => stripVTControlCharacters(log).split(/\r?\n/)
           .filter((line) => /^<.*> \.\.\. (?:✅|🟠|❌)/u.test(line)).sort());
-        if (!cases[0].length || new Set(cases.map((rows) => JSON.stringify(rows))).size !== 1) {
+        if (!cases[0].length || !matchesSuite('cases', cases)) {
           return omit(`check URL web-platform tests in ${kind} round ${round} (${cases.map((rows) => rows.length).join(' / ')})`);
         }
       }
       const counts = logs.map((log) => testCounts(project, log));
       if (counts.some((value) => !value)) row.countsChecked = false;
-      const seen = new Set(counts.filter(Boolean).map(String));
-      if (seen.size > 1 || counts.some((value) => value?.every((n) => n === 0))) {
+      if (!matchesSuite('counts', counts) || counts.some((value) => value?.every((n) => n === 0))) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
-        return omit(`check test counts in ${kind} round ${round} (${results})`);
+        return omit(`check test counts in ${kind} round ${round} (${results}, first plain ${reference.get('counts') ?? '?'})`);
       }
     }
     const limits = new Map();

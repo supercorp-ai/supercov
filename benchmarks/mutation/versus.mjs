@@ -35,6 +35,10 @@ function readRun(dir, [name, phases]) {
     seconds += wallS;
   }
   const tests = json(join(root, 'tests.json'));
+  // A file that throws while registering tests can leave zero failed
+  // assertions. Its suite still failed and the baseline is incomplete.
+  assert.ok(tests.success === true && tests.numFailedTestSuites === 0 &&
+    tests.testResults.every((suite) => suite.status !== 'failed'), 'failed baseline suite');
   // pathe embeds the absolute checkout path in some test names.
   const relativeName = (text) => text.replaceAll(`/${name}/mutation-bench/`, '/mutation-bench/');
   const outcomes = tests.testResults.flatMap((suite) => suite.assertionResults.map((a) =>
@@ -87,13 +91,14 @@ export function compare(reference, candidate) {
   const { pairs, supercovOnly, strykerOnly, ambiguous } = joinMutants(candidate, reference);
   const disagreements = [];
   let agree = 0;
-  let undecided = 0;
+  const unresolved = [];
   for (const [s, r] of pairs) {
-    if (detected(s) === null || detected(r) === null) undecided++;
-    else if (detected(s) === detected(r)) agree++;
+    if (detected(s) === null || detected(r) === null) {
+      unresolved.push(`${s.id} (StrykerJS ${r.status}, Supercov ${s.status})`);
+    } else if (detected(s) === detected(r)) agree++;
     else disagreements.push(`${s.id} (StrykerJS ${r.status}, Supercov ${s.status})`);
   }
-  return { agree, disagreements, undecided, unmatched: [strykerOnly.length, supercovOnly.length], ambiguous: ambiguous.length };
+  return { agree, disagreements, unresolved, unmatched: [strykerOnly.length, supercovOnly.length], ambiguous: ambiguous.length };
 }
 
 // A measured run can have less weak evidence. Check the detection made
@@ -105,6 +110,8 @@ export function compareCommands(first, after) {
   for (const mutant of first) {
     const other = measured.get(mutant.id);
     assert.ok(other, `missing Supercov edit after measurement: ${mutant.id}`);
+    assert.equal(mutant.original, other.original, `different original for ${mutant.id}`);
+    assert.equal(mutant.rawReplacement, other.rawReplacement, `different replacement for ${mutant.id}`);
     if (detected(mutant) !== detected(other)) {
       changed.push(`${mutant.id} (mutants ${mutant.status}, measure + test ${other.status})`);
     }
@@ -115,6 +122,7 @@ export function compareCommands(first, after) {
 export function report(roots) {
   const rows = [];
   const details = [];
+  const undecided = [];
   const machines = [];
   const excluded = [];
   for (const root of roots) {
@@ -127,18 +135,20 @@ export function report(roots) {
         const [ref, first, after] = variants.map((variant) => readRun(dir, variant));
         const lines = [];
         const differences = [];
+        const pending = [];
         for (const run of [first, after]) {
           const method = run === first ? 'mutants' : 'measure + test';
           for (const key of ['project', 'commit', 'machine', 'outcomes']) {
             assert.deepEqual(run[key], ref[key], `different ${key} across runs`);
           }
           for (const key of ['node', 'vitestProject']) assert.equal(run.versions[key], ref.versions[key], `${key} differs`);
-          const { agree, disagreements, undecided, unmatched, ambiguous } = compare(ref.mutants, run.mutants);
+          const { agree, disagreements, unresolved, unmatched, ambiguous } = compare(ref.mutants, run.mutants);
           assert.ok(agree + disagreements.length, 'no shared verdicts');
           const title = `${ref.project} (${label}), ${method}`;
           for (const diff of disagreements) differences.push(`- ${title} — ${diff}`);
+          for (const edit of unresolved) pending.push(`- ${title} — ${edit}`);
           const times = [ref, run].map(({ seconds }) => seconds.toFixed(2) + ' s');
-          lines.push(`| ${title} | ${ref.versions.stryker} / ${run.versions.supercovBinaryKey || run.versions.supercov} | ${times.join(' | ')} | ${(ref.seconds / run.seconds).toFixed(2)}× | ${score(ref.mutants)} | ${score(run.mutants)} | ${agree} | ${disagreements.length} | ${undecided} | ${unmatched.join(' / ')} | ${ambiguous} |`);
+          lines.push(`| ${title} | ${ref.versions.stryker} / ${run.versions.supercovBinaryKey || run.versions.supercov} | ${times.join(' | ')} | ${(ref.seconds / run.seconds).toFixed(2)}× | ${score(ref.mutants)} | ${score(run.mutants)} | ${agree} | ${disagreements.length} | ${unresolved.length} | ${unmatched.join(' / ')} | ${ambiguous} |`);
         }
         assert.equal(first.versions.supercov, after.versions.supercov, 'different Supercov versions');
         assert.equal(first.versions.supercovBinaryKey, after.versions.supercovBinaryKey, 'different Supercov revisions');
@@ -150,6 +160,7 @@ export function report(roots) {
         rows.push(...lines);
         machines.push(`- ${ref.project} (${label}) at ${ref.commit} — ${ref.outcomes.length} tests, ${ref.machine.cpus} CPUs ${ref.machine.cpuModel ?? ''}`);
         details.push(...differences);
+        undecided.push(...pending);
       } catch (error) {
         const path = variants.map(([name]) => join(dir, name, 'result.json')).find(existsSync);
         let project;
@@ -169,6 +180,7 @@ export function report(roots) {
   ];
   if (machines.length) lines.push('', '### Workloads', '', ...machines);
   if (details.length) lines.push('', '### Different verdicts', '', ...details);
+  if (undecided.length) lines.push('', '### Undecided pairs', '', ...undecided);
   if (!rows.length && !excluded.length) excluded.push('- No results found');
   if (excluded.length) lines.push('', '### Excluded runs', '', ...excluded);
   return { markdown: lines.join('\n'), excluded };

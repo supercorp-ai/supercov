@@ -1,0 +1,1 @@
+- C# coverage records when arguments to base and chained constructors run. Mutation testing can now distinguish skipped arguments from changes that survived the tests.

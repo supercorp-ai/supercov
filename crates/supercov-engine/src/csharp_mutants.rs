@@ -17,7 +17,9 @@ use crate::csharp_run::STATE;
 use crate::csharp_tools::Service;
 use crate::evidence_archive::EvidenceArchiveEntry;
 use crate::fault_fs as fs;
-use crate::mutant_list::{CandidateMutant, ListedMutants, MutantOperator, MutantsFile};
+use crate::mutant_list::{
+    BranchLink, BranchRole, CandidateMutant, ListedMutants, MutantOperator, MutantsFile,
+};
 
 /// The language name a list gives C# files.
 pub const CSHARP: &str = "csharp";
@@ -172,7 +174,8 @@ pub(crate) fn list(
             let points = built.points(file);
             let mut ids = points.iter().flatten().map(|(id, _)| id);
             let is_own = ids.all(|id| recorded[file].contains(id));
-            is_own.then_some((built.path.as_str(), (file, points)))
+            let fallbacks = built.fallbacks(file, &recorded[file]);
+            is_own.then_some((built.path.as_str(), (file, points, fallbacks)))
         });
         (build, files.collect::<BTreeMap<_, _>>())
     });
@@ -194,7 +197,7 @@ pub(crate) fn list(
     let mut mutants = BTreeMap::<&str, (Text, BTreeMap<_, CandidateMutant>)>::new();
     for ((_, own), listed) in own.iter().zip(listed) {
         for (path, found) in listed? {
-            let Some((file, points)) = own.get(path.as_str()) else {
+            let Some((file, points, fallbacks)) = own.get(path.as_str()) else {
                 continue;
             };
             if !mutants.contains_key(file) {
@@ -205,9 +208,21 @@ pub(crate) fn list(
             }
             let (text, known) = mutants.get_mut(file).expect("just put there");
             for found in found {
-                known
-                    .entry(found.key())
-                    .or_insert_with(|| found.candidate(text, points));
+                let fallback = innermost(fallbacks, (found.start, found.end));
+                let branch = fallback.map(|(id, _)| BranchLink {
+                    id: id.clone(),
+                    role: BranchRole::Right,
+                    operator: "??".into(),
+                });
+                let candidate = known.entry(found.key()).or_insert_with(|| {
+                    let mut candidate = found.candidate(text, points);
+                    candidate.branch = branch.clone();
+                    candidate
+                });
+                // A build for another framework may lack the same probe.
+                if candidate.branch != branch {
+                    candidate.branch = None;
+                }
             }
         }
     }

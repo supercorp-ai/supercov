@@ -68,6 +68,8 @@ struct BuiltBranch {
     kind: String,
     start: usize,
     end: usize,
+    /// For `a ?? b`, where the right operand begins, when the build recorded it.
+    fallback: Option<usize>,
     /// The probe, the key and the label of each arm.
     arms: Vec<(u32, String, String)>,
 }
@@ -111,6 +113,21 @@ impl BuiltFile {
         let statements = self.statements.iter();
         let statements = statements.map(|(_, start, end)| point("statement", *start, *end));
         [functions.collect(), statements.collect()]
+    }
+
+    /// Only a selection with its null arm in the run can rule out a mutant.
+    pub(crate) fn fallbacks(&self, file: &str, recorded: &BTreeSet<String>) -> Vec<(String, Span)> {
+        self.branches
+            .iter()
+            .filter_map(|branch| {
+                let from = branch.fallback?;
+                let at = At::new(&branch.kind, branch.start, branch.end);
+                let id = at.id(file, &branch.kind);
+                recorded
+                    .contains(&format!("{id}:null"))
+                    .then_some((id, (from, branch.end)))
+            })
+            .collect()
     }
 
     fn probes(&self) -> impl Iterator<Item = u32> {

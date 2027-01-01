@@ -16,11 +16,15 @@ from collections import Counter
 from pathlib import Path
 
 from export import export_edits
-from verdicts import COMMENT, compare, edited, replay, stryker_rows, test_counts, trx_cases, verdicts
+from verdicts import (
+    COMMENT, compare, edited, in_directory, replay, selected_results, stryker_rows, test_counts, trx_cases, verdicts,
+)
 
 STRYKER = "5.2.0"
 supercov, name, out = str(Path(sys.argv[1]).resolve()), sys.argv[2], Path(sys.argv[3]).resolve()
 project = json.loads((Path(__file__).parent / "projects.json").read_text())[name]
+source_only = os.environ.get("SUPERCOV_BENCH_SOURCE_ONLY") == "true"
+prefix = str(Path(project["source"]).parent) + "/"
 work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "mutation-csharp" / name
 out.mkdir(parents=True, exist_ok=True)
 work.mkdir(parents=True)
@@ -67,13 +71,24 @@ def with_supercov():
     seconds = []
     rounds = []
     outcomes = []
+    scope = []
+    listing = [supercov, "runs", "latest", "mutants", "--format", "jsonl"]
     for suffix in ("-first", ""):
         measured = timed("Supercov measures", [supercov, "--", *test], at, SUPERCOV_MUTANTS="1")
-        tried = timed("Supercov tries its mutants", [supercov, "runs", "latest", "mutants", "test"], at)
-        seconds.append(round(measured + tried, 1))
-        listed = subprocess.run(
-            [supercov, "runs", "latest", "mutants", "--format", "jsonl"], cwd=at, stdout=subprocess.PIPE, check=True
-        ).stdout
+        command = [supercov, "runs", "latest", "mutants", "test"]
+        cost = 0
+        if source_only:
+            start = time.monotonic()
+            plan = subprocess.check_output(listing, cwd=at)
+            files, expected = in_directory(plan, prefix)
+            command.extend(item for file in files for item in ("--file", file))
+            cost = time.monotonic() - start
+            scope.append({"files": files, "listed": len(plan.splitlines()), "selected": len(expected), "seconds": cost})
+        tried = timed("Supercov tries its mutants", command, at)
+        seconds.append(round(measured + cost + tried, 1))
+        listed = subprocess.check_output(listing, cwd=at)
+        if source_only:
+            listed = selected_results(listed, prefix, expected)
         (out / f"supercov{suffix}.jsonl").write_bytes(listed)
         rounds.append(verdicts(listed))
         result = subprocess.check_output([supercov, "runs", "latest", "--json"], cwd=at)
@@ -82,7 +97,7 @@ def with_supercov():
             raise ValueError(f"{name}: invalid coverage run")
         outcomes.append(data["testOutcomes"])
     first, again = rounds
-    return seconds, first, again, outcomes
+    return seconds, first, again, outcomes, scope
 
 
 def annotate(at):
@@ -118,6 +133,8 @@ def with_stryker():
     for file, entry in report["files"].items():
         # A path of the clone, whole or from its root on.
         file = os.path.relpath(file, at) if os.path.isabs(file) else file
+        if source_only and not os.path.normpath(file).startswith(prefix):
+            raise ValueError(f"Stryker.NET reported {file} outside {prefix}")
         rows.extend(stryker_rows(file, entry, settings["annotate"]))
     return seconds, rows, report
 
@@ -160,7 +177,7 @@ def by_hand(disagreements, expected):
         yield {**row, "byHand": truth, "isSupercovs": is_ours, "supercov": ours}
 
 
-times, ours, again, outcomes = with_supercov()
+times, ours, again, outcomes, scope = with_supercov()
 stryker_time, theirs, report = with_stryker()
 # Room for the last clone, on a runner's small disk.
 shutil.rmtree(work / "stryker")
@@ -171,6 +188,8 @@ with (out / "pairs.jsonl").open("w") as log:
         print(json.dumps(row), file=log)
 summary = {
     "project": name,
+    "scope": prefix if source_only else "full",
+    "selection": scope,
     "filter": selection,
     "tests": test_counts(outcomes, report),
     "changedOnRepeat": [

@@ -82,7 +82,6 @@ env:
   # Cargo's own 3 tries were over in ten seconds of a lost connection to
   # crates.io (2026-12-26); it waits up to ten seconds between more.
   CARGO_NET_RETRY: "10"
-  SLICES: 24
 
 jobs:
   # On a schedule, whether main changed since it was last measured: a commit
@@ -94,13 +93,15 @@ jobs:
     outputs:
       measure: ${{ steps.due.outputs.measure }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
       - id: due
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          measured=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow self-coverage.yml --commit "$GITHUB_SHA" \
-            --status success --limit 20 --json event --jq '[.[] | select(.event == "schedule" or .event == "push")] | length')
-          if [ "$measured" != 0 ]; then
+          measured=$(node scripts/ci-tiers.mjs maps "$GITHUB_SHA")
+          if [ -n "$measured" ]; then
             echo "measure=false" >> "$GITHUB_OUTPUT"
             echo "$GITHUB_SHA has a map already: nothing changed since main was last measured." >> "$GITHUB_STEP_SUMMARY"
           else
@@ -227,21 +228,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
-      # A pull request that runs no compatibility suites has room for
-      # all 24 slices. Otherwise they share six runners.
-      max-parallel: ${{ inputs.self-coverage-only && 24 || 6 }}
+      # Share the limit across platforms. Leave room for compatibility
+      # suites when they run alongside Self Coverage.
+      max-parallel: ${{ inputs.self-coverage-only && 12 || 6 }}
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.platforms.outputs.os) }}
-        # Slice 0 runs the cheap tests; the others share the gates and the
-        # dearer tests by their seconds (the dealer, below). Fourteen: at ten
-        # the slowest slice took 15 of the tier's 30 minutes (2026-12-03).
+        # Slice 0 runs the short tests. All slices share the remaining
+        # tests and gates by their recorded durations.
         # A targeted measurement (`tests`) is one slice of the named tests.
         # A pull request's affected tests take as few slices as hold them.
         slice: ${{ inputs.tests != '' && fromJSON('[0]') || fromJSON(needs.plan.outputs.jobs).measure.matrix.slice }}
     env:
       AFFECTED: ${{ fromJSON(needs.plan.outputs.jobs).measure.mode == 'partial' }}
-      AFFECTED_SLICES: ${{ fromJSON(needs.plan.outputs.jobs).measure.slices }}
+      SLICES: ${{ fromJSON(needs.plan.outputs.jobs).measure.slices }}
     steps:
       # The instrumented workspace, its build and the gates' toolchains do not
       # fit a Linux runner's free space as it comes.
@@ -481,6 +481,7 @@ jobs:
             | grep -oE '^    [a-z0-9_]+ =>' | awk '{print $1}')
           gates=$(echo "$all" | grep -vxF -f <(echo "$elsewhere" | tr ' ' '\n'))
           slice=${{ matrix.slice }}
+          test "$SLICES" -gt "$slice"
           # The Kotlin corpus test parses projects `kotlin-grammar` checks
           # out; it measures the vendored C grammar, not Supercov.
           corpus="every_file_of_the_corpus_parses_or_is_known_not_to"
@@ -552,7 +553,7 @@ jobs:
           # A pull request's affected tests, this slice's share of them by
           # their seconds.
           if [ "$AFFECTED" = true ]; then
-            names=$(node scripts/ci-affected.mjs cargo-test "$RUNNER_TEMP/affected/selection.json" "$slice" "$AFFECTED_SLICES")
+            names=$(node scripts/ci-affected.mjs cargo-test "$RUNNER_TEMP/affected/selection.json" "$slice" "$SLICES")
             # Less what this platform cannot run: a change to the gates' file
             # picks every gate in it.
             names=$(printf '%s\n' $names | grep -vxF -f <(printf '%s\n' $elsewhere $tests_elsewhere) | tr '\n' ' ')

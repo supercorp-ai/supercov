@@ -132,6 +132,7 @@ public class Harness {{
         Supercov.exitTest();
         Supercov.enterTest("testBig");
         Classify.classify(20, true);
+        Supercov.skipTest("disabled", "junit-platform", new String[0]);
         if (!Classify.recursive(1)) throw new AssertionError();
         if (!Classify.assigning(1) || Classify.assigning(2)) throw new AssertionError();
         Supercov.exitTest();
@@ -179,7 +180,18 @@ public class Harness {{
     let mut evidence = read_evidence(&std::fs::read(root.join("evidence.bin")).expect("evidence"))
         .expect("decode");
     read_ends(&mut evidence, &obligations.probes);
-    assert_eq!(evidence.tests.len(), 2);
+    // A skip while testBig was active must neither claim its probes nor
+    // cause a false report that the two tests ran concurrently.
+    assert_eq!(evidence.tests.len(), 3);
+    assert!(evidence.tests.iter().all(|test| !test.unattributed));
+    let disabled = evidence
+        .tests
+        .iter()
+        .find(|t| t.name == "disabled")
+        .unwrap();
+    assert_eq!(disabled.status, "skipped");
+    assert_eq!(disabled.duration_ms, Some(0));
+    assert!(disabled.probes.is_empty() && disabled.vectors.is_empty());
     assert_eq!(evidence.widths, [2, 3, 2]);
     let big = evidence.tests.iter().find(|t| t.name == "testBig").unwrap();
     check_recursive(&big.vectors);
@@ -485,6 +497,8 @@ const UNDER_TEST: &str = r#"public class Calculator {
 
 const SUITE: &str = r#"import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -509,6 +523,18 @@ class CalculatorTest {
     @DisplayName("same name")
     void second() {
         assertEquals("zero", Calculator.size(0, true));
+    }
+
+    @Nested
+    @Disabled
+    class DisabledGroup {
+        @Test @Tag("slow") void direct() { Calculator.unused(); }
+        @Test @Tag("excluded") void filtered() { Calculator.unused(); }
+
+        @Nested
+        class Subgroup {
+            @Test void descendant() { Calculator.unused(); }
+        }
     }
 
     @Test
@@ -630,6 +656,8 @@ public final class SupercovConfig {{
             ".",
             "--select-class",
             "CalculatorTest",
+            "--exclude-tag",
+            "excluded",
             "--details=none",
         ])
         .current_dir(&root)
@@ -695,16 +723,26 @@ public final class SupercovConfig {{
     assert_eq!(status("zeroIsNamed"), "passed");
     assert_eq!(status("loudAndLargeIsBig"), "passed");
     assert_eq!(status("neverRuns"), "skipped");
+    // JUnit only announces the disabled container. Keep its discovered
+    // tests, including nested ones, but leave out the filtered method.
     let skipped = evidence
         .tests
         .iter()
-        .find(|t| t.name.contains("neverRuns"))
-        .unwrap();
+        .filter(|t| t.status == "skipped")
+        .collect::<Vec<_>>();
+    assert_eq!(skipped.len(), 3, "{named:?}");
+    assert_eq!(named.len(), 7, "{named:?}");
     assert!(
-        skipped.probes.is_empty(),
-        "a test that never ran covers nothing: {:?}",
-        skipped.probes
+        skipped
+            .iter()
+            .all(|t| t.probes.is_empty() && t.vectors.is_empty())
     );
+    let direct = skipped
+        .iter()
+        .find(|t| t.name.ends_with("#direct()"))
+        .unwrap();
+    assert_eq!(direct.tags, ["slow"]);
+    assert_eq!(status("descendant"), "skipped");
 
     let zero = evidence
         .tests

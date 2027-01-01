@@ -328,6 +328,18 @@ int ranges(bool second)
         total += number; // second
     }
     for (int n : numbers) total += n; // second
+    for (int n : numbers)
+#ifdef NEVER
+        missing(n);
+#else
+        total += n; // second
+#endif
+    for (int n : numbers)
+#ifndef NEVER
+        total += 2 * n; // second
+#else
+        missing(n);
+#endif
     std::map<std::string, int> named;
     if (second) named["a"] = 1; // second
     for (auto &[name, value] : named)
@@ -421,7 +433,7 @@ int main(int count, char **)
     using namespace zoo;
     const bool second = count > 1;
     same(catches(second), second ? 11 : 2);
-    same(ranges(second), second ? 18 : 100);
+    same(ranges(second), second ? 36 : 100);
     same(lambdas(second), second ? 16 : 2);
     same(colors(0), 3);
     same(shapes(second), second ? 9 + 3 + 6 + 2 + 4 + 2 + 4 + 0 + 1 + 1 : 4 + 3 + 6 + 2 + 1 + 1000 + 1);
@@ -466,7 +478,12 @@ try {
   run(binary, ['--', 'make', 'one']);
   for (const path of measured) {
     const second = files[path].split('\n').flatMap((line, index) => (/\/\/ second$/u.test(line) ? [index + 1] : []));
-    const gaps = file(path).gapLines.filter((gap) => gap.obligations.some(({ kind }) => kind === 'statement'));
+    const { gapLines } = file(path);
+    if (path === 'src/flow.cpp') {
+      const loops = gapLines.filter(({ source }) => source === 'for (int n : numbers)');
+      assert.deepEqual(loops.map(({ obligations }) => obligations.map(({ missing }) => missing)), [['entered'], ['entered']]);
+    }
+    const gaps = gapLines.filter((gap) => gap.obligations.some(({ kind }) => kind === 'statement'));
     assert.deepEqual(gaps.map((gap) => gap.line), second, `${path}: what only the second run reaches`);
   }
 

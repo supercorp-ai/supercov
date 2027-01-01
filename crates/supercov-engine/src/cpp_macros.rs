@@ -169,6 +169,13 @@ pub(crate) struct Masked {
     pub(crate) unread: Vec<(usize, usize)>,
 }
 
+impl Masked {
+    /// Only a brace put in place of a newline ends a group of range bodies.
+    pub(crate) fn closes_range(&self, source: &[u8], end: usize) -> bool {
+        end > 0 && source[end - 1] == b'\n' && self.text[end - 1] == b'}'
+    }
+}
+
 /// Words that leave a statement before its end.
 const JUMPS: &[&[u8]] = &[
     b"return",
@@ -888,6 +895,9 @@ impl Macros {
             let whole = group
                 .windows(2)
                 .all(|pair| is_whole(&lexed, pair[0], pair[1]));
+            if splits && whole && self.range_body(&lexed, &group, out) {
+                continue;
+            }
             if group.len() > 2 && (splits || !whole) {
                 let from = lexed.tokens[group[1]].start;
                 let to = lexed.tokens[group[group.len() - 1]].end;
@@ -901,6 +911,54 @@ impl Macros {
         }
         unread.sort_unstable();
         unread
+    }
+
+    /// A range-for can take its one statement from either branch. Parse
+    /// the alternatives as a block, using whitespace outside the directives
+    /// so all original tokens keep their positions.
+    fn range_body(&self, lexed: &Lexed, group: &[usize], out: &mut [u8]) -> bool {
+        let &[first, other, last] = group else {
+            return false;
+        };
+        if lexed.directive(other) != b"else" || lexed.before(first) != b")" {
+            return false;
+        }
+        let close = first - 1;
+        let Some(open) = opening(lexed, close) else {
+            return false;
+        };
+        if lexed.before(open) != b"for"
+            || !(open..close).any(|i| lexed.text(i) == b":")
+            || (open..close).any(|i| lexed.text(i) == b";")
+        {
+            return false;
+        }
+        let single = |from: usize, to: usize| {
+            let begin = from + 1;
+            begin + 1 < to
+                && lexed.before(to) == b";"
+                && lexed.is_word(begin)
+                && !(begin..to - 1).any(|i| {
+                    lexed.tokens[i].kind == TokenKind::Directive
+                        || matches!(
+                            lexed.text(i),
+                            b";" | b"{" | b"}" | b":" | b"if" | b"for" | b"while" | b"switch"
+                        )
+                        || (lexed.is_word(i) && self.is_a_macro(lexed.text(i)))
+                })
+        };
+        let start = lexed.tokens[close].end;
+        let end = lexed.tokens[last].end;
+        if !out[start].is_ascii_whitespace()
+            || out.get(end) != Some(&b'\n')
+            || !single(first, other)
+            || !single(other, last)
+        {
+            return false;
+        }
+        out[start] = b'{';
+        out[end] = b'}';
+        true
     }
 
     /// Whether what is before token `index` ends a statement, so that one may
@@ -1645,6 +1703,44 @@ mod tests {
             let text = String::from_utf8(read.text).unwrap();
             assert_eq!(text, masked, "{source}");
             assert_eq!(read.unread.len(), unread, "{source}");
+        }
+    }
+
+    #[test]
+    fn only_the_newline_after_the_choice_closes_the_range() {
+        let source = "for (int a : b)\n#if A\ng();\n#else\nh();\n#endif\n}\n";
+        let read = masked("", source);
+        let stops = (0..=source.len())
+            .filter(|&end| read.closes_range(source.as_bytes(), end))
+            .collect::<Vec<_>>();
+        assert_eq!(stops, [source.len() - 2]);
+        assert!(read.unread.is_empty());
+    }
+
+    #[test]
+    fn only_a_complete_choice_of_single_range_bodies_can_be_grouped() {
+        for source in [
+            ")\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int n = x ? 1 : 0; n; --n)\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int a : b)/* next */\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\n{ g(); }\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\n(*a)();\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\ng(\n#if X\na\n#endif\n);\n#else\nh();\n#endif\n",
+            "for (;;)\n#if A\ng();\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\ng(); k();\n#else\nh();\n#endif\n",
+            "for (int a : b)\n#if A\ng();\n#else\n#endif\n",
+            "for (int a : b)\n#if A\ng();\n#elif B\nh();\n#endif\n",
+            "for (int a : b)\n#if A\ng();\n#else\nDO_MORE(a);\n#endif\n",
+            "for (int a : b)\n#if A\ng();\n#else\nif (a) h();\n#endif\n",
+            "for (int a : b)\n#if A\ng();\n#else\nh();\n#endif",
+        ] {
+            let read = masked("", source);
+            assert_eq!(read.unread.len(), 1, "{source}");
+            for (at, &byte) in read.text.iter().enumerate() {
+                if byte == b'{' {
+                    assert_eq!(source.as_bytes()[at], byte, "{source}");
+                }
+            }
         }
     }
 

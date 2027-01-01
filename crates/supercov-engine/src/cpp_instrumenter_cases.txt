@@ -136,19 +136,19 @@ h();
 #endif
 }
 @=
-void f() {HIT {int __scv_f1=0;for (int a : b) {__scv_f1=1;HITg();}if(!__scv_f1){HIT}} HIT{int __scv_f4=0;for (int a : b) {__scv_f4=1;HIT g(a); }if(!__scv_f4){HIT}} HITfor (int a : b)
+void f() {HIT {int __scv_f1=0;for (int a : b) {__scv_f1=1;HITg();}if(!__scv_f1){HIT}} HIT{int __scv_f4=0;for (int a : b) {__scv_f4=1;HIT g(a); }if(!__scv_f4){HIT}} HIT{int __scv_f7=0;for (int a : b){__scv_f7=1;HIT
 #if A
 {HITg();}
 #else
-h();
+{HITh();}
 #endif
-} __SCV_MARK(8)
+}if(!__scv_f7){HIT}}} __SCV_MARK(11)
 #if A
-__SCV_MARK(9)
+__SCV_MARK(12)
 #else
+__SCV_MARK(13)
 #endif
 #line 7
- !condition-not-observed !if-branch-not-read
 @@ C
 void f(int a) {
 #pragma omp parallel for

@@ -34,7 +34,8 @@ three timings to meet it. A separate count includes only cases with
 checked test totals and no reported measurement limits.
 
 The workflow summary lists exclusions, test count checks and milliseconds
-above the repeat target. To regenerate it, set `RUN` to the run number in
+to save on first runs, repeats and edits. It ranks cases by the largest
+gap in any phase. To regenerate it, set `RUN` to the run number in
 the Actions URL and use the checkout that supplied the workflow.
 
 ```sh
@@ -115,6 +116,12 @@ gh workflow run mutation-cpp.yml --ref main -f project=cJSON
 gh workflow run mutation-swift.yml --ref main -f shared=true
 ```
 
+On Dart and Flutter, the report rejects timings when mutant's baseline
+has failing tests or excluded test files. The edit appends a comment to
+one file. Supercov must report the same nonzero test count in both runs,
+and each tool must repeat its own set of changes in that file. The report
+compares verdicts only for changes with a unique match in both directions.
+
 On Swift the default run measures each tool's full set of changes in the
 chosen files. Use `shared=true` to time the changes both tools can make.
 The benchmark first collects both reports outside the timed rounds. It
@@ -148,7 +155,15 @@ for those edits. A change that makes the same test pass and fail can be
 reported as variable. See the [replay checks](mutation-python/README.md).
 The default mode still runs the full matrix of tests and changes.
 
-On C#, each tool times its full workload. After timing, the benchmark
+On C#, the default suite and the `web` option time the full workloads.
+For eShop, Supercov can mutate code in several projects while Stryker.NET
+targets Web. The additional `web-only` option limits Supercov to files
+under `src/Web/` and checks that Stryker.NET stayed in that directory.
+It charges Supercov for listing and selecting files. The summary records
+the file list, selection time and mutation counts. Both modes use the same
+functional tests. Even within one directory the tools can make different edits.
+
+After timing, the benchmark
 uses the same Roslyn sources and compiler requests to export full source
 edits to `edits.jsonl`. A pair must have a unique match on file, span,
 original source and replacement, including whitespace. If different target

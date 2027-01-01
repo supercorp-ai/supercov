@@ -20,10 +20,13 @@ test("only a failing test counts as a kill in the plain replay", () => {
   assert.equal(result(0, { Action: "pass", Test: "TestAddition" }).status, "passed");
 });
 
-function fixture(t) {
+function fixture(t, {
+  source = "x + y", type = "ARITHMETIC_BASE", column = 3, end = "1:4", change = "ArithmeticOperator:-",
+} = {}) {
   const folder = mkdtempSync(join(tmpdir(), "go-rounds-"));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
-  const id = "main.go:1:3-1:4:ArithmeticOperator:-";
+  writeFileSync(join(folder, "main.go"), source);
+  const id = `main.go:1:${column}-${end}:${change}`;
   const add = (round, { passed = 1, run = round, twice = false, gremlins = "KILLED", status = "killed" } = {}) => {
     const pair = join(folder, String(round));
     mkdirSync(pair, { recursive: true });
@@ -33,7 +36,7 @@ function fixture(t) {
       testOutcomes: { passed, failed: 0, flaky: 0, unknown: 0, unstarted: 0, interrupted: 0, timedOut: 0 },
     } });
     write("supercov.json", { run: round, mutants: { [id]: { status } } });
-    const edit = { type: "ARITHMETIC_BASE", line: 1, column: 3, status: gremlins };
+    const edit = { type, line: 1, column, status: gremlins };
     write("gremlins.json", { files: [{ file_name: "main.go", mutations: twice ? [edit, edit] : [edit] }] });
   };
   const read = () => spawnSync(process.execPath, [
@@ -74,6 +77,34 @@ test("incomplete or ambiguous rounds stop the comparison", (t) => {
     add(2, bad);
     const result = read();
     assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+  }
+});
+
+test("Go source columns count bytes and distinguish edits of the same operator", (t) => {
+  for (const [type, to] of [["CONDITIONALS_BOUNDARY", "<"], ["CONDITIONALS_NEGATION", ">"]]) {
+    const { read } = fixture(t, { source: "π <= y", column: 4, end: "1:6", type, change: `EqualityOperator:${to}` });
+    const result = read();
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).rounds.map((row) => row.matched), [1, 1, 1]);
+  }
+});
+
+test("a shared location and mutator do not excuse a different source edit", (t) => {
+  for (const bad of [
+    { change: "ArithmeticOperator:*" },
+    { source: "x - y" },
+    { end: "2:4" },
+    { end: "1:5" },
+    { source: "x += y" },
+    { source: "x <<= y", change: "EqualityOperator:<=", type: "CONDITIONALS_BOUNDARY" },
+    { source: "x <- y", change: "EqualityOperator:>=", type: "CONDITIONALS_NEGATION" },
+    { source: "x breakfast", change: "INVERT_LOOPCTRL:continue", type: "INVERT_LOOPCTRL", end: "1:8" },
+  ]) {
+    const { read } = fixture(t, bad);
+    const result = read();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /edit does not match the Go source/);
     assert.equal(result.stdout, "");
   }
 });

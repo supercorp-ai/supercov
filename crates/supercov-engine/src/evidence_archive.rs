@@ -203,7 +203,7 @@ pub(crate) fn test_result_entries(
     manifest: &crate::coverage_report::CoverageManifest,
     results: &[crate::coverage_report::RawTestResult],
 ) -> impl Iterator<Item = EvidenceArchiveEntry> {
-    let ids = result_ids::repeated(manifest, results);
+    let ids = result_ids::repeated(manifest, results, 0);
     let packer = ids
         .as_deref()
         .map(|ids| result_ids::Packer::new(ids, results));

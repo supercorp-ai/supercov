@@ -3,8 +3,8 @@
 // Supercov names a mutant `file:L:C-L:C:Mutator:descriptor` with StrykerJS's 1-based
 // positions; the descriptor names it within its span and mutator (grammar in
 // scripts/stryker-parity.mjs). A StrykerJS mutant is joined by file, span and mutator,
-// then, where that leaves more than one, by replacement code, then by the descriptor
-// worked out here from StrykerJS's replacement and the original code. Node only.
+// then by replacement code or by the descriptor obtained from StrykerJS's
+// replacement and the original code. Node only.
 
 import { matchesGlob } from 'node:path';
 
@@ -66,6 +66,7 @@ export function readSupercovMutants(text, mutate) {
       mutator,
       descriptor,
       replacement: normalize(m.replacement ?? ''),
+      rawReplacement: m.replacement,
       original: m.original ?? null,
       weak: m.status ?? null,
       weakCode: m.weak?.code ?? null,
@@ -79,9 +80,7 @@ export function readSupercovMutants(text, mutate) {
 }
 
 function normalize(text) {
-  let s = text.replace(/\/\*[\s\S]*?\*\/\s*$/g, '').replace(/^(\s*\/\/[^\n]*\n)+/, '').replace(/\s+/g, '');
-  while (s.startsWith('(') && s.endsWith(')') && balanced(s.slice(1, -1))) s = s.slice(1, -1);
-  return s;
+  return normalizeReplacement(text.replace(/^(\s*\/\/[^\n]*\n)+/, ''));
 }
 
 /** Mutants of a mutation-testing-elements report, each with a join key. */
@@ -118,7 +117,9 @@ export function readStrykerMutants(report) {
 
 /** The cosmetic differences the mutator benchmark also ignores: outer parentheses, trailing block comments, whitespace. */
 function normalizeReplacement(text) {
-  let s = text.replace(/\/\*[\s\S]*?\*\/\s*$/g, '').replace(/\s+/g, '');
+  // Stop a block comment at its own terminator. An earlier comment
+  // can be followed by the operator that distinguishes two edits.
+  let s = text.replace(/\/\*(?:[^*]|\*(?!\/))*\*\/\s*$/, '').replace(/\s+/g, '');
   while (s.startsWith('(') && s.endsWith(')') && balanced(s.slice(1, -1))) s = s.slice(1, -1);
   return s;
 }
@@ -154,6 +155,13 @@ function topLevelTokens(text) {
   let previous = 'start';
   for (let i = 0; i < text.length; ) {
     const c = text[i];
+    if (text.startsWith('/*', i) || text.startsWith('//', i)) {
+      const end = text.startsWith('/*', i) ? '*/' : '\n';
+      const next = text.indexOf(end, i + 2);
+      if (next === -1) break;
+      i = next + end.length;
+      continue;
+    }
     if (c === '"' || c === "'" || c === '`') {
       let j = i + 1;
       while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
@@ -222,7 +230,7 @@ export function strykerDescriptor(mutator, original, replacement) {
         if ('([{'.includes(c)) depth++;
         else if (')]}'.includes(c)) depth--;
         else if (c === '.' && depth === 0) {
-          const m = orig.slice(i).match(/^\.\s*([A-Za-z_$][\w$]*)\s*\(/);
+          const m = orig.slice(i).match(/^\.\s*([A-Za-z_$][\w$]*)\s*(?:<[^<>]+>\s*)?\(/);
           if (m) name = m[1];
         }
       }
@@ -251,8 +259,12 @@ export function strykerDescriptor(mutator, original, replacement) {
       // the string `new RegExp` is given.
       const literal = text.match(/^\/(.*)\/[a-z]*$/s);
       if (literal) return literal[1];
-      if (text.startsWith('"')) return JSON.parse(text);
-      if (text.startsWith("'")) return JSON.parse(`"${text.slice(1, -1).replace(/\\'/g, "'").replace(/(^|[^\\])((?:\\\\)*)"/g, '$1$2\\"')}"`);
+      try {
+        if (text.startsWith('"')) return JSON.parse(text);
+        if (text.startsWith("'")) return JSON.parse(`"${text.slice(1, -1).replace(/\\'/g, "'").replace(/(^|[^\\])((?:\\\\)*)"/g, '$1$2\\"')}"`);
+      } catch {
+        // JavaScript escapes can be invalid in JSON. No descriptor then.
+      }
       return undefined;
     }
     case 'ArrowFunction':
@@ -293,25 +305,39 @@ export function joinMutants(supercovMutants, strykerMutants) {
     const key = `${m.file}|${m.span}|${m.mutator}`;
     (bySpan.get(key) ?? bySpan.set(key, []).get(key)).push(m);
   }
+  // Decide which edits agree before consuming any of them. A sole
+  // remaining candidate can be a different edit at the same location.
+  const claims = new Map();
+  const possible = supercovMutants.map((s) => {
+    const group = bySpan.get(`${s.file}|${s.span}|${s.mutator}`) ?? [];
+    // A space in a string or regular expression is part of the edit.
+    // Compare the descriptor when the two tools quote the pattern differently.
+    const literal = s.mutator === 'Regex' || s.mutator === 'StringLiteral';
+    const byCode = group.filter((m) => literal
+      ? s.rawReplacement !== undefined && s.rawReplacement === m.rawReplacement
+      : s.replacement !== undefined && m.replacement === s.replacement);
+    if (byCode.length === 1) return byCode;
+    const candidates = byCode.length ? byCode : group;
+    const described = candidates.filter((m) => s.descriptor !== undefined &&
+      strykerDescriptor(m.mutator, m.original ?? '', m.rawReplacement ?? '') === s.descriptor);
+    return described.length ? described : byCode;
+  });
+  for (const choices of possible) {
+    if (choices.length === 1) claims.set(choices[0], (claims.get(choices[0]) ?? 0) + 1);
+  }
   const pairs = [];
   const used = new Set();
   const unmatched = [];
   const ambiguous = [];
-  for (const s of supercovMutants) {
-    const candidates = (bySpan.get(`${s.file}|${s.span}|${s.mutator}`) ?? []).filter((m) => !used.has(m));
-    let match = null;
-    if (candidates.length === 1) match = candidates[0];
-    else if (candidates.length > 1) {
-      const byCode = candidates.filter((m) => m.replacement === s.replacement);
-      const byDescriptor = candidates.filter((m) => strykerDescriptor(m.mutator, m.original ?? '', m.rawReplacement ?? '') === s.descriptor);
-      if (byCode.length === 1) match = byCode[0];
-      else if (byDescriptor.length === 1) match = byDescriptor[0];
-      else ambiguous.push(s.id);
+  for (const [i, s] of supercovMutants.entries()) {
+    const choices = possible[i];
+    if (choices.length === 1 && claims.get(choices[0]) === 1) {
+      used.add(choices[0]);
+      pairs.push([s, choices[0]]);
+    } else {
+      unmatched.push(s);
+      if (choices.length) ambiguous.push(s.id);
     }
-    if (match) {
-      used.add(match);
-      pairs.push([s, match]);
-    } else unmatched.push(s);
   }
   return { pairs, supercovOnly: unmatched, strykerOnly: strykerMutants.filter((m) => !used.has(m)), ambiguous };
 }
