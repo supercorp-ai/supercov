@@ -1091,12 +1091,15 @@ the edit and both the group and the test alone pass without it. Otherwise
 Supercov runs the full selection, even if the short group timed out.
 
 An XCTest case can hang before the case that would fail. After the
-first timeout with the edit, Supercov can try the group's quickest
-case alone if it originally took at most 50 ms. In a Swift package,
-that case can itself hang, so Supercov can also try the next quickest
-case within the same 50 ms threshold. The first isolated attempt for
-each package test has one second to show a failure. The remaining
-checks use their usual time limits.
+first timeout with the edit, Supercov can try individual cases. In a
+Swift package with just two selected cases, it can try both, even if
+one was slow in the original run. For larger selections it can try the
+two quickest cases that took at most 50 ms each. When XCTest reports
+which case it started last, Supercov tries the other case first.
+Each package test has one second to show a failure on its first
+isolated attempt. The remaining checks use their usual time limits.
+In an Xcode project Supercov can try just the quickest case, and
+only if it originally took at most 50 ms.
 
 Supercov skips these extra checks if it already tried a short group.
 One case must fail five times with the edit and pass ten times without

@@ -302,7 +302,7 @@ impl Trial<'_> {
                 Ended::Passed => {}
                 _ if !self.passes(start) => return None,
                 Ended::Short => return None,
-                Ended::Late(why) => return Some(Said::Late(why)),
+                Ended::Late(why, _) => return Some(Said::Late(why)),
                 Ended::Failed(line, running) => {
                     // So many tests at once fail by themselves now and then.
                     if !confirms_failure(mutant, |number| self.one_hosted(start, number)) {
@@ -424,7 +424,9 @@ impl Trial<'_> {
                 let running = Some(test.clone()).filter(|test| !test.is_empty());
                 Ended::Failed(format!("{test} failed"), running)
             }
-            Some(Answer::Late) => Ended::Late(format!("no end after {:.0} s", limit.as_secs_f64())),
+            Some(Answer::Late) => {
+                Ended::Late(format!("no end after {:.0} s", limit.as_secs_f64()), None)
+            }
             Some(Answer::Begun) => Ended::Failed("the process ended".into(), None),
             _ => Ended::Short,
         }
@@ -592,7 +594,7 @@ mod tests {
             Ended::Passed,
             failed(),
             Ended::Passed,
-            Ended::Late("busy".into())
+            Ended::Late("busy".into(), None)
         ]));
     }
 

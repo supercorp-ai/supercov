@@ -1435,7 +1435,8 @@ final class SequenceTests: XCTestCase {
         }
     }
     func testFirst() throws {
-        Thread.sleep(forTimeInterval: 0.02)
+        // Slower than the 50 ms cutoff for larger selections.
+        Thread.sleep(forTimeInterval: 0.125)
         if !hasNext() { _ = try attempts("firstItem") }
         XCTAssertTrue(hasNext())
     }
@@ -1521,9 +1522,13 @@ final class StockTests: XCTestCase {
     assert!(std::fs::read(tries.root.join("firstItem")).unwrap().len() >= 5);
     assert!(std::fs::read(tries.root.join("response")).unwrap().len() >= 5);
     // A passing case on its own still leaves the whole group to retry.
-    for name in ["second", "inconclusive"] {
-        assert_eq!(std::fs::read(tries.root.join(name)).unwrap(), b"xx");
-    }
+    // The blocking case runs in both groups and once alone. The other
+    // case runs alone and in the second group.
+    assert_eq!(std::fs::read(tries.root.join("second")).unwrap(), b"xxx");
+    assert_eq!(
+        std::fs::read(tries.root.join("inconclusive")).unwrap(),
+        b"xx"
+    );
     // Both cases pass with the last guard reversed. Each must run in
     // the group and on its own, whichever test the plan puts first.
     for name in ["one", "two"] {
