@@ -3510,13 +3510,15 @@ fn shorten_test_page(output: &mut IndexedQueryOutput, limit: usize) -> bool {
         CoverageTestData::Detail(detail) => {
             // With a single match the limit applies to each of the test's
             // observations independently, including both lists of hits.
-            for test in &mut detail.tests {
-                test.lines.truncate(limit);
-                test.hits.truncate(limit);
-                test.hit_details.truncate(limit);
-                test.decisions.truncate(limit);
-                test.phases.truncate(limit);
-            }
+            let test = detail
+                .tests
+                .first_mut()
+                .expect("one test in a detail reply");
+            test.lines.truncate(limit);
+            test.hits.truncate(limit);
+            test.hit_details.truncate(limit);
+            test.decisions.truncate(limit);
+            test.phases.truncate(limit);
         }
     }
     // A cut is strictly shorter than the page already returned.

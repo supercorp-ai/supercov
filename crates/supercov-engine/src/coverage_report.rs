@@ -10796,6 +10796,12 @@ mod tests {
             Vec::new(),
         );
         manifest.unmeasured.push("declined".into());
+        let empty = create_coverage_view(&manifest, &[], "time").unwrap();
+        assert_eq!(empty.summary.unmeasured_obligations, Some(1));
+        assert_eq!(empty.decisions.len(), 1);
+        assert!(empty.tests.is_empty());
+        assert!(empty.phases.is_empty());
+
         let mut test = phase_snapshot();
         test.runtime[0].decisions = ["declined", "kept"]
             .map(|id| DecisionSnapshot {
