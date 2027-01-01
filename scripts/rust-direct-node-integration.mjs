@@ -160,6 +160,49 @@ try {
   assert.equal(commonjsAll.data.structurallyComplete, true);
   assert.equal(commonjsAll.data.coverage.statements.percentage, 100);
   assert.equal(commonjsAll.data.transport.backgroundServerRecords, 1);
+  // The files start the same asynchronous helper. The worker's test file
+  // has left the stack by the time the callback registers the test.
+  writeFileSync(resolve(commonjsProject, 'src/dispatch.cjs'), [
+    'exports.dispatch = callback => setImmediate(() => callback());',
+    'exports.first = () => 1;',
+    'exports.second = () => 2;',
+  ].join('\n'));
+  writeFileSync(resolve(commonjsProject, 'tests/helper.cjs'), [
+    "const test = require('node:test');",
+    "const assert = require('node:assert/strict');",
+    "const api = require('../src/dispatch.cjs');",
+    'module.exports = (key, value) => api.dispatch(() => {',
+    '  for (let i = 0; i < 2; i++) test.after(() => {});',
+    "  test('shared callback', () => assert.equal(api[key](), value));",
+    '});',
+  ].join('\n'));
+  const files = ['first', 'second'].map((key, index) => {
+    const file = `tests/${key}.test.cjs`;
+    writeFileSync(resolve(commonjsProject, file), `require('./helper.cjs')('${key}', ${index + 1});\n`);
+    return file;
+  });
+  const callbacks = rust('__run-js-direct', {
+    root: commonjsProject,
+    command: [process.execPath, '--test', ...files],
+    runId: 'rust-direct-callbacks',
+    startedAt: '2026-08-25T00:00:02.000Z',
+  });
+  assert.equal(callbacks.exitCode, 0, callbacks.output);
+  const callbackSummary = rust('__query-stored-run', {
+    root: commonjsProject,
+    query: { runId: callbacks.runId, filter: 'all', command: 'summary' },
+  });
+  assert.equal(callbackSummary.data.tests, 2);
+  assert.equal(callbackSummary.data.setups, 4);
+  const owners = [2, 3].map(line => {
+    const hit = rust('__query-stored-run', {
+      root: commonjsProject,
+      query: { runId: callbacks.runId, filter: 'passed', command: 'line', file: 'src/dispatch.cjs', line, offset: 0, limit: 20 },
+    });
+    assert.deepEqual(hit.data.tests.map(t => t.name), ['shared callback']);
+    return hit.data.tests[0].id;
+  });
+  assert.notEqual(owners[0], owners[1]);
   console.log(
     '[rust-direct-node] Rust owns complete ESM and CommonJS direct node:test runs through query',
   );

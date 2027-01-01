@@ -1,0 +1,1 @@
+- Node.js keeps tests from separate files distinct when a library calls a shared test helper asynchronously. Repeated setup hooks at the same location also keep separate evidence.

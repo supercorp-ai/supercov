@@ -12,6 +12,7 @@ import {
   encodeCoverageScope,
 } from "../../runtime/javascript/transport.cjs";
 import { inferTestProvenance, specFile, testTags } from "../../runtime/javascript/provenance.cjs";
+import { measuredFiles } from "../../runtime/javascript/processStart.cjs";
 import { registrationLocation } from "../../runtime/javascript/runnerEvidence.cjs";
 import {
   discoverWorkspaceMapping,
@@ -67,6 +68,49 @@ test("a test is in the file that led to it, past a library, a helper and the mod
     Error.stackTraceLimit = limit;
     if (context === undefined) delete process.env.NODE_TEST_CONTEXT;
     else process.env.NODE_TEST_CONTEXT = context;
+  }
+});
+
+test("a mapped callback keeps its worker file without guessing a line", () => {
+  const format = Error.prepareStackTrace;
+  const entry = process.argv[1];
+  const root = resolve("sample");
+  const copy = resolve(root, "copy");
+  const file = resolve(copy, "test", "one.js");
+  const saved = new Map(["SUPERCOV_PROJECT_ROOT", "SUPERCOV_SOURCE_PROJECT_ROOT", "NODE_TEST_CONTEXT"]
+    .map(key => [key, process.env[key]]));
+  const sources = measuredFiles();
+  const name = "lib/callback.js";
+  const present = sources.has(name);
+  const at = (...frames) => {
+    Error.prepareStackTrace = () => ["Error", ...frames.map(frame => `    at ${frame}`)].join("\n");
+    return registrationLocation();
+  };
+  try {
+    process.env.NODE_TEST_CONTEXT = "child-v8";
+    process.env.SUPERCOV_PROJECT_ROOT = copy;
+    process.env.SUPERCOV_SOURCE_PROJECT_ROOT = root;
+    process.argv[1] = file;
+    const helper = `${resolve(copy, "test", "helper.js")}:3:2`;
+    const outer = resolve(root, name);
+    const callback = `${outer}:84:11`;
+    sources.delete(name);
+    assert.equal(at(helper, callback).test.file, outer);
+    sources.add(name);
+    assert.deepEqual(at(helper, callback).test, { file });
+    assert.deepEqual(at(helper, `${file}:2:7`, callback).test, { file, line: 2, column: 7 });
+    assert.equal(at(helper, callback, "Module._compile (node:internal/modules/cjs/loader:1:2)").test.file, outer);
+    process.env.NODE_TEST_CONTEXT = "";
+    assert.equal(at(helper, callback).test.file, outer);
+  } finally {
+    if (!present) sources.delete(name);
+    else sources.add(name);
+    process.argv[1] = entry;
+    Error.prepareStackTrace = format;
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 

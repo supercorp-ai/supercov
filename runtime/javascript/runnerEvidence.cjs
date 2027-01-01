@@ -3,7 +3,7 @@ const { findSourceMap } = require("node:module");
 const { basename, dirname, isAbsolute, join, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const { appendEvidenceRecord, atomicWriteFileSync, sha256Hex, writeFileWhole } = require("./atomic.cjs");
-const { SHARES_FILES, SYNCS_EACH_TEST, appendJsonLineSync, callSites, files, heldFile, isMeasured, localFile, maps, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
+const { SHARES_FILES, SYNCS_EACH_TEST, appendJsonLineSync, callSites, files, heldFile, isMeasured, localFile, maps, measuredFiles, part, pathOf, processInstanceToken, writeNodeTestProcessTime } = require("./processStart.cjs");
 const { inferTestProvenance, testTags } = require("./provenance.cjs");
 const { closeSync, fsyncSync, openSync, readFileSync } = files;
 const [major, minor] = process.versions.node.split(".").map(Number);
@@ -237,15 +237,35 @@ function projectFileOf(site) {
     return file !== undefined && projectFile(file) ? file : undefined;
 }
 const isLoader = (site) => String(site.getFileName()).startsWith("node:internal/modules/");
+// A measured library can call back into a helper after the file that
+// started it left the stack. The outer frame then points into the checkout
+// through the library's source map. The worker knows which test file ran,
+// but there is no registration line in that file to report.
+function callbackWorker(place) {
+    if (typeof Bun !== "undefined" || process.env.NODE_TEST_CONTEXT !== "child-v8")
+        return undefined;
+    const worker = process.argv[1];
+    const copy = process.env.SUPERCOV_PROJECT_ROOT;
+    const root = process.env.SUPERCOV_SOURCE_PROJECT_ROOT;
+    const outer = pathOf(place.file);
+    if (!worker || !copy || !root || !worker.startsWith(copy + sep) ||
+        !outer?.startsWith(root + sep) || outer.startsWith(copy + sep) ||
+        !measuredFiles().has(outer.slice(root.length + 1).split(sep).join("/")))
+        return undefined;
+    return worker;
+}
 // The place in the test file, by the frames of a call that registers a test,
 // and whether they led through one file of the project's alone.
 function registeredIn(sites) {
     let found;
     let file;
     let files = 0;
+    let loaded = false;
     for (const site of sites) {
-        if (isLoader(site))
+        if (isLoader(site)) {
+            loaded = true;
             break;
+        }
         const from = projectFileOf(site);
         if (from !== undefined && from !== file) {
             found = site;
@@ -253,7 +273,13 @@ function registeredIn(sites) {
             files += 1;
         }
     }
-    return { place: found && placeOf(found), only: files === 1 ? file : undefined };
+    const place = found && placeOf(found);
+    const worker = files > 1 && !loaded && callbackWorker(place);
+    if (worker) {
+        const entry = sites.find(site => pathOf(site.getFileName()) === worker);
+        return { place: entry ? placeOf(entry) : { file: worker } };
+    }
+    return { place, only: files === 1 ? file : undefined };
 }
 // Whether these two frames, or one where a call has no more, tell all there
 // is: the second is Node loading the first's file, or the node:test adapter
@@ -309,14 +335,22 @@ function registrationLocation(boundary = registrationLocation, within = undefine
     }
     const caller = frameLocation(lines[0]?.trim()) ?? {};
     let test;
+    let several = false;
     for (const line of lines) {
         const entry = line.trim();
-        if (LOADER_FRAME.test(entry))
+        if (LOADER_FRAME.test(entry)) {
+            several = false;
             break;
+        }
         const location = frameLocation(entry);
-        if (location && projectFile(location.file) && location.file !== test?.file)
+        if (location && projectFile(location.file) && location.file !== test?.file) {
+            several = test !== undefined;
             test = location;
+        }
     }
+    const worker = several && callbackWorker(test);
+    if (worker)
+        test = lines.map(line => frameLocation(line.trim())).find(frame => pathOf(frame?.file) === worker) ?? { file: worker };
     return { caller: toldByNode(boundary) ?? caller, test: test ?? runningTest(caller) };
 }
 // SUPERCOV_DURABLE_EVIDENCE_EACH_TEST=1 asks for all a finished test recorded
