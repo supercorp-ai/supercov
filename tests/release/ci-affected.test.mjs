@@ -3,7 +3,7 @@
 // by the name libtest runs it by.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { rustTests, testsInFiles } from '../../scripts/ci-affected.mjs';
+import { plan, rustTests, sliceTests, testsInFiles } from '../../scripts/ci-affected.mjs';
 
 test('a Rust file names its tests by their path in the test binary', () => {
   const source = [
@@ -181,4 +181,25 @@ test("a push to main reusing its pull request's pass in full skips every fast-ti
     assert.deepEqual([job.run, job.mode], [false, 'skip'], name);
     assert.match(job.why, /passed in full/u, name);
   }
+});
+
+test('full and affected Self Coverage divide the tests among only the slices they start', () => {
+  const full = plan('self-coverage', undefined, { platforms: 'all', mode: 'full', reason: 'main' }, []).jobs.measure;
+  const affected = (names) => plan('self-coverage', {
+    json: { summary: { tests: 5000 } }, names, files: [],
+  }, { platforms: 'linux', mode: 'map' }, []);
+  const names = Array.from({ length: 5000 }, (_, i) => `synthetic_test_${i}`);
+  const { jobs: { measure }, selection } = affected(names);
+  assert.equal(full.mode, 'full');
+  assert.equal(measure.mode, 'partial');
+  for (const job of [full, measure]) {
+    assert.equal(job.slices, 12);
+    assert.deepEqual(job.matrix.slice, Array.from({ length: job.slices }, (_, i) => i));
+  }
+  const picked = measure.matrix.slice.flatMap((i) => sliceTests(selection, i, measure.slices));
+  assert.deepEqual(picked.sort(), [...names].sort());
+  const small = affected(names.slice(0, 2)).jobs.measure;
+  assert.equal(small.slices, 1);
+  assert.deepEqual(small.matrix.slice, [0]);
+  assert.equal(affected([]).jobs.measure.run, false);
 });
