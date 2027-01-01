@@ -187,6 +187,19 @@ def check_edit(clean, edit, file):
         raise ValueError("test names or outcomes changed after a comment-only edit")
 
 
+def check_totals(tool, summary, statuses):
+    # A cached decision can appear in the export even when the edited
+    # pass did not rerun it. Compare verdicts, not the number rerun.
+    labels = {"killed", "timeout", "survived", "noCoverage"}
+    if tool == "mutant":
+        labels.update(("killedByGolden", "noTests", "invalid", "skipped", "pending"))
+    else:
+        labels.update(("equivalent", "error", "unviable", "unplaceable"))
+    counts = Counter("noCoverage" if s == "no-coverage" else s for s in statuses)
+    if counts.keys() - labels or any(summary.get(name, 0) != counts[name] for name in labels):
+        raise ValueError(f"{tool} summary disagrees with the exported verdicts")
+
+
 def read_stage(out, stage, times):
     by_tool = {row["tool"]: row for row in times if row["stage"] == stage}
     a, b = by_tool["mutant"], by_tool["supercov"]
@@ -201,6 +214,7 @@ def read_stage(out, stage, times):
     # A --file pass exports the whole plan, including untouched files.
     candidate = [m for m in rows(out / f"{stage}-supercov.jsonl") if not b["file"] or m["file"] == b["file"]]
     if (not reference or rival["summary"]["total"] != len(reference)
+            or not all(m.get("key") for m in reference) or len({m["key"] for m in reference}) != len(reference)
             or any(m["status"] in ("pending", "skipped") or (a["file"] and m["file"] != a["file"])
                    for m in reference)):
         raise ValueError("incomplete or out-of-scope mutant report")
@@ -208,8 +222,10 @@ def read_stage(out, stage, times):
     # a strong pass belongs to the test process and can reflect a kill.
     if (not candidate or summary["error"] or any(summary["notRun"].values())
             or summary["mutants"] != len(candidate) or any(not m["strong"] for m in candidate)
-            or len({m["id"] for m in candidate}) != len(candidate)):
+            or not all(m.get("id") for m in candidate) or len({m["id"] for m in candidate}) != len(candidate)):
         raise ValueError("incomplete Supercov strong pass")
+    check_totals("mutant", rival["summary"], (m["status"] for m in reference))
+    check_totals("Supercov", summary, (m["strong"]["status"] for m in candidate))
     log = (out / f"{stage}-supercov.log").read_text()
     tests = measured_tests(log)
     roster = read_roster(out / f"{stage}-supercov-tests.json", b, result.get("run"), tests, candidate)

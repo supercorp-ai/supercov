@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from report import check_commands, measured_command, check_baseline, check_edit, compare, measured_tests, read_roster, read_stage, report
+from report import check_commands, measured_command, check_baseline, check_edit, compare, measured_tests, read_roster, read_stage, check_totals, report
 
 BASELINE = dict(testFiles=["test/request_test.dart"], failures=[], excludedTestFiles={})
 LOG = "[supercov] Dart coverage: 12 test(s) across 3 source file(s)\n"
@@ -148,17 +148,28 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(result["mutantOnly"], refs)
             self.assertEqual(result["supercovOnly"], candidates)
 
+    def test_exported_verdicts_match_the_totals_even_when_some_were_reused(self):
+        check_totals("Supercov", dict(ran=1, killed=2, noCoverage=1), ["killed", "killed", "no-coverage"])
+        check_totals("mutant", dict(killedByGolden=1, invalid=1), ["killedByGolden", "invalid"])
+        for tool, summary, statuses in [
+                ("Supercov", dict(killed=1), ["timeout"]),
+                ("mutant", dict(noTests=1), ["noCoverage"]),
+                ("mutant", dict(killed=1, invalid=1), ["killed"]),
+                ("Supercov", dict(other=1), ["other"])]:
+            with self.subTest(tool=tool, summary=summary), self.assertRaisesRegex(ValueError, "summary"):
+                check_totals(tool, summary, statuses)
+
     def test_edit_uses_only_the_named_file_and_checks_the_strong_count(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder)
             times = [dict(stage="edit", tool=tool, file=FILE, seconds=2) for tool in ("supercov", "mutant")]
             (out / "edit-mutant").mkdir()
             (out / "edit-mutant" / "report.json").write_text(json.dumps(
-                dict(baseline=BASELINE, summary=dict(total=1), mutants=[REFERENCE])))
+                dict(baseline=BASELINE, summary=dict(total=1, killed=1), mutants=[dict(REFERENCE, key="op1")])))
             (out / "edit-supercov.log").write_text(LOG)
             (out / "edit-supercov.jsonl").write_text(json.dumps(CANDIDATE) + "\n" + json.dumps(dict(file="other", strong=None)))
             for count in (1, 2):
-                summary = dict(mutants=count, commandExitCode=1, error=0, notRun={})
+                summary = dict(mutants=count, commandExitCode=1, timeout=1, error=0, notRun={})
                 (out / "edit-supercov.stdout").write_text(json.dumps(dict(summary=summary)))
                 if count == 1:
                     line, _ = read_stage(out, "edit", times)
@@ -177,11 +188,11 @@ class ReportTest(unittest.TestCase):
                           testRoster=1, testFiles=["test/request_test.dart"])]
             (out / "clean-supercov.log").write_text(LOG.replace("12", "1"))
             (out / "clean-supercov.stdout").write_text(json.dumps(dict(
-                run="original", summary=dict(mutants=1, error=0, notRun={}))))
+                run="original", summary=dict(mutants=1, timeout=1, error=0, notRun={}))))
             (out / "clean-supercov.jsonl").write_text(json.dumps(CANDIDATE))
             (out / "clean-mutant").mkdir()
             (out / "clean-mutant/report.json").write_text(json.dumps(dict(
-                baseline=BASELINE, summary=dict(total=1), mutants=[REFERENCE])))
+                baseline=BASELINE, summary=dict(total=1, killed=1), mutants=[dict(REFERENCE, key="op1")])))
             path = out / "clean-supercov-tests.json"
             tests = [["test/request_test.dart", "works", "passed"]]
             with self.assertRaisesRegex(ValueError, "missing"):
@@ -208,7 +219,13 @@ class ReportTest(unittest.TestCase):
                 read_stage(out, "clean", times)
             for status in ("pending", "skipped"):
                 path.write_text(json.dumps(dict(baseline=BASELINE, summary=dict(total=1),
-                                                mutants=[dict(REFERENCE, status=status)])))
+                                                mutants=[dict(REFERENCE, key="op1", status=status)])))
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    read_stage(out, "clean", times)
+
+            for mutants in [[REFERENCE], [dict(REFERENCE, key="op1")] * 2]:
+                path.write_text(json.dumps(dict(baseline=BASELINE, summary=dict(total=len(mutants)),
+                                                mutants=mutants)))
                 with self.assertRaisesRegex(ValueError, "incomplete"):
                     read_stage(out, "clean", times)
 
