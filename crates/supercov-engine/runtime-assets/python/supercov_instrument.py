@@ -20,9 +20,6 @@ from supercov_probes import LAST, MARK, OWN, PROBE_NAMES, FileProbes, SiteProbes
 # A function whose statements are in more blocks than this keeps its
 # hits as they are: the compiler allows twenty, and one more is needed for theirs.
 MOST_BLOCKS = 16
-# How many hits a function has in its loops for which taking its slot once
-# costs less than fetching it for each.
-FEWEST_REPEATED = 2
 # `match` is newer than the oldest interpreter.
 _CASE = getattr(ast, "match_case", ast.ExceptHandler)
 
@@ -692,7 +689,10 @@ class _Inserter(ast.NodeTransformer):
         repeated: list = []
         suspends: list = []
         self._hits_of(body, once, repeated, suspends)
-        if len(repeated) < FEWEST_REPEATED:
+        # A caller may repeat the whole function. For a loop with a single
+        # probe, share the lookup when three other probes can reuse it.
+        # Leave such a short loop alone if it must refresh after a yield.
+        if not repeated or (len(repeated) == 1 and (len(once) < 3 or suspends)):
             return
         own, last, mark = (self.hits + name for name in (OWN, LAST, MARK))
         line, column = body[position].lineno, body[position].col_offset

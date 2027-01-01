@@ -808,6 +808,21 @@ for _ in range(2):
     assert called() == called() == 5
     assert set(slot) == {2, 3, 4, 5, 6}
 
+# A single store in the loop can also repeat across calls. An empty
+# first call must not claim the body or suppress a later arrival.
+tree = instrument("""def total(items):
+    result = 0
+    for i in items:
+        result += i
+    return result
+""")
+exec(compile(tree, 'file.py', 'exec'))
+for _ in range(2):
+    slot = Counting()
+    slot.mark = object()
+    assert total([]) == 0 and set(slot) == {2, 3, 5}
+    assert total([2, 3]) == 5 and set(slot) == {2, 3, 4, 5}
+
 # A yield inside a larger expression cannot be wrapped on its own.
 for expression in ['result = yield y', 'yield (yield y)']:
     tree = instrument(source.replace('yield y', expression))
