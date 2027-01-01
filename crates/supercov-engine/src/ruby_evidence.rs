@@ -248,6 +248,13 @@ struct Identity {
     phase: String,
 }
 
+impl Identity {
+    // The leading fields in the derived order, before the phase.
+    fn attempt(&self) -> (&String, &String, usize) {
+        (&self.worker, &self.test, self.retry)
+    }
+}
+
 /// (worker, test, retry) -> [(phase, outcome, xfail)]
 type OutcomesByAttempt = BTreeMap<(String, String, usize), Vec<(String, String, bool)>>;
 /// (worker, test, retry) -> runner that reported the attempt
@@ -1316,15 +1323,19 @@ pub fn ruby_coverage_model() -> CoverageModelDeclaration {
 }
 
 fn phase_id(run: &str, identity: &Identity) -> String {
+    id_for_phase(
+        run,
+        &identity.worker,
+        &identity.test,
+        identity.retry,
+        &identity.phase,
+    )
+}
+
+fn id_for_phase(run: &str, worker: &str, test: &str, retry: usize, phase: &str) -> String {
     stable_id(
         "ruby-phase",
-        &[
-            run,
-            &identity.worker,
-            &identity.test,
-            &identity.retry.to_string(),
-            &identity.phase,
-        ],
+        &[run, worker, test, &retry.to_string(), phase],
     )
 }
 
@@ -1390,13 +1401,20 @@ impl<'a, T: Ord> Ordered<'a, T> {
 
     /// The ranks of those at `places`, in order, each once.
     fn ranks(&self, places: &[u32]) -> Vec<u32> {
-        let mut ranks = places
-            .iter()
-            .map(|place| self.ranks[*place as usize])
-            .collect::<Vec<_>>();
-        ranks.sort_unstable();
-        ranks.dedup();
-        ranks
+        let ranks = places.iter().map(|place| self.ranks[*place as usize]);
+        // A phase often visits much of the project. Mark these ranks once
+        // unless scanning the table would touch more words than we saw.
+        if places.len() < self.ranks.len().div_ceil(64) {
+            let mut ranks = ranks.collect::<Vec<_>>();
+            ranks.sort_unstable();
+            ranks.dedup();
+            return ranks;
+        }
+        let mut seen = crate::hits::Marks::new(self.ranks.len());
+        for rank in ranks {
+            seen.mark(rank);
+        }
+        seen.ordered()
     }
 }
 
@@ -1773,21 +1791,14 @@ fn build_from_evidence(
     let names = OrderedNames::new(&names);
     let vectors = Ordered::new(&vectors);
 
-    let mut identities_by_attempt =
-        BTreeMap::<(String, String, usize), Vec<(&Identity, &Observations)>>::new();
-    for (identity, observations) in &per_identity {
-        identities_by_attempt
-            .entry((
-                identity.worker.clone(),
-                identity.test.clone(),
-                identity.retry,
-            ))
-            .or_default()
-            .push((identity, observations));
-    }
-    let see = |identity: &Identity, observations: &Observations| {
-        snapshot(&names, &vectors, observations, &phase_id(run_id, identity))
-    };
+    // Both maps are ordered by worker, test and retry. Walk them together,
+    // keeping observations for attempts that never reported an outcome.
+    let observations = per_identity.iter().collect::<Vec<_>>();
+    let mut groups = observations
+        .chunk_by(|(a, _), (b, _)| a.attempt() == b.attempt())
+        .peekable();
+    let mut unfinished = Vec::new();
+    let see = |id: &str, observations: &Observations| snapshot(&names, &vectors, observations, id);
     let observed_runners = outcomes
         .keys()
         .map(|attempt| runners.get(attempt).expect("an outcome names its runner"))
@@ -1796,8 +1807,19 @@ fn build_from_evidence(
     // Each attempt's result stands alone: they are built side by side.
     let attempts = outcomes
         .into_iter()
-        .map(|(attempt, outcomes)| {
-            let identities = identities_by_attempt.remove(&attempt).unwrap_or_default();
+        .map(|(attempt, mut outcomes)| {
+            let key = (&attempt.0, &attempt.1, attempt.2);
+            while let Some(group) = groups.next_if(|group| group[0].0.attempt() < key) {
+                unfinished.push(group);
+            }
+            let identities = groups
+                .next_if(|group| group[0].0.attempt() == key)
+                .unwrap_or_default();
+            outcomes.sort_by_key(|(phase, _, _)| match phase.as_str() {
+                "setup" => 0,
+                "call" => 1,
+                _ => 2,
+            });
             (attempt, outcomes, identities)
         })
         .collect::<Vec<_>>();
@@ -1806,35 +1828,19 @@ fn build_from_evidence(
             let (worker, test, retry) = attempt;
             let retry = *retry;
             let runner = &runners[attempt];
-            let mut ordered = outcomes.iter().collect::<Vec<_>>();
-            ordered.sort_by_key(|(phase, _, _)| match phase.as_str() {
-                "setup" => 0,
-                "call" => 1,
-                _ => 2,
-            });
-            let mut phases = Vec::new();
-            let mut runtime = Vec::new();
-            let mut observed_phases = BTreeSet::new();
-            ordered
+            let mut phases = Vec::with_capacity(outcomes.len() + 1);
+            let mut runtime = Vec::with_capacity(attempt_identities.len());
+            outcomes
                 .iter()
                 .enumerate()
                 .for_each(|(position, (phase_name, outcome, xfail))| {
-                    observed_phases.insert(phase_name.clone());
-                    let identity = Identity {
-                        worker: worker.clone(),
-                        test: test.clone(),
-                        retry,
-                        phase: phase_name.clone(),
-                    };
-                    let observed = attempt_identities
+                    let id = id_for_phase(run_id, worker, test, retry, phase_name);
+                    if let Some((_, observations)) = attempt_identities
                         .iter()
-                        .find(|(candidate, _)| candidate.phase == phase_name.as_str())
-                        .map(|(identity, observations)| see(identity, observations));
-                    // What was observed of the phase names it.
-                    let id = observed
-                        .as_ref()
-                        .and_then(|seen: &RuntimeSnapshot| seen.phase_id.clone())
-                        .unwrap_or_else(|| phase_id(run_id, &identity));
+                        .find(|(candidate, _)| candidate.phase == *phase_name)
+                    {
+                        runtime.push(see(&id, observations));
+                    }
                     phases.push(CoveragePhase {
                         id,
                         kind: match phase_name.as_str() {
@@ -1853,7 +1859,6 @@ fn build_from_evidence(
                         }),
                         error: None,
                     });
-                    runtime.extend(observed);
                     if phase_name != "call" {
                         return;
                     }
@@ -1864,7 +1869,6 @@ fn build_from_evidence(
                         .iter()
                         .find(|(candidate, _)| candidate.phase == "assertion")
                     {
-                        observed_phases.insert("assertion".to_owned());
                         let id = phase_id(run_id, identity);
                         phases.push(CoveragePhase {
                             id: id.clone(),
@@ -1885,13 +1889,18 @@ fn build_from_evidence(
                             error: None,
                         });
                         // Its hits are part of its call phase's, read above.
-                        runtime.push(see(identity, observations));
+                        runtime.push(see(&id, observations));
                     }
                 });
             // A phase the runtime entered but the runner never reported (the worker
             // died inside it) is a failed phase with its evidence kept.
-            for (identity, observations) in attempt_identities {
-                if !observed_phases.contains(&identity.phase) {
+            for (identity, observations) in *attempt_identities {
+                // An assertion belongs to the call that reported it.
+                let phase = match identity.phase.as_str() {
+                    "assertion" => "call",
+                    name => name,
+                };
+                if !outcomes.iter().any(|(name, _, _)| name == phase) {
                     let id = phase_id(run_id, identity);
                     phases.push(CoveragePhase {
                         id: id.clone(),
@@ -1908,7 +1917,7 @@ fn build_from_evidence(
                         status: Some("failed".into()),
                         error: Some("the phase started but the runner reported no outcome".into()),
                     });
-                    runtime.push(see(identity, observations));
+                    runtime.push(see(&id, observations));
                 }
             }
             let status = if phases.iter().any(|phase| phase.error.is_some()) {
@@ -1975,7 +1984,8 @@ fn build_from_evidence(
         .next()
         .map_or(RSPEC_RUNNER, String::as_str)
         .to_owned();
-    for ((worker, test, retry), identities) in identities_by_attempt {
+    for identities in unfinished.into_iter().chain(groups) {
+        let (worker, test, retry) = identities[0].0.attempt();
         let runner = default_observed.clone();
         let mut phases = Vec::new();
         let mut runtime = Vec::new();
@@ -1999,7 +2009,7 @@ fn build_from_evidence(
                     status: Some("failed".into()),
                     error: Some("the phase started but the runner reported no outcome".into()),
                 });
-                runtime.push(see(identity, observations));
+                runtime.push(see(&id, observations));
             });
         // Only an outcome names a test's file, and this test reported none.
         let test_file = test.split("::").next().map(str::to_owned);
@@ -2007,7 +2017,7 @@ fn build_from_evidence(
             duration_ms: None,
             span: None,
             test_id: Some(test.clone()),
-            scope: Some(scope(run_id, &worker, &test, retry)),
+            scope: Some(scope(run_id, worker, test, retry)),
             test: test.clone(),
             // What the runner named, as the project names it. A runner
             // identity is not a path, so the old derivation stays only as a
@@ -3314,6 +3324,59 @@ pub(crate) mod tests {
     /// limitation takes the file's obligations out; and one naming an
     /// obligation the run does not have is refused.
     #[test]
+    fn joins_phases_across_workers_retries_and_missing_results() {
+        let manifest = build_ruby_obligations("lib/m.rb", b"x = 1\n", &mut 0)
+            .unwrap()
+            .manifest;
+        let mut evidence = Evidence {
+            interpreters: 1,
+            ..Evidence::default()
+        };
+        // Same name throughout. Unfinished attempts sort before, between and
+        // after the reported ones. One outcome has no observations at all.
+        for (worker, retry) in [("a", 0), ("a", 1), ("b", 0), ("b", 1), ("d", 0)] {
+            evidence.per_identity.insert(
+                Identity {
+                    worker: worker.into(),
+                    test: "same".into(),
+                    retry,
+                    phase: "call".into(),
+                },
+                Observations::default(),
+            );
+        }
+        for (worker, retry) in [("a", 1), ("b", 1), ("c", 0)] {
+            let key = (worker.to_owned(), "same".to_owned(), retry);
+            evidence.runners.insert(key.clone(), MINITEST_RUNNER.into());
+            evidence
+                .outcomes
+                .insert(key, vec![("call".into(), "passed".into(), false)]);
+        }
+        let run =
+            build_from_evidence(evidence, &manifest, "run-1", "now", 1, Path::new("")).unwrap();
+        let results = &run.request.raw_results;
+        assert_eq!(results.len(), 6);
+        for (result, (worker, retry, status, count)) in results.iter().zip([
+            ("a", 1, "passed", 1),
+            ("b", 1, "passed", 1),
+            ("c", 0, "passed", 0),
+            ("a", 0, "failed", 1),
+            ("b", 0, "failed", 1),
+            ("d", 0, "failed", 1),
+        ]) {
+            assert_eq!(result.scope, Some(scope("run-1", worker, "same", retry)));
+            assert_eq!(result.status.as_deref(), Some(status));
+            assert_eq!(result.runtime.len(), count);
+            assert_eq!(result.phases.len(), 1);
+            let id = id_for_phase("run-1", worker, "same", retry, "call");
+            assert_eq!(result.phases[0].id, id);
+            for observed in &result.runtime {
+                assert_eq!(observed.phase_id.as_ref(), Some(&id));
+            }
+        }
+    }
+
+    #[test]
     fn expected_failures_unreported_phases_and_limitations_read_as_what_they_are() {
         let source = "def f(a)\n  if a\n    1\n  else\n    0\n  end\nend\n";
         let mut probe = 0;
@@ -3459,6 +3522,21 @@ pub(crate) mod tests {
 
     /// What a phase saw is given in order and once, a decision's vectors
     /// together.
+    #[test]
+    fn orders_sparse_and_dense_phases_across_word_boundaries() {
+        let mut places = Numbered::default();
+        for n in (0..257).rev() {
+            places.place(n);
+        }
+        let order = Ordered::new(&places);
+        assert!(order.ranks(&[]).is_empty());
+        assert_eq!(order.ranks(&[256, 0, 256, 193]), [0, 63, 256]);
+        assert_eq!(
+            order.ranks(&[193, 128, 192, 256, 0, 193, 128, 1]),
+            [0, 63, 64, 128, 255, 256]
+        );
+    }
+
     #[test]
     fn a_snapshot_holds_each_thing_seen_once() {
         let mut names = Names::default();
