@@ -1,5 +1,10 @@
 [
   {
+    "file": "runtime/accessor-source.js",
+    "kind": "script",
+    "source": "const effects = []; const box = { get x() { return  42; }, set x(v) { effects.push(  v); } }; class Box { get y() { return  12; } set y(v) { effects.push(v  + 1); } } function run() { const a = Object.getOwnPropertyDescriptor(box, 'x'); const b = Object.getOwnPropertyDescriptor(Box.prototype, 'y'); box.x = 2; const item = new Box(); item.y = 3; return [a.get.toString(), String(a.set), String(b.get), b.set.toString(), box.x, item.y]; } function observe() { return effects; }"
+  },
+  {
     "file": "runtime/sloppy-with.js",
     "kind": "script",
     "source": "const effects = []; const scope = { left: true, right: true, value: 7 }; function run() { let result = 0; with (scope) { if (left && right) result = value; } return result; } function observe() { return effects; }"

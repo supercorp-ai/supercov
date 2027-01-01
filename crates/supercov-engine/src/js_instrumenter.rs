@@ -2634,6 +2634,11 @@ impl SourceReads<'_> {
             Expression::StaticMemberExpression(member) => {
                 self.properties.insert(member.property.name.to_string());
             }
+            Expression::ComputedMemberExpression(member) => {
+                if let Some(name) = member.static_property_name() {
+                    self.properties.insert(name.to_string());
+                }
+            }
             Expression::ParenthesizedExpression(inner) => self.read_property(&inner.expression),
             Expression::TSAsExpression(inner) => self.read_property(&inner.expression),
             Expression::TSNonNullExpression(inner) => self.read_property(&inner.expression),
@@ -2742,16 +2747,52 @@ impl<'a> Visit<'a> for SourceReads<'_> {
     }
 }
 
-/// The property a function is the value of: an object's method or property,
-/// a class's method or field.
-fn property_name_of_function<State>(context: &TraverseCtx<'_, State>) -> Option<String> {
-    let key = match context.parent() {
-        Ancestor::ObjectPropertyValue(property) => property.key(),
-        Ancestor::MethodDefinitionValue(method) => method.key(),
-        Ancestor::PropertyDefinitionValue(property) => property.key(),
-        _ => return None,
+/// Reading a property calls the getter. It does not expose the accessor
+/// function itself. A more complex getter could return a function declared
+/// in its body, whose source the caller would then see.
+fn returns_a_field(body: &[Statement<'_>]) -> bool {
+    let [Statement::ReturnStatement(returned)] = body else {
+        return false;
     };
-    key.static_name().map(|name| name.to_string())
+    let Some(mut value) = returned.argument.as_ref() else {
+        return false;
+    };
+    while let Expression::StaticMemberExpression(member) = value {
+        value = &member.object;
+    }
+    matches!(value, Expression::ThisExpression(_)) || value.is_literal()
+}
+
+/// A descriptor exposes the accessor functions as `get` and `set`. For
+/// ordinary methods and fields it is the property's own name that matters.
+fn reads_function_property<State>(
+    context: &TraverseCtx<'_, State>,
+    names: &HashSet<String>,
+    body: &[Statement<'_>],
+) -> bool {
+    use oxc_ast::ast::MethodDefinitionKind;
+    let (key, kind) = match context.parent() {
+        Ancestor::ObjectPropertyValue(property) => (property.key(), *property.kind()),
+        Ancestor::MethodDefinitionValue(method) => {
+            let kind = match method.kind() {
+                MethodDefinitionKind::Get => PropertyKind::Get,
+                MethodDefinitionKind::Set => PropertyKind::Set,
+                _ => PropertyKind::Init,
+            };
+            (method.key(), kind)
+        }
+        Ancestor::PropertyDefinitionValue(property) => (property.key(), PropertyKind::Init),
+        _ => return false,
+    };
+    let named = || {
+        key.static_name()
+            .is_some_and(|name| names.contains(name.as_ref()))
+    };
+    match kind {
+        PropertyKind::Set => names.contains("set"),
+        PropertyKind::Get => names.contains("get") || (named() && !returns_a_field(body)),
+        PropertyKind::Init => named(),
+    }
 }
 
 /// The bindings a function is reached through where it is defined: its own
@@ -3423,6 +3464,7 @@ impl<'s> SafetyScanner<'s> {
     fn enter_source_sensitive_function<State>(
         &mut self,
         span: Span,
+        body: &[Statement<'_>],
         bindings: Vec<SymbolId>,
         context: &TraverseCtx<'_, State>,
     ) {
@@ -3440,8 +3482,7 @@ impl<'s> SafetyScanner<'s> {
             || bindings
                 .iter()
                 .any(|symbol| self.source_reads.contains(symbol))
-            || property_name_of_function(context)
-                .is_some_and(|name| self.source_read_properties.contains(&name));
+            || reads_function_property(context, &self.source_read_properties, body);
         if sensitive {
             self.source_sensitive_functions.insert(span_key(span));
             let limitation = self.limitation(
@@ -3469,7 +3510,11 @@ impl<'s> SafetyScanner<'s> {
 impl<'a> Traverse<'a, ()> for SafetyScanner<'_> {
     fn enter_function(&mut self, node: &mut Function<'a>, context: &mut TraverseCtx<'a, ()>) {
         let bindings = bound_symbols(node.id.as_ref(), self.scoping, context);
-        self.enter_source_sensitive_function(node.span, bindings, context);
+        let body = node
+            .body
+            .as_ref()
+            .map_or(&[][..], |body| body.statements.as_slice());
+        self.enter_source_sensitive_function(node.span, body, bindings, context);
     }
 
     fn exit_function(&mut self, node: &mut Function<'a>, _context: &mut TraverseCtx<'a, ()>) {
@@ -3482,7 +3527,7 @@ impl<'a> Traverse<'a, ()> for SafetyScanner<'_> {
         context: &mut TraverseCtx<'a, ()>,
     ) {
         let bindings = bound_symbols(None, self.scoping, context);
-        self.enter_source_sensitive_function(node.span, bindings, context);
+        self.enter_source_sensitive_function(node.span, &[], bindings, context);
     }
 
     fn exit_arrow_function_expression(
@@ -16486,6 +16531,70 @@ export const r = v && w && q;
                 output.code
             );
         }
+    }
+
+    #[test]
+    fn reading_a_property_value_does_not_read_the_accessor_source() {
+        let source = concat!(
+            "export class Box { get token(): string { return this._token; } set token(v: string) { this._token = v; } }\n",
+            "export const box = { get name() { return 'abc'; }, set name(v) { this._name = v; } };\n",
+            "export const text = (b: Box) => b.token?.toString() ?? String(box.name);\n",
+        );
+        let output = super::instrument_direct_candidate(source, "src/value.ts").unwrap();
+        assert!(
+            output.coverage_limitations.is_empty(),
+            "{:?}",
+            output.coverage_limitations
+        );
+        let functions = output
+            .points
+            .iter()
+            .filter(|point| point.kind == "function");
+        assert_eq!(functions.count(), 5);
+    }
+
+    #[test]
+    fn reading_the_accessor_source_through_a_descriptor_keeps_the_body() {
+        let source = concat!(
+            "export const box = { get x() { return  42; }, set x(v) { this._x =  v; } };\n",
+            "export class Box { get y() { return  12; } set y(v) { this._y =  v; } }\n",
+            "const a = Object.getOwnPropertyDescriptor(box, 'x');\n",
+            "const b = Object.getOwnPropertyDescriptor(Box.prototype, 'y');\n",
+            "export const text = [a.get.toString(), String(a.set), String(b.get), b.set.toString()];\n",
+        );
+        let output = super::instrument_direct_candidate(source, "src/accessors.js").unwrap();
+        for body in [
+            "return  42;",
+            "this._x =  v;",
+            "return  12;",
+            "this._y =  v;",
+        ] {
+            assert!(output.code.contains(body), "{body}\n{}", output.code);
+        }
+        assert_eq!(output.coverage_limitations.len(), 4);
+    }
+
+    #[test]
+    fn reading_a_function_returned_by_a_getter_still_keeps_its_source() {
+        let source = concat!(
+            "const box = { get item() { return () =>  42; }, get nil() { return; }, get empty() {} };\n",
+            "export const text = [box.item.toString(), String(box.nil), String(box.empty)];\n",
+        );
+        let output = super::instrument_direct_candidate(source, "src/returned.js").unwrap();
+        assert!(output.code.contains("() =>  42"));
+        assert_eq!(output.coverage_limitations.len(), 3);
+    }
+
+    #[test]
+    fn reading_a_descriptor_by_a_literal_key_keeps_the_getter() {
+        let source = concat!(
+            "const box = { get x() { return  42; }, set x(v) { this._x = v; } };\n",
+            "const d = Object.getOwnPropertyDescriptor(box, 'x');\n",
+            "export const text = [String(d['get']), String(box[key])];\n",
+        );
+        let output = super::instrument_direct_candidate(source, "src/literal.js").unwrap();
+        assert!(output.code.contains("return  42;"));
+        assert_eq!(output.coverage_limitations.len(), 1);
     }
 
     #[test]
