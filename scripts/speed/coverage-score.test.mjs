@@ -318,6 +318,67 @@ test('one variable test cannot hide a repeatable change to another', (t) => {
   assert.equal(compareSamples(dir, false), 'different');
 });
 
+test('a changing test cannot hide a stable change in the manifest or a query', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const drop = (kind) => after && changed === kind;
+      const evidence = {
+        'manifest.json': [{ points: drop('point') ? [] : [{ id: 'one' }] }],
+        'tap.mcdc.jsonl': [{ testId: 'changing', hits: [name] }],
+      };
+      if (drop('manifest')) delete evidence['manifest.json'];
+      const mutants = { data: { mutants: [{ id: 'x', status: drop('verdict') ? 'survived' : 'killed' }] } };
+      const files = { data: { files: [{ file: 'a', covered: drop('line') ? 0 : 1 }] } };
+      const test = { changing: { hits: [name] } };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence, files, mutants, test }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const change of ['point', 'manifest', 'verdict', 'line']) assert.equal(check(change), 'different', change);
+});
+
+test('one variable mutant cannot hide another mutant changing or disappearing', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const rows = [{ id: 'random', lineTests: [name] }];
+      if (!after || changed !== 'lost') {
+        rows.push({ id: 'other', status: after && changed === 'verdict' ? 'survived' : 'killed' });
+      }
+      const mutants = { data: { mutants: rows } };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ mutants }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const change of ['lost', 'verdict']) assert.equal(check(change), 'different', change);
+});
+
+test('a variable test still needs the same duplicate count and comparison outcomes', (t) => {
+  const dir = samplesDirectory(t);
+  const check = (changed) => {
+    for (const name of ['before', 'before-2', 'supercov', 'supercov-2']) {
+      const after = name.startsWith('supercov');
+      const outcomes = [name, 'eq'];
+      if (!after || changed !== 'comparison') outcomes.push('gt');
+      if (after) outcomes.reverse();
+      const runtime = [{ comparisons: [{ id: 'x', outcomes }] }];
+      const rows = [{ test: 'example', runtime, hits: [name] }];
+      if (!after || changed !== 'count') rows.push({ test: 'example', hits: [name] });
+      if (name.endsWith('-2')) rows.reverse();
+      const evidence = { 'results/00000000/mcdc.json': rows };
+      writeFileSync(join(dir, name + '.json'), JSON.stringify({ evidence }));
+    }
+    return compareSamples(dir, false);
+  };
+  assert.equal(check('none'), 'variable');
+  for (const change of ['count', 'comparison']) assert.equal(check(change), 'different', change);
+});
+
 test('a changing hit cannot hide a consistent loss in the same test', (t) => {
   const dir = samplesDirectory(t);
   const check = (changed) => {

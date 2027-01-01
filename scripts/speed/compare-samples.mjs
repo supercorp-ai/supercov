@@ -41,10 +41,26 @@ function fingerprints(path) {
     byTest.get(key).push(digest(record));
   };
   visit(value, include);
+  // A mutant's candidates or verdict can change while another mutant
+  // varies with a random test. Check each identity independently.
+  for (const mutant of value.mutants?.data?.mutants ?? []) include(['mutant', mutant.id], mutant);
   const tests = Object.fromEntries([...byTest].map(([key, rows]) => [key, digest(rows.sort())]));
-  const all = createHash('sha256');
-  for (const chunk of answerChunks(value)) all.update(chunk);
-  return { all: all.digest('hex'), tests };
+  // Hash each view separately. A variable test can change the whole export
+  // even when a query or the build manifest differs in both pairs. Keep
+  // chunking large answers, including the complete evidence, as before.
+  const views = {};
+  for (const [name, view] of Object.entries(value)) {
+    const hash = createHash('sha256');
+    for (const chunk of answerChunks({ [name]: view })) hash.update(chunk);
+    views[name] = hash.digest('hex');
+  }
+  const stable = { ...views };
+  for (const name of ['manifest.json', 'coverage-model.json', 'frontend.json']) {
+    const records = value.evidence?.[name];
+    if (records) stable[name] = digest(records.map(digest));
+  }
+  for (const [key, rows] of byTest) stable[key] = rows.length;
+  return { all: digest(views), stable, tests };
 }
 
 // A test can take a random branch and lose a different branch every
@@ -70,6 +86,9 @@ function differentObservation(lines) {
     for (const field of ['status', 'expectedStatus', 'attribution', 'role']) include(field, record[field]);
     const inspect = (source, trace) => {
       for (const hit of trace.hits ?? []) include(source, 'hit', hit);
+      for (const entry of trace.comparisons ?? []) {
+        for (const outcome of entry.outcomes) include(source, 'comparison', entry.id, outcome);
+      }
       for (const kind of ['decisions', 'logicals']) {
         for (const entry of trace[kind] ?? []) {
           for (const vector of entry.vectors ?? []) include(source, kind, entry.id, vector);
@@ -106,6 +125,13 @@ export function compareSamples(directory, single) {
   const nextB = sample('supercov-2');
   if (a.all === nextA.all && b.all === nextB.all) {
     return a.all === b.all ? 'identical' : 'different';
+  }
+  // A missing view or attempt count is also a change. Only reject a
+  // difference here when each build agrees with itself on this field.
+  for (const key of new Set([...Object.keys(a.stable), ...Object.keys(b.stable)])) {
+    if (a.stable[key] === nextA.stable[key] && b.stable[key] === nextB.stable[key] && a.stable[key] !== b.stable[key]) {
+      return 'different';
+    }
   }
   // An unrelated test can vary even when another changed both times.
   const tests = new Set([...Object.keys(a.tests), ...Object.keys(b.tests)]);
