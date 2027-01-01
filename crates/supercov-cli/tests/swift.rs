@@ -1363,6 +1363,7 @@ public func advances() -> Bool { true }
 public func complete(_ callback: () -> Void) { callback() }
 public func catchesUp() -> Bool { true }
 public func hasNext() -> Bool { true }
+public func respondsOnTime() -> Bool { true }
 "#,
             ),
             (
@@ -1437,6 +1438,16 @@ final class SequenceTests: XCTestCase {
         if !hasNext() { _ = try attempts("firstItem") }
         XCTAssertTrue(hasNext())
     }
+
+    // The failed assertion occurs just once. A timeout on the
+    // isolated retry cannot confirm it. All later tries pass.
+    func testResponse() throws {
+        if !respondsOnTime() {
+            let n = try attempts("response")
+            if n == 2 { Thread.sleep(forTimeInterval: 60) }
+            XCTAssertGreaterThan(n, 1)
+        }
+    }
 }
 
 // The callback runs during coverage. This one test misses the call on
@@ -1485,12 +1496,14 @@ final class SequenceTests: XCTestCase {
             "10 RemoveSideEffects: killed",
             "11 SwapBooleanLiteral: survived",
             "12 SwapBooleanLiteral: killed",
+            "13 SwapBooleanLiteral: survived",
         ]
     );
     // The isolated assertion decides the edit before another full timeout.
     assert_eq!(std::fs::read(tries.root.join("blocked")).unwrap(), b"x");
     assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
     assert!(std::fs::read(tries.root.join("firstItem")).unwrap().len() >= 5);
+    assert!(std::fs::read(tries.root.join("response")).unwrap().len() >= 5);
     // A passing case on its own still leaves the whole group to retry.
     for name in ["second", "inconclusive"] {
         assert_eq!(std::fs::read(tries.root.join(name)).unwrap(), b"xx");

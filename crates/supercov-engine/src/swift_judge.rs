@@ -855,6 +855,38 @@ fn replay_pass(tried: Said, compare: impl FnOnce() -> Said) -> Said {
     }
 }
 
+/// A timeout cannot confirm an assertion failure, or vice versa. Stop
+/// when one result has recurred often enough or neither can still do so.
+fn retried(
+    each_time: bool,
+    mut run: impl FnMut(bool) -> Said,
+    separate: impl FnOnce(&[Said]) -> Said,
+) -> Said {
+    let mut failures = Vec::new();
+    let mut late = 0;
+    let mut other = None;
+    for left in (0..TRIED).rev() {
+        let answer = run(true);
+        match answer {
+            Said::Killed { .. } => failures.push(answer.clone()),
+            Said::Late(_) => late += 1,
+            _ => other = Some(answer.clone()),
+        }
+        let most = failures.len().max(late);
+        if most == OFTEN {
+            let always_failed = each_time && late == 0 && other.is_none();
+            if always_failed || (0..TRIED).all(|_| run(false) == Said::Survived) {
+                return answer;
+            }
+            break;
+        }
+        if most + left < OFTEN {
+            break;
+        }
+    }
+    other.unwrap_or_else(|| separate(&failures))
+}
+
 impl Trial<'_> {
     /// Judges every mutant, and says how many verdicts were in doubt.
     fn judge_all(&self, judged: &[Judged], workers: usize, limit: usize) -> usize {
@@ -1036,16 +1068,6 @@ impl Trial<'_> {
     /// is what makes them fail then: so they are to fail several times with it
     /// and never without it, unless they failed `each_time` and still do.
     fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
-        let (mut noticed, mut other) = (Vec::new(), Vec::new());
-        loop {
-            match self.tried(mutant) {
-                said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
-                said => other.push(said),
-            }
-            if noticed.len() == OFTEN || other.len() > TRIED - OFTEN {
-                break;
-            }
-        }
         let without = Judged {
             id: mutant.id,
             number: NONE,
@@ -1053,22 +1075,23 @@ impl Trial<'_> {
             outside: mutant.outside,
             guarded: false,
         };
-        let is_its_own = noticed.len() == OFTEN
-            && (other.len() < usize::from(each_time)
-                || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
-        // A selection that always fails with the change can also fail
-        // without it in an unrelated test. Check the named tests alone
-        // before discarding every failure of the selection.
-        if !is_its_own && other.is_empty() && mutant.tests.len() > 1 {
-            return apart(&noticed, |test, changed| {
-                let starts = self.starts_of(&[test], false);
-                starts.first().map_or(Ended::Short, |start| {
-                    self.one(start, if changed { mutant.number } else { NONE })
+        retried(
+            each_time,
+            |changed| self.tried(if changed { mutant } else { &without }),
+            |failures| {
+                // A different test can fail without the change. Check
+                // the named cases alone before dismissing the group.
+                if mutant.tests.len() < 2 {
+                    return Said::Survived;
+                }
+                apart(failures, |test, changed| {
+                    let starts = self.starts_of(&[test], false);
+                    starts.first().map_or(Ended::Short, |start| {
+                        self.one(start, if changed { mutant.number } else { NONE })
+                    })
                 })
-            });
-        }
-        let said = if is_its_own { noticed } else { other };
-        said.into_iter().next_back().unwrap_or(Said::Survived)
+            },
+        )
     }
 
     pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
@@ -1192,12 +1215,13 @@ impl Trial<'_> {
         })
     }
 
-    /// Whether `by` fails again with the mutant on, by itself.
+    /// Only another failure confirms a named kill. A timeout on the
+    /// isolated retry leaves the full selection to decide.
     fn again(&self, mutant: &Judged, by: Option<usize>) -> bool {
         by.is_some_and(|test| {
             let starts = self.starts_of(&[test], false);
             let mut ended = starts.iter().map(|start| self.one(start, mutant.number));
-            ended.any(|ended| matches!(ended, Ended::Failed(..) | Ended::Late(_)))
+            ended.any(|ended| matches!(ended, Ended::Failed(..)))
         })
     }
 
@@ -1731,6 +1755,46 @@ mod tests {
                 }
             }),
             None
+        );
+    }
+
+    #[test]
+    fn timeouts_and_failures_need_their_own_repeats() {
+        let failed = Said::Killed {
+            line: "issue".into(),
+            by: Some(0),
+        };
+        let late = Said::Late("busy".into());
+        let check = |each_time, sequence: &[&Said], expected, controls| {
+            let mut steps = sequence.iter();
+            let mut unchanged = 0;
+            let verdict = retried(
+                each_time,
+                |changed| {
+                    if changed {
+                        return (*steps.next().unwrap()).clone();
+                    }
+                    unchanged += 1;
+                    Said::Survived
+                },
+                |_| unreachable!(),
+            );
+            assert_eq!(steps.len(), 0);
+            assert_eq!(&verdict, expected);
+            assert_eq!(unchanged, controls);
+        };
+        let pass = Said::Survived;
+        check(false, &[&late, &late, &failed, &late], &late, TRIED);
+        check(true, &[&failed, &late, &failed, &failed], &failed, TRIED);
+        check(true, &[&pass, &failed, &failed, &failed], &failed, TRIED);
+        check(true, &[&failed, &failed, &failed], &failed, 0);
+        check(
+            false,
+            &[
+                &failed, &late, &failed, &late, &pass, &pass, &pass, &pass, &pass, &pass,
+            ],
+            &pass,
+            0,
         );
     }
 

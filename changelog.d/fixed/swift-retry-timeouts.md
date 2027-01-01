@@ -1,0 +1,1 @@
+- Swift mutation testing no longer counts a timeout as a repeat of an assertion failure. A test that failed once and then hung could make an edit look caught.

@@ -1072,14 +1072,17 @@ next pass builds on. Your command's tests run there without a mutant first.
 Then each mutant gets a test process of its own, with the mutant on from its
 start, that runs only the tests that reach it and ends at the first failure.
 
-A failure counts when the test that failed fails again by itself and the same
-tests pass without the mutant. A failure that also comes without a mutant now
-and then has to come back five times. One that does not come back each time
-counts when it comes in three of ten tries and in none of ten without the
-mutant: what a mutant breaks can hang on the order of a `Set`. Tests that only pass together with the
-rest of their suite run with it, and tests that need everything run as your own
-command runs them. A mutant is late
-when its tests are twice and are not without it.
+A failure counts when the test fails again on its own and the same tests pass
+without the mutant. If the isolated retry times out, Supercov retries the full
+selection. A failure that also occurs without the mutant has to recur five
+times with it. An intermittent failure counts if it occurs in three of ten
+tries with the mutant and none of ten without it. For example, a test may
+fail only for certain iteration orders of a `Set`. Supercov counts timeouts
+and failures separately throughout these retries.
+
+Tests that only pass together with the rest of their suite run with it.
+Tests that need everything run as your own command runs them. A mutant is
+late when its tests time out twice and pass without it.
 
 For a long selection of XCTest cases, Supercov can try a short group
 first. An early failure counts only when the same test fails alone with
