@@ -837,9 +837,7 @@ pub(crate) fn prepare_cpp_project(
         Some(planned) => planned,
         None => plan_all(&files.sources, sources, mutates, Some(state)),
     };
-    let (sources, planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
-    let texts = files.sources.iter().zip(sources.iter().map(Vec::as_slice));
-    let texts = texts.collect::<Vec<_>>();
+    let (sources, mut planned): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     let mut layout = state.json::<Layout>("layout.json");
     let taken = planned.iter().map(|file| file.taken);
     layout.place(&files.sources.iter().zip(taken).collect::<Vec<_>>());
@@ -861,25 +859,32 @@ pub(crate) fn prepare_cpp_project(
     let dropped = dropped.filter(|(file, (digest, _))| digests.get(file) == Some(digest));
     let dropped = dropped.collect::<Dropped>();
     let none = BTreeSet::new();
-    let items = texts.iter().zip(&planned).collect::<Vec<_>>();
-    let written = crate::threads::parallel_deep(&items, |((file, source), planned)| {
+    // Only the compiler wrapper needs the edits and function ranges after
+    // rewriting. Move them into its plan before writing files in parallel.
+    let items = files.sources.iter().zip(&sources).zip(&mut planned);
+    let items = items.map(|((file, source), planned)| {
         let plan = Plan {
-            digest: digests[*file].clone(),
-            first: layout.files[*file].0,
+            digest: digests[file].clone(),
+            first: layout.files[file].0,
             taken: planned.taken,
-            edits: planned.edits.clone(),
-            functions: planned.functions.clone(),
+            edits: std::mem::take(&mut planned.edits),
+            functions: std::mem::take(&mut planned.functions),
             runtime: runtime.clone(),
         };
+        (file, source.as_slice(), plan)
+    });
+    let items = items.collect::<Vec<_>>();
+    let written = crate::threads::parallel_deep(&items, |(file, source, plan)| {
         let dropped = dropped.get(*file).map_or(&none, |(_, dropped)| dropped);
-        let (written, _) = state.text(source, &plan, dropped);
-        let kept = state.keep_plan(file, &plan);
+        let (written, _) = state.text(source, plan, dropped);
+        let kept = state.keep_plan(file, plan);
         kept.and_then(|()| keep(&state.original(file), source))?;
         if written.text == *source {
             return Ok(None);
         }
         replace(&workspace.join(file), &written.text).map(|()| Some((*file).clone()))
     });
+    drop(items);
     let written = written.into_iter().collect::<Result<Vec<_>, _>>()?;
     let hooks = crate::threads::parallel_map(&files.tests, |file| {
         let name = file.rsplit('/').next().unwrap_or(file);
