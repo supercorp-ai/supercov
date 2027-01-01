@@ -255,7 +255,13 @@ impl Collector<'_> {
     /// it keeps a probe and the statement it precedes on one line so neither
     /// moves the other's reported position.
     fn store(&mut self, at: usize, probe: u64) {
-        self.edit(at, 100, format!("{HITS}[{probe}] = 2; "));
+        // Kotlin resolves an indexed assignment as a call to set. A static
+        // method with one argument gives its compiler less work at each site.
+        let text = match self.language {
+            JvmLanguage::Java => format!("{HITS}[{probe}] = 2; "),
+            JvmLanguage::Kotlin => format!("{RUNTIME_CLASS}.hit({probe}); "),
+        };
+        self.edit(at, 100, text);
     }
 
     fn add_point(&mut self, node: Node, kind: PointKind, label: Option<String>) {
@@ -2412,6 +2418,19 @@ class Outer {
     }
 
     #[test]
+    fn kotlin_passes_the_slot_of_each_statement_to_the_runtime() {
+        let source = "fun f(n: Int): Int {\n    val next = n + 1\n    return next\n}\n";
+        let (obligations, _) = kotlin(source);
+        let plain = rewrite_plain(source, &obligations.edits);
+        assert_eq!(obligations.probes.len(), 3);
+        let mut expected = source.to_owned();
+        for probe in obligations.probes.values().rev() {
+            expected.insert_str(probe.at, &format!("{RUNTIME_CLASS}.hit({}); ", probe.id));
+        }
+        assert_eq!(plain, expected);
+    }
+
+    #[test]
     fn a_kotlin_for_loop_records_whether_it_ran() {
         // The grammar puts a braced body straight under the loop. Looked for
         // one level further down, it was never found, and every Kotlin `for`
@@ -2761,7 +2780,10 @@ class Outer {
                 let line = source.lines().position(|line| line.ends_with("return a"));
                 assert_eq!(last.line, line.unwrap() + 1);
                 assert!(
-                    plain.contains(&format!("] = 2; {first}")),
+                    obligations
+                        .probes
+                        .keys()
+                        .any(|id| plain.contains(&format!("{RUNTIME_CLASS}.hit({id}); {first}"))),
                     "{first}: {plain}"
                 );
             }
@@ -2885,8 +2907,12 @@ class Outer {
             let (obligations, _) = kotlin(&source);
             let plain = rewrite_plain(&source, &obligations.edits);
             let statement = body.rsplit("  ").next().unwrap();
-            let (before, after) = plain
-                .split_once(&format!("= 2; {statement} }}"))
+            let (before, after) = obligations
+                .probes
+                .keys()
+                .find_map(|id| {
+                    plain.split_once(&format!("{RUNTIME_CLASS}.hit({id}); {statement} }}"))
+                })
                 .expect(&plain);
             assert!(before.contains("{ "), "{plain}");
             assert!(obligations.manifest.limitations.is_empty(), "{plain}");

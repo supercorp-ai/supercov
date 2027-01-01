@@ -55,6 +55,11 @@ public final class Supercov {
    */
   public static final int[] HITS = new int[PROBE_COUNT];
 
+  /** Kotlin statement probes call this in place of resolving an array assignment at each site. */
+  public static void hit(int slot) {
+    HITS[slot] = 2;
+  }
+
   private static int[] global = new int[0];
   // A single test can evaluate the same expression on several worker
   // threads. Only completed keys belong to the test. Keep each partial

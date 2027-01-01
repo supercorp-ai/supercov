@@ -2313,7 +2313,7 @@ object Holder {
     for line in instrumented.lines() {
         if let Some(contract) = line.find("contract {") {
             assert!(
-                line[..contract].find("HITS").is_none(),
+                !line[..contract].contains("com.supercorp.supercov.Supercov."),
                 "nothing is written before the contract: {line}"
             );
         }

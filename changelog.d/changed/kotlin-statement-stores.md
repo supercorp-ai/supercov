@@ -1,0 +1,1 @@
+- Kotlin statement probes now call a small Java method so the compiler resolves fewer array assignments.
