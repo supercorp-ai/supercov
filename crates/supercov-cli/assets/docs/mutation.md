@@ -1097,7 +1097,10 @@ one was slow in the original run. For larger selections it can try the
 two quickest cases that took at most 50 ms each. When XCTest reports
 which case it started last, Supercov tries the other case first.
 Each package test has one second to show a failure on its first
-isolated attempt. The remaining checks use their usual time limits.
+isolated attempt. If XCTest announced a running case in the group,
+this second starts when it announces the isolated case. Otherwise it
+starts at launch. The usual process limit still applies during setup.
+The remaining checks use their usual time limits.
 In an Xcode project Supercov can try just the quickest case, and
 only if it originally took at most 50 ms.
 

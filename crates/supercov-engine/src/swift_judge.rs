@@ -776,6 +776,30 @@ const SHORT_MS: u64 = 50;
 /// still needs all its repeats and controls at their usual deadlines.
 const QUICK_CHECK: Duration = Duration::from_secs(1);
 
+/// Only wait for a case to start if the group reported case names.
+/// A runner that buffers its output still gets a short process limit.
+#[derive(Clone, Copy)]
+enum QuickCheck {
+    FromLaunch,
+    FromCase,
+}
+
+fn first_check(running: Option<&str>) -> QuickCheck {
+    if running.is_some() {
+        QuickCheck::FromCase
+    } else {
+        QuickCheck::FromLaunch
+    }
+}
+
+fn deadlines(ordinary: Duration, quick: Option<QuickCheck>) -> (Duration, Option<Duration>) {
+    match quick {
+        None => (ordinary, None),
+        Some(QuickCheck::FromLaunch) => (ordinary.min(QUICK_CHECK), None),
+        Some(QuickCheck::FromCase) => (ordinary, Some(QUICK_CHECK)),
+    }
+}
+
 /// A short first group is worth its process only where a long selection
 /// follows it. Keep the plan's order within the group. Charge a millisecond
 /// even to tests that finished within a tick of the clock.
@@ -1040,7 +1064,7 @@ impl Trial<'_> {
             .find_map(|test| self.check_case(mutant, test, None))
     }
 
-    fn check_case(&self, mutant: &Judged, test: usize, first: Option<Duration>) -> Option<Said> {
+    fn check_case(&self, mutant: &Judged, test: usize, first: Option<QuickCheck>) -> Option<Said> {
         self.starts_of(&[test], false)
             .into_iter()
             .find_map(|start| {
@@ -1196,9 +1220,10 @@ impl Trial<'_> {
                     !self.built.package.is_project,
                     running.as_deref(),
                 );
+                let first = first_check(running.as_deref());
                 let kill = quick
                     .into_iter()
-                    .find_map(|test| self.check_case(mutant, test, Some(QUICK_CHECK)));
+                    .find_map(|test| self.check_case(mutant, test, Some(first)));
                 if let Some(kill) = kill.filter(|_| self.passes(&start)) {
                     return kill;
                 }
@@ -1399,12 +1424,12 @@ impl Trial<'_> {
         self.one_with_limit(start, mutant, None)
     }
 
-    fn one_with_limit(&self, start: &Start, mutant: u32, deadline: Option<Duration>) -> Ended {
+    fn one_with_limit(&self, start: &Start, mutant: u32, quick: Option<QuickCheck>) -> Ended {
         #[cfg(target_os = "macos")]
         if self.built.launch.project.is_some() {
             return self.one_hosted(start, mutant);
         }
-        let limit = deadline.unwrap_or_else(|| limit(self.factor, self.took(&start.tests)));
+        let (limit, case) = deadlines(limit(self.factor, self.took(&start.tests)), quick);
         let (ended, ran) = with_room(&self.room, self.shared, self.memory, |memory| {
             let mut command = Command::new(&start.program);
             command
@@ -1414,7 +1439,7 @@ impl Trial<'_> {
                 .envs(self.environment.iter().map(|(name, value)| (name, value)))
                 .env(MUTANT_VARIABLE, mutant.to_string());
             self.starts.fetch_add(1, Ordering::Relaxed);
-            observed(&mut command, limit, memory, true)
+            observed(&mut command, limit, memory, true, case)
         });
         match ended {
             Ended::Passed if ran < start.tests.len() => Ended::Short,
@@ -1576,7 +1601,7 @@ pub(crate) fn watched(
     memory: u64,
     stops: bool,
 ) -> (Ended, usize) {
-    observed(command, limit, memory, stops).unwrap_or_else(|| out_of_memory(memory))
+    observed(command, limit, memory, stops, None).unwrap_or_else(|| out_of_memory(memory))
 }
 
 fn out_of_memory(memory: u64) -> (Ended, usize) {
@@ -1611,10 +1636,16 @@ fn with_room(
 /// None means the process exceeded its share of memory.
 fn observed(
     command: &mut Command,
-    limit: Duration,
+    mut limit: Duration,
     memory: u64,
     stops: bool,
+    mut case: Option<Duration>,
 ) -> Option<(Ended, usize)> {
+    enum Notice {
+        Failure,
+        CaseDeadline(Duration),
+    }
+
     let failed = |line: String| Some((Ended::Failed(line, None), 0));
     let pipe = std::io::pipe();
     let pipe = pipe.and_then(|(read, write)| write.try_clone().map(|other| (read, write, other)));
@@ -1660,7 +1691,16 @@ fn observed(
         {
             let text = String::from_utf8_lossy(&line);
             let mut heard = hears.lock().expect("no thread panics");
-            heard.running = started_in(&text).or(heard.running.take());
+            if let Some(name) = started_in(&text) {
+                heard.running = Some(name);
+                // Charge the short attempt from the first XCTest case.
+                // Further announcements cannot move the deadline back.
+                if let Some(budget) = case.take() {
+                    let _ = tell.send(Notice::CaseDeadline(
+                        started.elapsed().saturating_add(budget),
+                    ));
+                }
+            }
             heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
             if !text.trim().is_empty() {
                 heard.last = text.trim().chars().take(300).collect();
@@ -1668,7 +1708,7 @@ fn observed(
             if stops && heard.failure.is_none() && says_failed(&text) {
                 let text = text.trim().chars().take(300).collect();
                 heard.failure = Some((text, heard.running.clone()));
-                let _ = tell.send(());
+                let _ = tell.send(Notice::Failure);
             }
             line.clear();
         }
@@ -1678,7 +1718,11 @@ fn observed(
     let status = loop {
         let mut poll = || child.try_wait().ok().flatten();
         let finished = match told.recv_timeout(LOOK) {
-            Ok(()) => break None,
+            Ok(Notice::Failure) => break None,
+            Ok(Notice::CaseDeadline(deadline)) => {
+                limit = limit.min(deadline);
+                poll()
+            }
             // Output often ends with the test. Keep polling if the test
             // closed its pipes early, without spinning on the closed channel.
             Err(mpsc::RecvTimeoutError::Disconnected) => poll().or_else(|| {
@@ -2217,6 +2261,51 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         watched(&mut command, Duration::from_secs(seconds), memory, stops)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_does_not_use_up_the_first_isolated_case() {
+        let process = Duration::from_secs(9);
+        let quick = Some(first_check(Some(".C/blocked")));
+        assert_eq!(deadlines(process, quick), (process, Some(QUICK_CHECK)));
+        assert_eq!(
+            deadlines(process, Some(first_check(None))),
+            (QUICK_CHECK, None)
+        );
+        assert_eq!(deadlines(process, None), (process, None));
+
+        let watch = |script: &str, whole, case| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            observed(&mut command, whole, u64::MAX, true, Some(case))
+                .unwrap()
+                .0
+        };
+        let brief = Duration::from_millis(40);
+        let slow_setup =
+            "sleep 0.2; printf \"Test Case 'C.check' started\\na.swift:1: error: no\\n\"";
+        assert_eq!(
+            watch(slow_setup, process, brief),
+            Ended::Failed("a.swift:1: error: no".into(), Some(".C/check".into()))
+        );
+        let stuck = "echo \"Test Case 'C.stuck' started\"; sleep 60";
+        let since = Instant::now();
+        let Ended::Late(_, name) = watch(stuck, process, brief) else {
+            panic!("the case must time out");
+        };
+        assert_eq!(name.as_deref(), Some(".C/stuck"));
+        assert!(since.elapsed() < process);
+        // A case announcement may shorten the ordinary limit, never extend it.
+        assert_eq!(
+            watch(stuck, Duration::from_secs(1), process),
+            Ended::Late("no end after 1 s".into(), Some(".C/stuck".into()))
+        );
+        // Even a process that never announces a case has a deadline.
+        assert_eq!(
+            watch("sleep 60", Duration::ZERO, process),
+            Ended::Late("no end after 0 s".into(), None)
+        );
     }
 
     #[cfg(unix)]
