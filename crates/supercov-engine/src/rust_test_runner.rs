@@ -256,7 +256,7 @@ fn rust_archive_result(
         provenance: raw.provenance.clone(),
         role: raw.role.clone(),
         attribution: raw.attribution.clone(),
-        phases: raw.phases.clone(),
+        phases: &raw.phases,
         browser: raw.browser.clone(),
         server: raw.server.clone(),
         span: raw.span,
