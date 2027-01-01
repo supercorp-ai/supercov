@@ -1,0 +1,1 @@
+- Python functions with a single coverage probe inside a loop can reuse the same recording slot for the rest of the function.
