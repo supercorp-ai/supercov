@@ -1,0 +1,1 @@
+- Go starts workers to assign probe numbers only for files that need new ones. When every file is unchanged, it also skips copying the saved instrumentation.
