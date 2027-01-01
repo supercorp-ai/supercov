@@ -9,6 +9,8 @@
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
 import { allPages } from './query-pages.mjs';
+import { readArchive } from './archive.mjs';
+import { dartResults, dartSaved } from './dart-results.mjs';
 import { failedCommands, goResults, goSaved, goTopLevel, junitCounts, median, score } from './coverage-score.mjs';
 import { compareSamples } from './compare-samples.mjs';
 import { spawnSync } from 'node:child_process';
@@ -148,11 +150,11 @@ const coverlet = ({ framework, tests, ...rest }) => {
 };
 
 // A package of a repository that holds many.
-const dart = (rest) => ({
+const dart = ({ test = 'dart test', ...rest }) => ({
   ...rest,
-  native: 'dart test --coverage-path=coverage/lcov.info --branch-coverage',
+  native: `${test} --coverage-path=coverage/lcov.info --branch-coverage`,
   setup: 'dart pub get',
-  test: 'dart test',
+  test,
 });
 
 const flutter = (rest) => ({
@@ -284,6 +286,9 @@ const projects = {
     test: 'vendor/bin/phpunit',
   },
   'dart-path': dart({
+    // io_test changes the process working directory while the map and set
+    // tests resolve relative paths. Run all files serially for every tool.
+    test: 'dart test -j 1',
     directory: 'pkgs/path', edit: 'lib/src/utils.dart',
     repo: 'https://github.com/dart-lang/core', ref: 'path-v1.9.1',
   }),
@@ -912,6 +917,8 @@ function timed(directory, command, kind, round, variant) {
 
 const verifyGo = process.env.SPEED_SCORE && name.startsWith('go-');
 const savedGo = new Map();
+const verifyDart = process.env.SPEED_SCORE && name.startsWith('dart-') && !name.startsWith('dart-flutter-');
+const savedDart = new Map();
 function measure(variant, round, kind) {
   if (variant === 'plain') {
     const before = configured(kind, plainDir, project.configure);
@@ -953,6 +960,13 @@ function measure(variant, round, kind) {
       return page;
     });
     savedGo.set(label, goSaved(data.tests));
+  }
+  if (verifyDart) {
+    const records = readArchive(join(dir, '.supercov', 'runs', run, 'evidence.raw.gz'));
+    const tests = dartSaved(records, run);
+    const label = `${kind}-${round}-${variant}-outcomes`;
+    writeFileSync(join(output, 'logs', `${label}.jsonl`), tests.join('\n') + '\n');
+    savedDart.set(label, tests);
   }
   record({ project: name, variant, round, kind, seconds, status, run, timings, firstQuery, checkout: basename(rootOf(variant)) });
   if (kind === 'warm' && round <= (process.env.SPEED_FULL_ANSWERS === '1' ? 0 : 1)) {
@@ -1021,6 +1035,23 @@ if (verifyGo) {
   for (const { label, path, args } of binaries) {
     assert.deepEqual(outcomes(dirs[label], `${path} ${args} -- ${project.test}`, label), expected, `${label} Go tests differ from plain`);
   }
+}
+
+// The JSON reporter collects a stack trace for every declaration. Only
+// request it after all rounds, in the plain and native checkouts.
+let dartTestCount;
+let dartMismatch;
+if (verifyDart) {
+  const expected = dartResults(shell(plainDir, `${project.test} --reporter=json`, 'verify-plain').stdout);
+  const covered = dartResults(shell(native, `${project.native} --reporter=json`, 'verify-native').stdout);
+  assert.equal(savedDart.size, binaries.length * (firstRounds + 1 + rounds + (project.edit ? rounds : 0)));
+  for (const [label, tests] of [['native', covered], ...savedDart]) {
+    if (tests.length !== expected.length || tests.some((test, i) => test !== expected[i])) {
+      dartMismatch = `Dart test identities or outcomes differ from plain in ${label} (${tests.length} vs ${expected.length})`;
+      break;
+    }
+  }
+  if (!dartMismatch) dartTestCount = expected.length;
 }
 
 // Diagnostics, apart from the timed rounds: where the measured run's time goes.
@@ -1132,6 +1163,8 @@ if (process.env.SPEED_SCORE) {
   const log = (label) => readFileSync(join(output, 'logs', `${label}.log`), 'utf8');
   const row = score(name, project.edit, all, log, { cold: firstRounds, second: 1, warm: rounds, edited: rounds });
   if (goTestCount) Object.assign(row, { goTestCount, goSavedTestCount });
+  if (dartTestCount) row.dartTestCount = dartTestCount;
+  if (dartMismatch && !row.reason) row.reason = dartMismatch;
   if (!row.reason && labels.includes('before')) {
     const single = rounds === 1 || process.env.SPEED_FULL_ANSWERS === '1';
     const comparison = compareSamples(join(output, 'answers'), single);

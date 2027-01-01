@@ -523,8 +523,12 @@ impl Relays {
         child: &mut std::process::Child,
         targets: RelayTargets,
         names: Option<&ConsoleNames>,
+        mut pipes: Option<&mut crate::cpp_streams::Pipes>,
     ) -> Self {
         let mut relays = Vec::new();
+        if let Some(pipes) = pipes.as_deref_mut() {
+            *pipes = Default::default();
+        }
         let Some(names) = names else {
             return Self(relays);
         };
@@ -533,16 +537,22 @@ impl Relays {
             relays.push(relay_terminal(terminal, names.clone()));
         }
         if let Some((pipe, to)) = targets.both {
-            crate::cpp_streams::given(&pipe);
+            if let Some(pipes) = pipes.as_deref_mut() {
+                pipes.given(&pipe);
+            }
             relays.push(relay(pipe, to, names.clone()));
             return Self(relays);
         }
         if let (Some(pipe), Some(to)) = (child.stdout.take(), targets.stdout) {
-            crate::cpp_streams::given(&pipe);
+            if let Some(pipes) = pipes.as_deref_mut() {
+                pipes.given(&pipe);
+            }
             relays.push(relay(pipe, to, names.clone()));
         }
         if let (Some(pipe), Some(to)) = (child.stderr.take(), targets.stderr) {
-            crate::cpp_streams::given(&pipe);
+            if let Some(pipes) = pipes {
+                pipes.given(&pipe);
+            }
             relays.push(relay(pipe, to, names.clone()));
         }
         Self(relays)
@@ -2211,6 +2221,8 @@ pub struct ProcessSupervisor {
     /// The first command's process, where it was started before all else was
     /// ready for it.
     early: std::sync::Mutex<Option<crate::early_start::EarlyStart>>,
+    /// The last command's output pipes, when a C or C++ run asks for them.
+    pipes: Option<std::sync::Mutex<crate::cpp_streams::Pipes>>,
 }
 
 #[cfg(unix)]
@@ -2220,6 +2232,7 @@ impl ProcessSupervisor {
             signals: SignalFlags::install()?,
             watchdog_program: None,
             early: Default::default(),
+            pipes: None,
         })
     }
 
@@ -2242,7 +2255,21 @@ impl ProcessSupervisor {
             signals: SignalFlags::install()?,
             watchdog_program: Some(watchdog_program),
             early: Default::default(),
+            pipes: None,
         })
+    }
+
+    /// The C or C++ test command runs last, after any build commands.
+    pub(crate) fn recording_pipes(mut self) -> Self {
+        self.pipes = Some(Default::default());
+        self
+    }
+
+    pub(crate) fn into_pipes(self) -> crate::cpp_streams::Pipes {
+        self.pipes
+            .expect("recording pipes")
+            .into_inner()
+            .expect("the pipes")
     }
 
     /// With the process of the first command there will be.
@@ -2280,7 +2307,16 @@ impl ProcessSupervisor {
         // This process's ends of a pipe the child was given go with the
         // command; held, the pipe would never end.
         drop(command);
-        let relays = Relays::start(&mut child, targets, spec.console.as_ref());
+        let mut pipes = self
+            .pipes
+            .as_ref()
+            .map(|last| last.lock().expect("the pipes"));
+        let relays = Relays::start(
+            &mut child,
+            targets,
+            spec.console.as_ref(),
+            pipes.as_deref_mut(),
+        );
         Ok((child, guard, marker, relays))
     }
 
@@ -2454,6 +2490,15 @@ impl ProcessSupervisor {
         })
     }
 
+    /// The process that made a pipe is known on Windows.
+    pub(crate) fn recording_pipes(self) -> Self {
+        self
+    }
+
+    pub(crate) fn into_pipes(self) -> crate::cpp_streams::Pipes {
+        crate::cpp_streams::Pipes::default()
+    }
+
     /// No command starts early here.
     pub(crate) fn with_early(self, _: Option<crate::early_start::EarlyStart>) -> Self {
         self
@@ -2497,7 +2542,7 @@ impl ProcessSupervisor {
         // This process's ends of a pipe the child was given go with the
         // command; held, the pipe would never end.
         drop(command);
-        let relays = Relays::start(&mut child, targets, spec.console.as_ref());
+        let relays = Relays::start(&mut child, targets, spec.console.as_ref(), None);
         let result = self.monitor(&mut child, options, writer);
         relays.finish();
         result
@@ -3938,6 +3983,50 @@ wait"#.into(),
         let mixed = request((false, Some(file)), (true, Some(users)));
         assert!(mixed.stdout.is_some() && mixed.stderr.is_none() && mixed.both.is_none());
         assert_eq!(mixed.terminals.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// One combined log and two separate ones both belong to the current
+    /// command. A previous command's pipes do not, even in the same build.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_last_commands_pipes_are_kept() {
+        use crate::cpp_streams::{Pipes, names};
+
+        let root = scratch_directory("command-pipes");
+        let mut pipes = Pipes::default();
+        let (before, _writer) = io::pipe().unwrap();
+        let previous = format!("1{}", names(&before)[0]);
+        for shared in [true, false] {
+            pipes.given(&before);
+            assert!(pipes.is_ours(&previous));
+            let out = std::fs::File::create(root.join("out")).unwrap();
+            let err = if shared {
+                out.try_clone().unwrap()
+            } else {
+                std::fs::File::create(root.join("err")).unwrap()
+            };
+            let mut command = Command::new("true");
+            let targets = Relays::request_for(&mut command, (false, Some(out)), (false, Some(err)));
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let current = if shared {
+                vec![names(&targets.both.as_ref().unwrap().0)]
+            } else {
+                vec![
+                    names(child.stdout.as_ref().unwrap()),
+                    names(child.stderr.as_ref().unwrap()),
+                ]
+            };
+            let console = ConsoleNames::default();
+            let relays = Relays::start(&mut child, targets, Some(&console), Some(&mut pipes));
+            assert!(child.wait().unwrap().success());
+            relays.finish();
+            for stream in current {
+                assert!(pipes.is_ours(&format!("1{}", stream[0])));
+            }
+            assert!(!pipes.is_ours(&previous));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
