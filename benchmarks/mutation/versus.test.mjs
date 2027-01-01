@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { joinMutants, readStrykerMutants, strykerDescriptor } from './supercov-join.mjs';
 import { compare, compareCommands, report } from './versus.mjs';
 
 test('distinguishes different, missing, ambiguous and undecided verdicts from agreement', () => {
@@ -10,7 +11,7 @@ test('distinguishes different, missing, ambiguous and undecided verdicts from ag
   const a = [mutant('1', 'NoCoverage'), mutant('2', 'Killed'), mutant('3', 'RuntimeError'), mutant('4', 'Timeout'), mutant('5', 'Killed'), mutant('5', 'Killed')];
   const b = [mutant('1', 'Survived'), mutant('2', 'Survived'), mutant('3', 'Killed'), mutant('4', 'Killed'), mutant('5', 'Killed'), mutant('6', 'Killed')];
   assert.deepEqual(compare(a, b), {
-    agree: 2, disagreements: ['2 (StrykerJS Killed, Supercov Survived)'], undecided: 1, unmatched: [2, 2], ambiguous: 1,
+    agree: 2, disagreements: ['2 (StrykerJS Killed, Supercov Survived)'], unresolved: ['3 (StrykerJS RuntimeError, Supercov Killed)'], unmatched: [2, 2], ambiguous: 1,
   });
 });
 
@@ -30,7 +31,7 @@ function fixture(t) {
     };
     write(name, 'result.json', results[name]);
     const path = `/tmp/${name}/mutation-bench/defu`;
-    write(name, 'tests.json', { numTotalTests: 1, numFailedTests: 0, testResults: [
+    write(name, 'tests.json', { success: true, numFailedTestSuites: 0, numTotalTests: 1, numFailedTests: 0, testResults: [
       { name: path + '/index.test.ts', assertionResults: [{ fullName: 'relative ' + path, status: 'passed' }] },
     ] });
     if (stryker) {
@@ -113,4 +114,65 @@ test('requires saved verdicts, counts and weak evidence to match each export', (
   verdict(name, 'killed');
   write(name, 'supercov-strong.mutants.jsonl', { id: 'src/index.ts:1:1-1:5:BooleanLiteral:false', strong: { status: 'survived' } });
   assert.match(report([dir]).excluded[0], /different exported verdict/);
+});
+
+test('does not pair the wrong edit when one candidate remains', () => {
+  const edit = (value) => ({
+    id: 'm-' + value, file: 'a.ts', span: '1:1-1:2', mutator: 'ConditionalExpression',
+    descriptor: value, replacement: value, rawReplacement: value,
+  });
+  const a = edit('true');
+  const b = edit('false');
+  assert.equal(joinMutants([a], [b]).pairs.length, 0);
+  for (const ours of [[a, b], [b, a]]) {
+    const { pairs, supercovOnly, strykerOnly } = joinMutants(ours, [b]);
+    assert.deepEqual(pairs, [[b, b]]);
+    assert.deepEqual(supercovOnly, [a]);
+    assert.deepEqual(strykerOnly, []);
+  }
+  const duplicate = { ...a, id: 'another' };
+  const collision = joinMutants([a, duplicate], [a, b]);
+  assert.equal(collision.pairs.length, 0);
+  assert.deepEqual(collision.ambiguous, [a.id, duplicate.id]);
+  assert.deepEqual(collision.strykerOnly, [a, b]);
+});
+
+test('preserves operators between comments and identifies typed method calls', () => {
+  const replacement = 'a === 1 /* ignored && */ || a === 2 /* end */';
+  const location = { start: { line: 1, column: 1 }, end: { line: 1, column: 7 } };
+  const [edit] = readStrykerMutants({ files: {
+    'a.ts': { source: 'a && b', mutants: [{ mutatorName: 'LogicalOperator', replacement, location }] },
+  } });
+  assert.match(edit.replacement, /\|\|a===2$/);
+  assert.equal(strykerDescriptor('LogicalOperator', '', replacement), '||');
+  assert.equal(strykerDescriptor('LogicalOperator', '', 'a // ||\n && b'), '&&');
+  assert.equal(strykerDescriptor('MethodExpression', 'items.filter<string>(test)', 'items'), 'removed');
+});
+
+test('keeps spaces in strings and patterns and tolerates JavaScript string escapes', () => {
+  const a = { id: 'pattern', mutator: 'Regex', replacement: '/ab/', descriptor: 'a b', rawReplacement: '/a b/' };
+  const b = { ...a, rawReplacement: '/ab/' };
+  const blank = { mutator: 'StringLiteral', replacement: '""', descriptor: 'empty', rawReplacement: '""' };
+  assert.equal(joinMutants([blank], [{ ...blank, rawReplacement: '" "' }]).pairs.length, 0);
+  assert.equal(joinMutants([a], [b]).pairs.length, 0);
+  assert.equal(joinMutants([a], [{ ...b, rawReplacement: '"a b"' }]).pairs.length, 1);
+  assert.equal(joinMutants([a], [{ ...b, rawReplacement: '"\\x41"' }]).pairs.length, 0);
+});
+
+test('rejects a changed replacement under an unchanged Supercov ID', () => {
+  const first = { id: 'a', status: 'Killed', rawReplacement: 'a + b' };
+  assert.throws(() => compareCommands([first], [{ ...first, rawReplacement: 'a - b' }]), /different replacement/);
+});
+
+test('rejects a baseline file that failed before registering any assertions', (t) => {
+  const { dir, write } = fixture(t);
+  const name = 'stryker-cold';
+  for (const failure of [{ success: false }, { numFailedTestSuites: 1 }, { suite: 'failed' }]) {
+    write(name, 'tests.json', { success: true, numFailedTestSuites: 0, numTotalTests: 1, numFailedTests: 0,
+      ...failure, testResults: [
+        { name: 'one.ts', status: 'passed', assertionResults: [{ fullName: 'one', status: 'passed' }] },
+        { name: 'two.ts', status: failure.suite ?? 'passed', assertionResults: [] },
+      ] });
+    assert.match(report([dir]).excluded[0], /failed baseline suite/);
+  }
 });
