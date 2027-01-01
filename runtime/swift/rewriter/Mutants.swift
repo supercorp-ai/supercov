@@ -43,6 +43,8 @@ final class Mutants: SyntaxVisitor {
   private var functions: [Range<Int>] = []
   /// The bodies where the compiler takes no edit.
   private var closed: [Range<Int>] = []
+  /// Range swaps set aside on a retry. The compiler did not single them out.
+  private var withheld = Set<Int>()
   private let source: [UInt8]
   private let config: any BuildConfiguration
   private let skip: Set<String>
@@ -58,7 +60,7 @@ final class Mutants: SyntaxVisitor {
   /// Turns what was found into edits: outer pieces first, so that they stay around inner ones.
   func finish() {
     for body in functions {
-      guard let group = edits.group("f:\(body.lowerBound)") else { closed.append(body); continue }
+      guard let group = bodyGroup(body) else { closed.append(body); continue }
       edits.before(body.lowerBound, [.begin(group)])
       edits.after(body.upperBound, [.end(group)])
     }
@@ -70,11 +72,30 @@ final class Mutants: SyntaxVisitor {
     for root in ordered { place(root) }
   }
 
+  /// Swapping ..< with ... changes the type of the range. In a generic
+  /// closure Swift can diagnose a different return, even a plain return nil.
+  /// Before losing the whole body, try its other changes together once.
+  private func bodyGroup(_ body: Range<Int>) -> Int? {
+    let key = "f:\(body.lowerBound)"
+    if let group = edits.group(key) { return group }
+    var ranges: [Int] = []
+    var other = false
+    for root in roots.values where body.lowerBound <= root.range.lowerBound && root.range.upperBound <= body.upperBound {
+      for change in root.changes where !skip.contains(change.key) {
+        if change.name == "SwapRangeOperator" { ranges.append(change.range.lowerBound) }
+        else { other = true }
+      }
+    }
+    guard other, !ranges.isEmpty, let group = edits.group(key + ":without-ranges") else { return nil }
+    withheld.formUnion(ranges)
+    return group
+  }
+
   private func place(_ root: Root) {
     let first = found.count
     let changes = root.changes.sorted { ($0.range.lowerBound, $0.name) < ($1.range.lowerBound, $1.name) }
     found += changes.enumerated().map { at, change in Mutant(start: change.range.lowerBound, end: change.range.upperBound, name: change.name, text: change.text, by: first + at, refused: skip.contains(change.key), guarded: change.guarded) }
-    let live = changes.indices.filter { !skip.contains(changes[$0].key) }
+    let live = changes.indices.filter { !found[first + $0].refused && !withheld.contains(changes[$0].range.lowerBound) }
     let at = "\(root.range.lowerBound):\(root.range.upperBound)"
     // A piece that cannot be chosen as a statement may still be as an expression.
     let style = skip.contains("r:\(at)") ? .choice : root.style
