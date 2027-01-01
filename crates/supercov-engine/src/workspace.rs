@@ -2786,6 +2786,44 @@ pub struct WorkspaceOutputBaseline {
     beside: Vec<(Whole, WorkspaceOutputBaseline)>,
 }
 
+impl WorkspaceOutputBaseline {
+    /// Walk both inventories in path order. Most files are unchanged, so
+    /// looking each one up in the other inventory twice costs the most
+    /// when the command has written the least.
+    fn changes<'a>(&'a self, current: &'a Self) -> (Vec<&'a PathBuf>, Vec<&'a PathBuf>) {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        let mut before = self.entries.iter();
+        let mut after = current.entries.iter();
+        let mut old = before.next();
+        let mut new = after.next();
+        let mut changed = Vec::new();
+        let mut deleted = Vec::new();
+        while let (Some((a, earlier)), Some((b, later))) = (old, new) {
+            match a.cmp(b) {
+                Less => {
+                    deleted.push(a);
+                    old = before.next();
+                }
+                Equal => {
+                    if earlier != later {
+                        changed.push(b);
+                    }
+                    old = before.next();
+                    new = after.next();
+                }
+                Greater => {
+                    changed.push(b);
+                    new = after.next();
+                }
+            }
+        }
+        changed.extend(new.into_iter().chain(after).map(|(path, _)| path));
+        deleted.extend(old.into_iter().chain(before).map(|(path, _)| path));
+        (changed, deleted)
+    }
+}
+
 /// What flowed back to the real project after the wrapped command finished.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CommandOutputSync {
@@ -2804,7 +2842,7 @@ pub struct CommandOutputSync {
 fn walk_output_files(
     workspace: &Path,
     directory: &Path,
-    entries: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
+    entries: &mut Vec<(PathBuf, (u64, SystemTime))>,
 ) -> Result<(), WorkspaceError> {
     // Take each name once. Sorting DirEntry values by file_name would
     // allocate another copy of both names for every comparison.
@@ -2846,7 +2884,7 @@ fn walk_output_files(
                 .strip_prefix(workspace)
                 .expect("a walked path is in the workspace")
                 .to_owned();
-            entries.insert(relative, (metadata.len(), modified));
+            entries.push((relative, (metadata.len(), modified)));
         }
     }
     Ok(())
@@ -2855,10 +2893,11 @@ fn walk_output_files(
 pub fn workspace_output_baseline(
     workspace: &Path,
 ) -> Result<WorkspaceOutputBaseline, WorkspaceError> {
-    let mut entries = BTreeMap::new();
+    // Build the map in bulk from the ordered walk.
+    let mut entries = Vec::new();
     walk_output_files(workspace, workspace, &mut entries)?;
     Ok(WorkspaceOutputBaseline {
-        entries,
+        entries: entries.into_iter().collect(),
         beside: Vec::new(),
     })
 }
@@ -3504,8 +3543,8 @@ fn sync_outputs(
     protected: &BTreeSet<PathBuf>,
 ) -> Result<CommandOutputSync, WorkspaceError> {
     let build_notes = |relative: &Path| records.join(relative).is_file();
-    let mut current = BTreeMap::new();
-    walk_output_files(workspace, workspace, &mut current)?;
+    let current = workspace_output_baseline(workspace)?;
+    let (written, deleted) = baseline.changes(&current);
     let mut sync = CommandOutputSync::default();
     // A file the command built FROM an instrumented source carries the
     // instrumentation with it. Copying that into the project would leave
@@ -3529,11 +3568,8 @@ fn sync_outputs(
     let mut gradle_projects = BTreeMap::new();
     let swift_builds = crate::swift_build::Outputs::of(workspace);
     let mut dotnet_builds = crate::csharp_project::Builds::of(workspace);
-    for (relative, state) in &current {
-        if baseline.entries.get(relative) == Some(state)
-            || run_state(relative)
-            || build_notes(relative)
-        {
+    for relative in written {
+        if run_state(relative) || build_notes(relative) {
             continue;
         }
         if !protected.contains(relative) {
@@ -3677,13 +3713,10 @@ fn sync_outputs(
         sync.synced += 1;
         sync.synced_paths.push(relative.clone());
     }
-    for relative in baseline.entries.keys() {
+    for relative in deleted {
         // Only what the project still has is worth a line: a rebuilt `.next`
         // that never left the workspace "deleted" files nobody can find.
-        if !current.contains_key(relative)
-            && fs::symlink_metadata(root.join(relative)).is_ok()
-            && !build_notes(relative)
-        {
+        if fs::symlink_metadata(root.join(relative)).is_ok() && !build_notes(relative) {
             sync.deleted_in_workspace.push(relative.clone());
         }
     }
@@ -6436,6 +6469,46 @@ mod tests {
             );
         }
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn output_changes_match_individual_lookups_in_both_directions() {
+        // Each path can be missing, unchanged, longer or newer.
+        let paths = ["z", "src/a", "src.js", "a"];
+        let inventories = (0..256)
+            .map(|mut n| {
+                let mut entries = BTreeMap::new();
+                for path in paths {
+                    let state = n % 4;
+                    n /= 4;
+                    if state > 0 {
+                        let time =
+                            UNIX_EPOCH + std::time::Duration::from_secs(u64::from(state == 3));
+                        entries.insert(PathBuf::from(path), (u64::from(state == 2), time));
+                    }
+                }
+                WorkspaceOutputBaseline {
+                    entries,
+                    beside: Vec::new(),
+                }
+            })
+            .collect::<Vec<_>>();
+        for before in &inventories {
+            for after in &inventories {
+                let written = after
+                    .entries
+                    .iter()
+                    .filter(|(path, state)| before.entries.get(*path) != Some(*state))
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>();
+                let deleted = before
+                    .entries
+                    .keys()
+                    .filter(|path| !after.entries.contains_key(*path))
+                    .collect::<Vec<_>>();
+                assert_eq!(before.changes(after), (written, deleted));
+            }
+        }
     }
 
     #[test]
