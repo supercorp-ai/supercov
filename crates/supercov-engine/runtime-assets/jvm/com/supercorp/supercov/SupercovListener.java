@@ -96,16 +96,21 @@ public final class SupercovListener implements TestExecutionListener {
   }
 
   /**
-   * A test that was never started, because a condition or assumption ruled it
-   * out. The platform reports it instead of a start/finish pair, so it is
-   * opened and closed here to leave a record that covers nothing — which is
-   * the truth, and more useful than the test's absence.
+   * JUnit announces a disabled class once. Its discovered tests are still in
+   * the plan, including nested tests. Filters have already removed any tests
+   * that were never selected.
    */
   @Override
   public void executionSkipped(TestIdentifier identifier, String reason) {
+    recordSkipped(identifier);
+    if (identifier.isContainer() && plan != null) {
+      plan.getDescendants(identifier).forEach(this::recordSkipped);
+    }
+  }
+
+  private void recordSkipped(TestIdentifier identifier) {
     if (identifier.isTest()) {
-      Supercov.enterTest(SupercovNames.name(plan, identifier), RUNNER, tags(identifier));
-      Supercov.exitTest("skipped");
+      Supercov.skipTest(SupercovNames.name(plan, identifier), RUNNER, tags(identifier));
     }
   }
 
