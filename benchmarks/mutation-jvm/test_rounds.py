@@ -33,8 +33,10 @@ class Rounds(unittest.TestCase):
                 "supercov-strong": dict(run=run, summary=summary),
                 "strong-mutation": dict(run=run, mutants={"edit": {"status": status}}),
             }
+            (pair / "pit.log").write_text(
+                '>> Generated 1 mutations Killed 1 (100%)\n>> Mutations with no coverage 0. Test strength 100%\n')
             (pair / "pit.xml").write_text(
-                '<mutations><mutation status="KILLED"><mutatedClass>A</mutatedClass>'
+                '<mutations><mutation detected="true" status="KILLED"><mutatedClass>A</mutatedClass>'
                 '<mutatedMethod>f</mutatedMethod><methodDescription>()V</methodDescription>'
                 '<mutator>B</mutator><indexes><index>1</index></indexes></mutation></mutations>')
             for name, value in records.items():
@@ -46,6 +48,57 @@ class Rounds(unittest.TestCase):
         report, _ = check(self.root, "sample", 2, True)
         self.assertEqual(report["pitChanged"], {"A f ()V B 1": ["TIMED_OUT", "KILLED"]})
         self.assertEqual(report["changed"], {"edit": ["survived", "killed"]})
+        self.assertEqual(report["rounds"][0]["pitStatuses"], {"TIMED_OUT": 1})
+        self.assertEqual(report["rounds"][1]["pitStatuses"], {"KILLED": 1})
+
+    def test_includes_bytecode_without_source_locations_and_sums_modules(self):
+        pair = self.root / "rounds/1"
+        path = pair / "pit.xml"
+        body = path.read_text()[len("<mutations>"):-len("</mutations>")]
+        extra = body.replace("KILLED", "MEMORY_ERROR").replace(">1<", ">2<")
+        path.write_text("<mutations>" + body + extra + "</mutations>")
+        log = pair / "pit.log"
+        log.write_text(log.read_text() * 2)
+        report, _ = check(self.root, "sample", 1, True)
+        self.assertEqual(report["rounds"][0]["pitStatuses"], {"KILLED": 1, "MEMORY_ERROR": 1})
+        self.assertEqual(report["rounds"][0]["matched"], 1)
+        path.write_text("<mutations>" + body + "</mutations>")
+        with self.assertRaisesRegex(ValueError, "PIT statistics"):
+            check(self.root, "sample", 1, True)
+
+    def test_keeps_undetected_verdicts_separate(self):
+        pair = self.root / "rounds/1"
+        path = pair / "pit.xml"
+        xml = path.read_text().replace('detected="true"', 'detected="false"')
+        for status, uncovered in (("SURVIVED", 0), ("NO_COVERAGE", 1)):
+            path.write_text(xml.replace("KILLED", status))
+            (pair / "pit.log").write_text(
+                f">> Generated 1 mutations Killed 0 (0%)\n>> Mutations with no coverage {uncovered}.\n")
+            report, _ = check(self.root, "sample", 1, True)
+            self.assertEqual(report["rounds"][0]["pitStatuses"], {status: 1})
+
+    def test_requires_completed_pit_verdicts(self):
+        path = self.root / "rounds/1/pit.xml"
+        xml = path.read_text()
+        for status in ("NOT_STARTED", "STARTED", "RUN_ERROR", "NON_VIABLE", "UNKNOWN"):
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "PIT status"):
+                path.write_text(xml.replace("KILLED", status))
+                check(self.root, "sample", 1, True)
+
+    def test_checks_detection_on_each_mutant(self):
+        path = self.root / "rounds/1/pit.xml"
+        path.write_text(path.read_text().replace('detected="true"', 'detected="false"'))
+        with self.assertRaisesRegex(ValueError, "PIT detection"):
+            check(self.root, "sample", 1, True)
+
+    def test_checks_xml_against_pit_statistics_even_when_the_join_balances(self):
+        path = self.root / "rounds/1/pit.log"
+        log = path.read_text()
+        for text in ("", log.splitlines()[0], log.replace("Generated 1", "Generated 2"),
+                     log.replace("Killed 1", "Killed 0"), log.replace("coverage 0", "coverage 1")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "PIT statistics"):
+                path.write_text(text)
+                check(self.root, "sample", 1, True)
 
     def test_checks_pit_identity_across_rounds(self):
         path = self.root / "rounds/2/pit.xml"

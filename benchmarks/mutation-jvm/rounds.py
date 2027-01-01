@@ -1,9 +1,16 @@
 """Validate the evidence of each timed JVM round before accepting its times."""
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
+
+
+# A timeout or exhausted heap counts as detected in PIT's statistics.
+# Keep the actual outcomes separate. A runner error or invalid bytecode
+# gives us no usable test result for a benchmark comparison.
+PIT_DETECTED = {"KILLED", "TIMED_OUT", "MEMORY_ERROR"}
 
 
 def pit_verdicts(path):
@@ -17,11 +24,29 @@ def pit_verdicts(path):
         status = item.get("status")
         if not (all(method) and indexes and status):
             raise ValueError(f"{path}: missing PIT identity or status")
+        if status not in PIT_DETECTED and status not in {"SURVIVED", "NO_COVERAGE"}:
+            raise ValueError(f"{path}: unsupported PIT status {status}")
+        if item.get("detected") != ("true" if status in PIT_DETECTED else "false"):
+            raise ValueError(f"{path}: inconsistent PIT detection for {status}")
         key = " ".join(method + [",".join(map(str, indexes))])
         if key in verdicts:
             raise ValueError(f"{path}: duplicate PIT mutant {key}")
         verdicts[key] = status
     return verdicts
+
+
+def check_pit_totals(path, counts):
+    # The source join can omit synthetic methods, so even a truncated XML
+    # report can cover the entire join. PIT prints one summary per module.
+    log = path.read_text(errors="replace")
+    totals = re.findall(r">> Generated (\d+) mutations Killed (\d+)\b", log)
+    uncovered = re.findall(r">> Mutations with no coverage (\d+)\b", log)
+    if not totals or len(totals) != len(uncovered):
+        raise ValueError(f"{path}: missing PIT statistics")
+    logged = (sum(int(n) for n, _ in totals), sum(int(k) for _, k in totals), sum(map(int, uncovered)))
+    reported = (sum(counts.values()), sum(counts[s] for s in PIT_DETECTED), counts["NO_COVERAGE"])
+    if logged != reported:
+        raise ValueError(f"{path}: PIT statistics {logged} disagree with XML {reported}")
 
 
 def changes(answers):
@@ -85,9 +110,12 @@ def check(directory, project, count, pit):
             # source location to compare. Count its verdicts as well.
             verdicts = pit_verdicts(pair / "pit.xml")
             require(len(verdicts) >= joined["pit"], "incomplete PIT report")
+            pit_counts = Counter(verdicts.values())
+            check_pit_totals(pair / "pit.log", pit_counts)
             require(not pit_answers or verdicts.keys() == pit_answers[0].keys(), "PIT mutation set changed")
             pit_answers.append(verdicts)
-            row.update(pitReported=len(verdicts), matched=matched, agree=joined["agree"], violations=disputes["total"])
+            row.update(pitReported=len(verdicts), pitStatuses=dict(sorted(pit_counts.items())),
+                       matched=matched, agree=joined["agree"], violations=disputes["total"])
             theirs = read("pit")
             require(theirs["ms"] > 0 and theirs["threads"] == ours["threads"], "invalid PIT time or parallelism")
         for tool in (["pit", "supercov"] if pit else ["supercov"]):
