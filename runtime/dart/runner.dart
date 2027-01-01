@@ -21,6 +21,7 @@ import 'package:test_api/src/backend/suite_platform.dart';
 import 'package:test_api/src/backend/test.dart';
 
 import 'mutants.dart' as s;
+import 'titles.dart';
 
 typedef Json = Map<String, Object?>;
 
@@ -148,25 +149,24 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
     final suite = Suite(
         declarer.build(), SuitePlatform(Runtime.vm, os: OperatingSystem.findByIoName(Platform.operatingSystem)),
         path: file.path, ignoreTimeouts: true);
-    final all = <Test, int>{};
-    void number(Group group) {
-      for (final entry in group.entries) {
-        if (entry is Group) {
-          number(entry);
-        } else if (entry is Test) {
-          final own = all.length;
-          all[entry] = entry.metadata.skip ? -1 : own;
-        }
-      }
+    final all = declarations(suite.group);
+    // Mutant jobs already select tests by number. Only the initial pass
+    // needs to match the names in the coverage report.
+    final titles = names == null ? const <Test, String>{} : repeatedTitles(all.keys);
+    // A report from before repeated titles were numbered asks for all of
+    // them under the same name.
+    String title(Test test) {
+      final own = titles[test];
+      if (own == null || names!.contains(test.name)) return test.name;
+      return own;
     }
 
-    number(suite.group);
     all.removeWhere((_, own) => own < 0);
     // Without a mutant the pass asks by name. Names that a test file makes anew
     // each time are none it knows, and then all that there are are meant.
     final wanted = {
       for (final MapEntry(:key, :value) in all.entries)
-        if (names == null ? numbers!.contains(value) : names.contains(key.name)) key: value,
+        if (names == null ? numbers!.contains(value) : names.contains(title(key))) key: value,
     };
     if (names != null && wanted.length < names.length && all.length == names.length) wanted.addAll(all);
     final lives = <LiveTest>[];
@@ -183,9 +183,9 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
       await Future.microtask(live.run);
       await Future(() {});
       final passed = live.state.result.isPassing;
-      ran.add([number, test.name, passed, clock.elapsedMicroseconds - began, waited, s.collected]);
+      ran.add([number, title(test), passed, clock.elapsedMicroseconds - began, waited, s.collected]);
       if (!passed) {
-        failed = test.name;
+        failed = title(test);
         // Flutter prints what a widget test failed on, and names no more than
         // the test in what it throws.
         message = RegExp(r'The following [^\n]* thrown[^\n]*:\n([\s\S]*?)\n\n').firstMatch('$printed')?.group(1);
@@ -229,7 +229,7 @@ void work(List<TestFile> files, Json job, bool engine, void Function(Object) tel
     for (final live in lives) {
       if (passed && live.state.result.isFailing) {
         passed = false;
-        failed = live.test.name;
+        failed = title(live.test);
         if (live.errors.isNotEmpty) message = '${live.errors.first.error}';
       }
     }

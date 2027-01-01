@@ -792,8 +792,10 @@ function scopeClass(scope) {
   }
 }
 // Node's test runner runs the tests of this process (nodeTest.cjs).
-function followNodeTests() {
+function followNodeTests(followLocalRequests) {
   state.everyCallbackTold = true;
+  if (!state.localRequests)
+    state.localRequests = followLocalRequests(currentRequestContext);
 }
 // A loop that goes on after an `await` can reach a probe millions of times,
 // and each one works its epoch out. This many take about as long as a hook
@@ -2812,6 +2814,13 @@ function requestCoverageContext(value) {
   // the stored phase does (see currentPhaseId); a request carrying a scope
   // and a phase from different attempts keeps the scope and drops the phase.
   const phaseId = typeof rawPhaseId === "string" && rawPhaseId.length > 0 && (!scope || phaseBelongsToAttempt(rawPhaseId, scope.attemptId)) ? rawPhaseId : void 0;
+  if (!scope && !phaseId && state.localRequests) {
+    const local = state.localRequests.received.get(value);
+    if (local && local.scope.mutant)
+      enablePerRequestMutants();
+    if (local)
+      return contextOf(local);
+  }
   return contextOf({ scope, phaseId });
 }
 // Keep connection ownership on the emitter, without changing listener
@@ -2953,8 +2962,11 @@ function installNodeRequestPropagation() {
     const channels = nodeModule("node:diagnostics_channel");
     if (channels && typeof channels.subscribe === "function")
       channels.subscribe("http.server.request.start", (message) => {
-        if (message && message.request)
+        if (message && message.request) {
+          if (state.localRequests)
+            state.localRequests.accept(message.request);
           owningRequest(message.server, message.request, message.response);
+        }
       });
   } catch {}
   // Every event of a process went through this function, a test runner's own

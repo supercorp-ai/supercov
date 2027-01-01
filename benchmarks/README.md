@@ -51,6 +51,16 @@ command, a missing round or inconsistent totals cannot establish a win. Go
 checks package names while timing and compares individual test outcomes in
 a separate, untimed run.
 
+Every recorded coverage summary must account for its total number of tests.
+The saved counts of passed, skipped and todo tests must stay the same across
+builds, rounds and edits, including warm-ups. Where both count individual
+tests, the benchmark also checks passes and skips against the runner. This
+covers Dart, Flutter, JUnit, VSTest, Swift, pytest, standard libtest suites,
+Jest, Vitest and Node’s test runner without todo cases. A mismatch excludes
+the case even when all timed commands printed the same result. CTest counts
+programs and TAP can count assertions. Those totals are compared across
+commands separately from the outcomes saved by Supercov.
+
 ### Check the answers
 
 When `before_ref` is set, the workflow compares the normalized exports

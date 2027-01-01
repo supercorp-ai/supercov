@@ -1,0 +1,1 @@
+- Node tests using Undici directly now get credit for requests to a shared HTTP/1 server on loopback in the same process, even when tests run together. No headers are added to those requests.

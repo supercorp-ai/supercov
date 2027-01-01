@@ -1,0 +1,1 @@
+- Dart and Flutter now report tests with the same title in one file separately. Each gets credit for its own coverage and the mutations it catches.

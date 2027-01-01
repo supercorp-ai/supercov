@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from report import check_baseline, check_edit, compare, measured_tests, read_stage, report
+from report import check_commands, measured_command, check_baseline, check_edit, compare, measured_tests, read_stage, report
 
 BASELINE = dict(testFiles=["test/request_test.dart"], failures=[], excludedTestFiles={})
 LOG = "[supercov] Dart coverage: 12 test(s) across 3 source file(s)\n"
@@ -22,6 +22,42 @@ class ReportTest(unittest.TestCase):
                     dict(baseline=dict(BASELINE, excludedTestFiles={"test/a.dart": "failed"}))]:
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "baseline"):
                 check_baseline(row)
+
+    def test_test_command_comes_from_the_actual_measurement(self):
+        clean = "[supercov] measuring first (no run yet): flutter test --no-pub\n"
+        edit = clean.replace("no run yet", "the checkout changed since the latest run")
+        self.assertEqual(measured_command(clean + LOG), "flutter test --no-pub")
+        self.assertEqual(measured_command(edit), "flutter test --no-pub")
+        self.assertEqual(measured_command(clean.replace("flutter test --no-pub", "dart test")), "dart test")
+        for log in ["", LOG, clean * 2, clean.replace("--no-pub", "test/single.dart")]:
+            with self.assertRaisesRegex(ValueError, "test command"):
+                measured_command(log)
+
+    def test_full_baseline_and_selected_files_are_checked_separately(self):
+        files = ["test/request_test.dart", "test/other_test.dart"]
+        tests = dict(testFiles=files, runner="flutter")
+        rows = [tests.copy() for _ in range(4)]
+        check_commands(rows, "flutter test --no-pub", "flutter test --no-pub", files, files[:1])
+        for clean, edit in [(files[:1], files[:1]), (files, ["test/unknown_test.dart"]),
+                            (files + files[:1], files), (files, files * 2)]:
+            with self.assertRaisesRegex(ValueError, "test files"):
+                check_commands(rows, "flutter test --no-pub", "flutter test --no-pub", clean, edit)
+        for malformed in [{}, dict(tests, runner="dart"), dict(tests, testFiles=files[:1])]:
+            with self.assertRaises(ValueError):
+                check_commands([malformed, *rows[1:]], "flutter test --no-pub", "flutter test --no-pub", files, files)
+        with self.assertRaises(ValueError):
+            check_commands(rows, "dart test", "dart test", files, files)
+        with self.assertRaises(ValueError):
+            check_commands(rows, "flutter test --no-pub", "dart test", files, files)
+
+    def test_old_logs_keep_the_actual_command_visible(self):
+        old = [{} for _ in range(4)]
+        files = ["test/a_test.dart"]
+        note = check_commands(old, "dart test", "dart test", files, files)
+        self.assertIn("dart test", note)
+        self.assertIn("flutter test", note)
+        with self.assertRaises(ValueError):
+            check_commands(old, "dart test", "flutter test --no-pub", files, files)
 
     def test_only_one_completed_measurement_counts(self):
         self.assertEqual(measured_tests("start\n" + LOG), 12)

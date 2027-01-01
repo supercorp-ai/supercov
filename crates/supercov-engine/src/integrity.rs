@@ -124,7 +124,7 @@ impl FrontendIntegrityInputs {
     pub fn embedded_dart() -> Self {
         Self {
             language: "dart".into(),
-            version: "dart-owned-v1".into(),
+            version: crate::dart_evidence::DART_FRONTEND_VERSION.into(),
             root: PathBuf::from("."),
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),

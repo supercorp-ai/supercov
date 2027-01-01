@@ -17,7 +17,7 @@ const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.s
   command: 'coverage.summary', ok: true, data: {
     run: 'r1', valid: true, stale: false, testExitCode: 0,
     measurement: { complete: true, evidenceCorruptions: 0, blocking: 0 },
-    testOutcomes: { passed: 7, failed: 0, flaky: 0, timedOut: 0, interrupted: 0, unknown: 0, unstarted: 0 },
+    tests: 7, testOutcomes: { passed: 7, skipped: 0, todo: 0, failed: 0, flaky: 0, timedOut: 0, interrupted: 0, unknown: 0, unstarted: 0 },
     coverage: { lines: { covered: 1 } }, ...changes,
   },
 });
@@ -72,6 +72,54 @@ test('a timed suite cannot lose its summary or change between rounds', () => {
   assert.match(evaluate(samples, (id) => id.startsWith('edited-1-') ? '' : swift(7)).reason, /counts.*edited round 1/);
   assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 1/);
   assert.match(evaluate(samples, (id) => swift(id.startsWith('warm-1-') ? 6 : 7)).reason, /counts.*warm round 1/);
+});
+
+const outcomes = (passed, skipped = 0, todo = 0) => summary({
+  tests: passed + skipped + todo,
+  testOutcomes: { passed, skipped, todo, failed: 0, flaky: 0, timedOut: 0, interrupted: 0, unknown: 0, unstarted: 0 },
+});
+
+test('outcomes saved by either build must agree through the warm-up and edits', () => {
+  const before = samples.filter((r) => r.variant === 'supercov').map((r) => ({ ...r, variant: 'before' }));
+  const check = (changed, query) => score('cpp-a', 'a.c', [...samples, ...before], (id) => {
+    if (!id.endsWith('-first-query')) return '100% tests passed, 0 tests failed out of 22';
+    return id.startsWith(changed) ? query : outcomes(158, 1);
+  });
+  assert.equal(check('none', undefined).reason, undefined);
+  for (const [where, query] of [
+    ['second-1-supercov', outcomes(158)], ['warm-1-before', outcomes(157, 2)],
+    ['edited-1-before', outcomes(158, 0, 1)], ['cold-1', outcomes(157, 1)],
+  ]) assert.match(check(where, query).reason, /saved outcomes changed/);
+  for (const invalid of [summary({ tests: 8 }), outcomes(1, -1), outcomes(1, 0.1)]) {
+    assert.match(check('cold-0', invalid).reason, /inconsistent test outcomes/);
+  }
+});
+
+test('consistent timing logs can still conceal tests missing from every report', () => {
+  const check = (project, text, saved, runs = samples) => score(project, '', runs, (id) => id.endsWith('-first-query') ? saved : text);
+  const dart = '🎉 232 tests passed, 1 skipped.';
+  const miss = check('dart-a', dart, outcomes(230, 1));
+  assert.match(miss.reason, /232 passed and 1 skipped.*230 passed, 1 skipped/);
+  assert.match(report([miss]), /Excluded cases[^]*dart-a.*runner reported/);
+  assert.doesNotMatch(report([miss]), /\| Dart \|/);
+  const failed = samples.map((run) => run.variant === 'native' ? { ...run, status: 1 } : run);
+  assert.equal(check('dart-a', dart, outcomes(230, 1), failed).plainPair, undefined);
+  for (const [project, log, passed, skipped] of [
+    ['dart-a', dart, 232, 1],
+    ['dart-flutter-a', '+7 ~1: All other tests passed!', 7, 1],
+    ['jvm-a', 'JUnit totals: 897 40 0 0', 857, 40],
+    ['csharp-a', '  Skipped one [1 ms]\n  Skipped two [1 ms]\nFailed: 0, Passed: 9, Skipped: 1, Total: 10', 9, 2],
+    ['python-a', '5 passed, 1 skipped, 2 xfailed in 1.2s', 5, 3],
+    ['rust-a', 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out', 2, 1],
+    ['js-a', ' Tests  42 passed | 5 skipped (47)', 42, 5],
+    ['js-b', 'ℹ pass 20\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0', 20, 1],
+    ['swift-log', swift(7), 7, 0],
+  ]) {
+    const ok = check(project, log, outcomes(passed, skipped));
+    assert.equal(ok.reason, undefined, project);
+    const changed = check(project, log, outcomes(passed - 1, skipped + 1));
+    assert.match(changed.reason, /runner reported/, project);
+  }
 });
 
 test('each round keeps the same Go packages and Rust URL cases', () => {
