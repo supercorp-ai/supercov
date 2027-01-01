@@ -1181,27 +1181,36 @@ package.targets += [
     /// Readies the package and builds it: whether it was built already, and
     /// what the build said. What the package is made of is known before it is
     /// built, and so are the edits the compiler refuses.
-    fn all(&mut self) -> Result<(bool, Said), String> {
+    fn all(&mut self, clock: Option<Instant>) -> Result<(bool, Said), String> {
+        let ms = || clock.map_or(0.0, |time| time.elapsed().as_secs_f64() * 1000.0);
         self.claim()?;
-        // The first run with a Swift has the rewriter to build, which takes
-        // longer than all that is asked of the package before it is needed.
+        // The rewriter builds alongside package discovery and, on Linux,
+        // the test observer. Only the later finish delays rewriting.
         let (toolchain, home) = (self.toolchain, self.home);
         let start = self.can_start_tests(std::env::consts::OS);
-        let (rewriter, asked) = crate::threads::both(
-            || toolchain.rewriter(home),
-            || -> Result<(), String> {
+        let setup = ms();
+        let ((rewriter, ready), asked) = crate::threads::both(
+            || (toolchain.rewriter(home), ms()),
+            || -> Result<_, String> {
                 self.describe()?;
                 self.ask()?;
-                if start {
+                let discovered = ms();
+                let prepared = if start {
                     self.start_tests()?;
-                }
-                Ok(())
+                    ms()
+                } else {
+                    discovered
+                };
+                Ok((discovered, prepared))
             },
         );
-        asked?;
+        let (discovered, prepared) = asked?;
         let rewriter = rewriter?;
+        let joined = ms();
         self.rewrite(&rewriter)?;
+        let rewritten = ms();
         self.furnish()?;
+        let furnished = ms();
         // Where nothing is new, the command's own build has nothing to refuse.
         let is_built = self.package.state() == self.package.built;
         // Little of an edit is ever refused, and the command builds what it
@@ -1223,6 +1232,22 @@ package.targets += [
             _ => String::new(),
         };
         self.leaves = left;
+        if clock.is_some() {
+            let done = ms();
+            eprintln!(
+                "[supercov] Swift build timings setup={setup:.1}ms parallel={:.1}ms \
+                 (rewriter-ready={:.1}ms discovery={:.1}ms early-observer={start} observer={:.1}ms wait-for-rewriter={:.1}ms) \
+                 rewrite={:.1}ms furnish={:.1}ms package-build={:.1}ms total={done:.1}ms",
+                joined - setup,
+                ready - setup,
+                discovered - setup,
+                prepared - discovered,
+                (ready - prepared).max(0.0),
+                rewritten - joined,
+                furnished - rewritten,
+                done - furnished,
+            );
+        }
         Ok((is_built || left, built))
     }
 }
@@ -1783,7 +1808,9 @@ impl Run<'_> {
         build.package.output = build.local(&plain(&output)).unwrap_or_default();
         fs::create_dir_all(evidence_in(&build.place))
             .map_err(|error| failed(&build.place, error))?;
-        let done = build.all().and_then(|done| {
+        let clock =
+            (std::env::var("SUPERCOV_PHASE_TIMING").as_deref() == Ok("1")).then_some(started);
+        let done = build.all(clock).and_then(|done| {
             build.package.took += started.elapsed().as_millis() as u64;
             build.package.save(&build.place).map(|()| done)
         });
@@ -2221,7 +2248,7 @@ mod tests {
         // A file where the observer would go must stop the build
         // even on this first run.
         write(&build.directory.join(OURS), b"occupied").unwrap();
-        assert!(build.all().unwrap_err().contains(OURS));
+        assert!(build.all(None).unwrap_err().contains(OURS));
         assert_eq!(fs::read(build.directory.join(OURS)).unwrap(), b"occupied");
     }
 
@@ -2261,16 +2288,19 @@ mod tests {
             next: 5000,
             ..Package::default()
         });
-        assert_eq!(build.all().unwrap(), (false, Ok(b"{}\n".to_vec())));
+        assert_eq!(
+            build.all(Some(Instant::now())).unwrap(),
+            (false, Ok(b"{}\n".to_vec()))
+        );
         assert!(build.package.targets.is_empty() && build.manifests().is_empty());
         let hits = build.directory.join(OURS).join("Runtime/include/sc_hits.h");
         let hits = fs::read_to_string(hits).unwrap();
         assert!(hits.contains("SC_LOW(4095)\nSC_HIGH(4096)\n"));
-        assert_eq!(build.all().unwrap(), (true, Ok(Vec::new())));
+        assert_eq!(build.all(None).unwrap(), (true, Ok(Vec::new())));
         // Where the runtime would go is a file.
         fs::remove_dir_all(build.directory.join(OURS)).unwrap();
         fs::write(build.directory.join(OURS), "").unwrap();
-        assert!(build.all().unwrap_err().contains(OURS));
+        assert!(build.all(None).unwrap_err().contains(OURS));
         // A name of the copy that is no text is no file of the package.
         use std::os::unix::ffi::OsStrExt as _;
         let odd = work.root.join(std::ffi::OsStr::from_bytes(b"\xff"));
