@@ -5,14 +5,17 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Text;
 
 namespace Supercov.Compiler;
 
-sealed class Branch(string kind, TextSpan at)
+sealed class Branch(string kind, SyntaxNode whole)
 {
     public readonly string Kind = kind;
-    public readonly TextSpan At = at;
+    public readonly TextSpan At = whole.Span;
+    public readonly int? Fallback = kind == "logical-value" && whole is BinaryExpressionSyntax binary
+        ? binary.Right.SpanStart : null;
     public readonly List<(int Probe, string Key, string Label)> Arms = [];
 }
 
@@ -81,7 +84,7 @@ sealed class FileMap
 
     public void Arm(string kind, SyntaxNode whole, int probe, string key, string label)
     {
-        if (!Branches.TryGetValue((whole.Span, kind), out var branch)) Branches[(whole.Span, kind)] = branch = new Branch(kind, whole.Span);
+        if (!Branches.TryGetValue((whole.Span, kind), out var branch)) Branches[(whole.Span, kind)] = branch = new Branch(kind, whole);
         branch.Arms.Add((probe, key, label));
     }
 }

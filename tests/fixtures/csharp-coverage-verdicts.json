@@ -83,7 +83,6 @@
     "src/Lib/Modern.cs:133:13-133:35:LogicalOperator:||",
     "src/Lib/Modern.cs:133:26-133:35:EqualityOperator:<=",
     "src/Lib/Modern.cs:134:16-134:43:CoalesceOperator:right",
-    "src/Lib/Modern.cs:143:60-143:63:StringLiteral:empty",
     "src/Lib/Modern.cs:149:83-149:86:EqualityOperator:>=",
     "src/Lib/Modern.cs:149:83-149:95:LogicalOperator:or",
     "src/Lib/Modern.cs:149:91-149:95:EqualityOperator:<=",
@@ -129,7 +128,8 @@
     "src/Lib/Fifteen.cs:17:19-17:35:ConditionalExpression:true",
     "src/Lib/Fifteen.cs:17:23-17:28:StringLiteral:empty",
     "src/Lib/Fifteen.cs:17:31-17:35:StringLiteral:empty",
-    "src/Lib/Fourteen.cs:59:35-59:37:StringLiteral:Stryker was here!"
+    "src/Lib/Fourteen.cs:59:35-59:37:StringLiteral:Stryker was here!",
+    "src/Lib/Modern.cs:143:60-143:63:StringLiteral:empty"
   ],
   "unviable": [
     "src/Lib/Basics.cs:67:22-67:27:StringLiteral:empty",

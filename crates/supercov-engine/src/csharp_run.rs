@@ -9,13 +9,13 @@
 //! What the last run built is moved into the next run's copy, so that only
 //! what changed is built again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::coverage_report::CoverageManifest;
+use crate::coverage_report::mutation_sites;
 use crate::csharp_evidence::{
     csharp_coverage_model, csharp_declaration, name_kinds, read_csharp_evidence,
 };
@@ -520,7 +520,7 @@ pub fn run_direct_csharp(
         let inputs = source_inputs.join().unwrap_or_else(crate::threads::rethrow);
         let mut entries = published.archive_entries();
         if crate::go_run::mutants_requested() {
-            let points = points_of(&measured.manifest);
+            let points = mutation_sites(&measured.manifest);
             let listed = crate::csharp_mutants::list(&service, &workspace, &builds, &points)?;
             entries.push(crate::csharp_mutants::entry(listed));
         }
@@ -588,16 +588,6 @@ pub fn run_direct_csharp(
     }
     let release = lock.release().map_err(|error| error.to_string());
     result.and_then(|result| release.map(|()| result))
-}
-
-/// The points of each file, which say whether a build of it is the run's.
-fn points_of(manifest: &CoverageManifest) -> BTreeMap<String, BTreeSet<String>> {
-    let mut points = BTreeMap::<_, BTreeSet<_>>::new();
-    manifest.points.iter().for_each(|point| {
-        let ids = points.entry(point.file.clone()).or_default();
-        ids.insert(point.id.clone());
-    });
-    points
 }
 
 /// Why a project has no source that Supercov measures.

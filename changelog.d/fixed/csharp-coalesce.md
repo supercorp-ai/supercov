@@ -1,0 +1,1 @@
+- C# mutation testing checks whether the right side of `??` ran before reporting changes inside it as reached.
