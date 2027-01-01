@@ -13,7 +13,10 @@ import { report } from './coverage-summary.mjs';
 const samples = [...kinds, 'second'].flatMap((kind) =>
   [1, 3].flatMap((seconds, round) =>
     ['plain', 'native', 'supercov'].map((variant) => ({ kind, variant, round, seconds, status: 0, run: 'r1' }))));
-const swift = (n) => `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`;
+const swift = (n) => [
+  ...Array.from({ length: n }, (_, i) => `✔ Test test${i}() passed after 0.1 seconds.`),
+  `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`,
+].join('\n');
 const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.stringify({
   command: 'coverage.summary', ok: true, data: {
     run: 'r1', valid: true, stale: false, testExitCode: 0,
@@ -57,6 +60,43 @@ test('both Swift runners count, including multiple test bundles', () => {
   assert.match(evaluate(samples, () => swift(0)).reason, /counts/);
 });
 
+test('Swift compares completed tests within each bundle, including repeated display names and parameter counts', () => {
+  const first = swift(4).replace('test1()', 'test0()').replace('test2()', '"different inputs" with 4 test cases');
+  const second = swift(3);
+  const plain = first + '\n' + second;
+  const check = (changed) => evaluate(samples, (id) => id === 'second-0-native' ? changed : plain);
+  const reordered = first.split('\n');
+  reordered.unshift(reordered.splice(2, 1)[0]);
+  assert.equal(check(second + '\n' + reordered.join('\n').replace('0.1', '0.2')).reason, undefined);
+  for (const changed of [
+    plain.replace('test0()', 'test4()'),
+    plain.replace('4 test cases', '3 test cases'),
+    plain.replace(/^[^\n]+\n/, ''),
+    first.replace('test3()', 'test1()') + '\n' + second.replace('test1()', 'test3()'),
+    plain + '\n✔ Test extra() passed after 0.1 seconds.',
+  ]) assert.match(check(changed).reason, /Swift.*second round 0/);
+  assert.match(evaluate(samples, () => plain.replace(/^[^\n]+\n/, '')).reason, /Swift/);
+});
+
+test('XCTest outcomes must agree by name even when every total is unchanged', () => {
+  const bundle = [
+    "Test Case 'Class.a' passed (0.01 seconds)",
+    "Test Case 'Class.b' skipped (0.0 seconds)",
+    "Test Suite 'All tests' passed at 09:00",
+    '  Executed 2 tests, with 1 test skipped and 0 failures',
+    swift(5),
+  ].join('\n');
+  const run = (log) => score('swift-example', '', samples, (name) =>
+    name.endsWith('-first-query') ? outcomes(6, 1) : log(name));
+  assert.equal(run(() => bundle).reason, undefined);
+  for (const changed of [
+    bundle.replace('Class.a', 'Class.b'),
+    bundle.replace(/Class\.[ab]/g, (name) => name === 'Class.a' ? 'Class.b' : 'Class.a'),
+    bundle.replace('skipped (', 'passed ('),
+    bundle.replace('passed (', 'failed ('),
+  ]) assert.match(run((name) => name.startsWith('edited-1-') ? changed : bundle).reason, /Swift.*edited round 1/);
+});
+
 test('runner totals include all processes and skipped tests', () => {
   const result = 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out';
   assert.deepEqual(testCounts('rust-a', result + '\n' + result), [4, 0, 2, 0, 0]);
@@ -78,13 +118,14 @@ test('no speed from a failed, partial or duplicated comparison', () => {
   assert.match(evaluate([...samples, { ...samples[0], variant: 'before' }]).reason, /incomplete/);
   assert.match(evaluate(samples, (id) => swift(id === 'second-0-native' ? 1 : 7)).reason, /counts/);
   assert.match(score('swift-log', '', samples, () => swift(7), { cold: 3 }).reason, /expected 3 cold/);
-  assert.equal(evaluate(samples, () => '').countsChecked, false);
+  assert.match(evaluate(samples, () => '').reason, /counts/);
+  assert.equal(score('cpp-a', 'a.cpp', samples, logs(() => '')).countsChecked, false);
 });
 
 test('a timed suite cannot lose its summary or change between rounds', () => {
   assert.match(evaluate(samples, (id) => id === 'second-0-native' ? '' : swift(7)).reason, /counts.*second round 0/);
   assert.match(evaluate(samples, (id) => id.startsWith('edited-1-') ? '' : swift(7)).reason, /counts.*edited round 1/);
-  assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 1/);
+  assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 0/);
   assert.match(evaluate(samples, (id) => swift(id.startsWith('warm-1-') ? 6 : 7)).reason, /counts.*warm round 1/);
 });
 

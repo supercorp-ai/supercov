@@ -41,6 +41,39 @@ function rackResults(log) {
   return { total, files: [...files].sort() };
 }
 
+// SwiftPM can run several XCTest and Swift Testing bundles. Compare each
+// bundle separately, preserving repeated names and the number of cases in
+// parameterized tests. The order of bundles and concurrent tests may vary.
+function swiftGroups(log) {
+  const lines = stripVTControlCharacters(log).split(/\r?\n/);
+  const groups = [];
+  let xctest = [], swift = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("Test Suite 'All tests' failed")) return;
+    if (line.startsWith("Test Suite 'All tests' passed")) {
+      const total = /^\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?0 failures?\b/.exec(lines[++i]);
+      if (!total || Number(total[1]) !== xctest.length ||
+          Number(total[2] ?? 0) !== xctest.filter(([, outcome]) => outcome === 'skipped').length) return;
+      groups.push(JSON.stringify(['XCTest', xctest.sort()]));
+      xctest = [];
+    } else if (line.startsWith('✔ Test run with ')) {
+      const total = /^✔ Test run with (\d+) tests? (?:in .*? )?passed\b/.exec(line);
+      if (!total || Number(total[1]) !== swift.length) return;
+      groups.push(JSON.stringify(['Swift Testing', swift.sort()]));
+      swift = [];
+    } else if (line.startsWith("Test Case '")) {
+      const result = /^Test Case '(.+)' (passed|skipped|failed) /.exec(line);
+      if (result?.[2] === 'failed') return;
+      if (result) xctest.push(result.slice(1));
+    } else if (line.startsWith('✔ Test ')) {
+      const result = /^✔ Test (.+) passed after /.exec(line);
+      if (result) swift.push(result[1]);
+    }
+  }
+  if (!xctest.length && !swift.length && groups.length) return groups.sort();
+}
+
 // Keep counts of skipped and failed tests as well where printed. A missing
 // summary is different from a suite that ran no tests.
 export function testCounts(project, log) {
@@ -389,6 +422,7 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       }
       const counts = rack ? rack.map((result) => result.total) : logs.map((log) => testCounts(project, log));
       if (counts.some((value) => !value)) {
+        if (language === 'Swift') return omit(`check Swift test counts in ${kind} round ${round}`);
         if (language === 'Ruby' || language === 'PHP') return omit(`check ${language} summary in ${kind} round ${round}`);
         row.countsChecked = false;
       }
@@ -399,6 +433,12 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       if (!matchesSuite('counts', counts) || counts.some((value) => value?.every((n) => n === 0))) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
         return omit(`check test counts in ${kind} round ${round} (${results}, first plain ${reference.get('counts') ?? '?'})`);
+      }
+      if (language === 'Swift') {
+        const groups = logs.map(swiftGroups);
+        if (!groups[0] || !matchesSuite('Swift', groups)) {
+          return omit(`check Swift test names and outcomes in ${kind} round ${round}`);
+        }
       }
     }
     const limits = new Map();
