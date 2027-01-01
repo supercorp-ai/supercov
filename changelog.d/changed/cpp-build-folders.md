@@ -1,0 +1,1 @@
+- C and C++ runs skip redundant scans of CMake and Meson build directories when reusing a workspace.
