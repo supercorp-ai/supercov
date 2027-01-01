@@ -1,5 +1,5 @@
-// One row per runner. Compare the test runner's summaries, not the number
-// of records in a coverage report (one CTest program can run many tests).
+// One row per runner. Compare runner summaries across tools and rounds.
+// Check the saved outcomes separately where both count individual tests.
 import { stripVTControlCharacters } from 'node:util';
 
 export function languageOf(project, edit) {
@@ -35,8 +35,14 @@ export function testCounts(project, log) {
       return add(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out/gm);
     case 'cpp':
       return add(/^\d+% tests passed, (\d+) tests failed out of (\d+)/gm);
-    case 'csharp':
-      return add(/Failed:\s*(\d+), Passed:\s*(\d+), Skipped:\s*(\d+), Total:\s*(\d+)/g);
+    case 'csharp': {
+      const totals = add(/Failed:\s*(\d+), Passed:\s*(\d+), Skipped:\s*(\d+), Total:\s*(\d+)/g);
+      // VSTest can list explicit NUnit cases as skipped but leave them
+      // out of its summary. Keep its summary and the larger list count.
+      const listed = text.match(/^ +Skipped .+ \[.+\]\s*$/gm)?.length ?? 0;
+      if (totals && listed > totals[2]) totals.push(listed);
+      return totals;
+    }
     case 'ruby':
       return add(/^(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?/gm)
         ?? add(/^(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?/gm);
@@ -47,7 +53,8 @@ export function testCounts(project, log) {
       return add(/^(\d+) passed(?:, (\d+) skipped)?(?:, (\d+) xfailed)?[^\n]* in [\d.]+s/gm)
         ?? add(/^Ran (\d+) tests? in /gm);
     case 'dart':
-      return add(/(\d+) tests? passed(?:, (\d+) skipped)?\./g);
+      return add(/(\d+) tests? passed(?:, (\d+) skipped)?\./g)
+        ?? add(/\+(\d+)(?: ~(\d+))?: All (?:other )?tests passed!/g);
     case 'js':
       // tap prints a plan for each file and a top-level one. Compare
       // the actual assertions (including nested test points) as well.
@@ -204,7 +211,38 @@ function measurement(sample, readLog) {
   if (!(tests?.passed > 0) || ['failed', 'flaky', 'timedOut', 'interrupted', 'unknown', 'unstarted'].some((k) => tests[k] !== 0)) {
     return { reason: 'unsuccessful or unfinished tests in coverage report' };
   }
-  return { blocking: status.blocking };
+  const outcomes = [tests.passed, tests.skipped, tests.todo];
+  if (!outcomes.every((n) => Number.isSafeInteger(n) && n >= 0) ||
+      data.tests !== tests.passed + tests.skipped + tests.todo) {
+    return { reason: 'inconsistent test outcomes in coverage report' };
+  }
+  return { blocking: status.blocking, outcomes };
+}
+
+// Passed and skipped, in that order. CTest counts programs, TAP can
+// count assertions, and custom harnesses can run outside libtest. A total
+// with different units cannot verify per-test outcomes.
+function runnerOutcomes(project, counts) {
+  const [a, b, c, d] = counts;
+  switch (project.split('-')[0]) {
+    case 'dart': return [a, b];
+    case 'csharp': return [b, counts[4] ?? c];
+    case 'jvm': return [a - b - c - d, b];
+    case 'swift': return [a - b - c + d, b];
+    case 'python':
+      // pytest reports expected failures separately. Supercov saves them
+      // as skipped. unittest's "Ran N tests" gives no breakdown.
+      return counts.length === 3 ? [a, b + c] : undefined;
+    case 'rust':
+      if (project !== 'rust-url' && project !== 'rust-url-tarpaulin') return [a, c];
+      break;
+    case 'js':
+      // Jest and Vitest put the skip count on opposite sides of passes.
+      if (counts.length === 3) return [b, a + c];
+      // node:test prints pass, fail, cancelled, skipped and todo.
+      if (counts.length === 5 && !counts[4]) return [a, d];
+      break;
+  }
 }
 
 function scoreVariants(project, edit, samples, readLog, expected, variants) {
@@ -217,6 +255,7 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
   // Every phase runs the same suite. Comparing only within a round misses a
   // whole round that lost tests, even when all tools agree on that round.
   const reference = new Map();
+  let printed, saved;
   const matchesSuite = (key, rows) => {
     const values = rows.map((value) => JSON.stringify(value));
     if (!reference.has(key)) reference.set(key, values[0]);
@@ -258,6 +297,7 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
       }
       const counts = logs.map((log) => testCounts(project, log));
       if (counts.some((value) => !value)) row.countsChecked = false;
+      if (counts[0]) printed ??= runnerOutcomes(project, counts[0]);
       if (!matchesSuite('counts', counts) || counts.some((value) => value?.every((n) => n === 0))) {
         const results = variants.map((variant, i) => `${variant} ${counts[i] ?? '?'}`).join(' / ');
         return omit(`check test counts in ${kind} round ${round} (${results}, first plain ${reference.get('counts') ?? '?'})`);
@@ -267,6 +307,10 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
     for (const sample of runs.filter(({ variant }) => variant === 'supercov' || variant === 'before')) {
       const result = measurement(sample, readLog);
       if (result.reason) return omit(`${kind} ${sample.round} ${sample.variant}: ${result.reason}`);
+      if (!matchesSuite('outcomes', [result.outcomes])) {
+        return omit(`saved outcomes changed in ${kind} round ${sample.round} ${sample.variant} (${result.outcomes}, first ${reference.get('outcomes')})`);
+      }
+      saved ??= result.outcomes;
       if (!limits.has(sample.round)) limits.set(sample.round, {});
       limits.get(sample.round)[sample.variant] = result.blocking;
     }
@@ -279,6 +323,14 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
     if (kind === 'second') continue;
     row[kind] = Object.fromEntries(variants.map((variant) =>
       [variant, median([...rounds.values()].map((set) => set.get(variant)))]));
+  }
+  // Every round can lose the same tests. Compare the two stable sets of
+  // totals after checking the individual rounds, including the warm-up.
+  if (printed) {
+    const [passed, skipped, todo] = saved;
+    if (passed !== printed[0] || skipped !== printed[1] || todo !== 0) {
+      return omit(`runner reported ${printed[0]} passed and ${printed[1]} skipped, coverage saved ${passed} passed, ${skipped} skipped and ${todo} todo`);
+    }
   }
   return row;
 }
