@@ -299,7 +299,7 @@ impl RustFrontendRun {
         // Where the tests name the same ids over and over, the archive holds
         // each once: ripgrep's thousand tests wrote theirs a million times.
         let results = &self.request.raw_results;
-        let ids = crate::result_ids::repeated(&self.request.manifest, results);
+        let ids = crate::result_ids::repeated(&self.request.manifest, results, events.count());
         let packer = ids
             .as_deref()
             .map(|ids| crate::result_ids::Packer::new(ids, results));
