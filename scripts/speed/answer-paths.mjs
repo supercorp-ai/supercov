@@ -42,3 +42,18 @@ export function fixtureScope(scope, project) {
   assert.equal(testKey, key(name), 'test key does not identify its fixture');
   return { ...scope, testKey: key(normalized) };
 }
+
+export function evidenceName(path) {
+  // Entries named by a process or a random token are one group: their
+  // records together, whoever wrote them.
+  return path
+    .replace(/^execution\.host\..*\.jsonl$/, 'execution.host.jsonl')
+    .replace(/^server\/background\/process-.*\.jsonl$/, 'server/background/process.jsonl')
+    .replace(/^playwright-(worker|status)-.*\.mcdc\.jsonl$/, 'playwright-$1.mcdc.jsonl')
+    .replace(/^vitest-(worker|status)-.*\.mcdc\.jsonl$/, 'vitest-$1.mcdc.jsonl')
+    .replace(/^node-test-process.*\.jsonl$/, 'node-test-process.jsonl')
+    // atomic.cjs adds a random hex number and counter after the
+    // process identity, which scrub has already replaced with PID.
+    .replace(/^mocha-PID-[0-9a-f]{1,8}-[0-9a-z]+\.mcdc\.jsonl$/, 'mocha.mcdc.jsonl')
+    .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
+}
