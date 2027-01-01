@@ -192,6 +192,91 @@ def test_totals(text):
     return {"xctest": sum(sizes[0]), "testing": sum(sizes[1]), "bundles": sizes}
 
 
+def measured_run(text):
+    """Bind the timed command to the archive queried after the clock stops."""
+    run, = re.findall(r"^Strong mutation for (run_[a-f0-9]+)\b", text, re.M)
+    evidence, = re.findall(r"^\[coverage\] evidence: .*?/runs/(run_[a-f0-9]+)/evidence\.raw\.gz$", text, re.M)
+    count, = re.findall(r"^\[supercov\] Swift coverage: (\d+) test\(s\)", text, re.M)
+    totals = test_totals(text)
+    if run != evidence or not int(count) or int(count) != totals["xctest"] + totals["testing"]:
+        raise ValueError("Swift mutation run differs from the measured test run")
+    return run
+
+
+def checked_selection(text, rows, files, selected):
+    """Compare every selected verdict, including changes Muter did not make."""
+    if len({row["id"] for row in rows}) != len(rows):
+        raise ValueError("duplicate Swift mutant ID")
+    wanted = ({row["id"] for row in rows if row["file"] in files}
+              if selected is None else set(selected))
+    judged = [row for row in rows if row.get("strong") is not None]
+    if not wanted or {row["id"] for row in judged} != wanted:
+        raise ValueError("strong verdicts differ from the requested Swift mutations")
+    summary = text.rsplit("Strong mutation for ", 1)[-1]
+    scope = re.match(r"run_[a-f0-9]+ \((\d+) of its (\d+) mutants", summary)
+    if scope and tuple(map(int, scope.groups())) != (len(judged), len(rows)):
+        raise ValueError("wrong number of Swift mutations in the export")
+    fields = re.findall(r"^  (killed|timeout|survived|no coverage|equivalent|error|unviable) +(\d+)\b", summary, re.M)
+    counts = {name.replace(" ", "-"): int(n) for name, n in fields}
+    required = {"killed", "timeout", "survived", "no-coverage", "equivalent", "error"}
+    if len(fields) != len(counts) or not required <= counts.keys():
+        raise ValueError("incomplete or repeated Swift mutation totals")
+    if collections.Counter(row["strong"]["status"] for row in judged) != collections.Counter(counts):
+        raise ValueError("Swift mutation totals differ from the exported verdicts")
+    return judged
+
+
+def verify_record(run, judged, record, tests):
+    """A kill can lack an individual witness. A named witness must have passed the baseline."""
+    if record["run"] != run or record["mutantSet"] != "muter@17":
+        raise ValueError("unexpected Swift mutation record")
+    if record["mutants"].keys() != {row["id"] for row in judged}:
+        raise ValueError("recorded Swift mutations differ from the export")
+    for row in judged:
+        strong = row["strong"].copy()
+        anchor = strong.pop("anchor", None)
+        if strong != record["mutants"][row["id"]] or anchor != record.get("anchors", {}).get(row["id"]):
+            raise ValueError(f'wrong Swift verdict for {row["id"]}')
+        witness = strong.get("killedBy")
+        if witness is not None and (strong["status"] != "killed" or tests.get(witness) != "passed"):
+            raise ValueError(f'invalid killing test for {row["id"]}')
+
+
+def test_outcomes(run, page, expected):
+    """The CLI can split the test list even with --limit 0."""
+    tests = {}
+    total = None
+    while True:
+        reply = page(len(tests))
+        data = reply["data"]
+        rows = data["tests"]
+        if data["run"] != run:
+            raise ValueError("wrong Swift test run")
+        if data.get("paginationAppliesTo"):
+            # A single match pages over observations within that test.
+            if tests or expected != 1 or len(rows) != 1:
+                raise ValueError("unexpected Swift test detail")
+            return {rows[0]["id"]: rows[0]["outcome"]}
+        info = reply["pagination"]
+        if info["offset"] != len(tests) or info["returned"] != len(rows):
+            raise ValueError("wrong Swift test page")
+        if total is None:
+            total = info["total"]
+        # There may also be a record for code outside every test.
+        if total < expected or total != info["total"] or not rows:
+            raise ValueError("incomplete Swift test list")
+        for row in rows:
+            if row["id"] in tests:
+                raise ValueError("duplicate Swift test ID")
+            tests[row["id"]] = row["outcome"]
+        if not info["hasMore"]:
+            if len(tests) != total:
+                raise ValueError("truncated Swift test list")
+            return tests
+        if info["nextOffset"] != len(tests) or len(tests) >= total:
+            raise ValueError("wrong next Swift test page")
+
+
 def verify_counts(plain, checked):
     def totals(row):
         return row.get("xctest", 0), row.get("testing", 0), row.get("bundles")

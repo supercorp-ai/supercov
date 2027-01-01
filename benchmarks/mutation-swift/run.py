@@ -19,8 +19,9 @@ each is timed (default 3), WORK where the packages go.
 """
 import json, os, re, shutil, signal, statistics, subprocess, sys, time
 
-from verdicts import (Source, compare_round, original, repeated, shared_changes, snapshot, test_totals,
-                      verify_counts, verify_coverage, verify_shared, verify_sources, verify_tests)
+from verdicts import (Source, checked_selection, compare_round, measured_run, original, repeated,
+                      shared_changes, snapshot, test_outcomes, test_totals, verify_counts,
+                      verify_coverage, verify_record, verify_shared, verify_sources, verify_tests)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME, OUT, LEGS = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3:] or ["coverage", "mutants"]
@@ -136,8 +137,9 @@ def files():
 
 
 def supercov(at, selected=None):
+    wanted = files() if selected is None else []
     if selected is None:
-        asked = [word for file in files() for word in ("--file", file)]
+        asked = [word for file in wanted for word in ("--file", file)]
     else:
         asked = [word for change in sorted(selected) for word in ("--mutant", change)]
     # Vapor's own tests crash now and then, which leaves a tool nothing to
@@ -150,13 +152,25 @@ def supercov(at, selected=None):
             break
     else:
         raise SystemExit("supercov failed")
+    text = said(f"supercov-mutants-{at}")
+    measured = measured_run(text)
+    query = [SUPERCOV, "runs", measured]
     rows = os.path.join(OUT, f"supercov-{at}.jsonl")
-    subprocess.run([SUPERCOV, "runs", "latest", "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
-    found = [json.loads(line) for line in open(rows)]
-    if selected is not None:
-        return [row for row in found if row.get("strong")]
-    wanted = set(files())
-    return [row for row in found if row.get("file") in wanted]
+    subprocess.run([*query, "mutants", "--format", "jsonl", "--output", rows], cwd=SRC, check=True, stdout=subprocess.DEVNULL)
+    with open(rows) as stream:
+        judged = checked_selection(text, list(map(json.loads, stream)), set(wanted), selected)
+
+    def page(offset):
+        args = [*query, "test", "", "--limit", "0", "--offset", str(offset), "--json"]
+        return json.loads(subprocess.check_output(args, cwd=SRC))
+
+    tests = test_outcomes(measured, page, ROWS[-1]["xctest"] + ROWS[-1]["testing"])
+    with open(os.path.join(SRC, ".supercov", "runs", measured, "strong-mutation.json")) as stream:
+        record = json.load(stream)
+    verify_record(measured, judged, record, tests)
+    with open(os.path.join(OUT, f"checked-{at}.json"), "w") as stream:
+        json.dump({"record": record, "tests": tests}, stream)
+    return judged
 
 
 def commented(copy, pristine, wanted):
