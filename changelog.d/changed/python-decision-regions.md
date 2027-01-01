@@ -1,0 +1,1 @@
+- Python coverage looks up each recorded decision directly and combines repeated hits before decoding their condition values.
