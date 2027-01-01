@@ -56,12 +56,18 @@ def run(project, work, out):
         row = dict(project=project, commit=commit, stage=stage, tool=tool, file=edit if stage == "edit" else None,
                    seconds=elapsed, exitCode=result.returncode, runner="flutter" if tool == "mutant" else test[0],
                    testFiles=tests)
+        if tool == "supercov":
+            row["testRoster"] = 1
         with (out / "times.jsonl").open("a") as file:
             print(json.dumps(row), file=file)
         print(row, flush=True)
         result.check_returncode()
         if tool == "supercov":
-            command(root, binary, "runs", "latest", "mutants", "--format", "jsonl",
+            run_id = json.loads((out / f"{label}.stdout").read_text())["run"]
+            with (out / f"{label}-tests.json").open("w") as tests:
+                subprocess.run(["node", Path(__file__).resolve().with_name("tests.mjs"), run_id],
+                               cwd=root, stdout=tests, check=True)
+            command(root, binary, "runs", run_id, "mutants", "--format", "jsonl",
                     "--output", str(out / f"{label}.jsonl"))
 
     for stage in ["clean", "edit"]:

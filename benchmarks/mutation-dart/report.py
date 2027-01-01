@@ -143,12 +143,48 @@ def changes(rows, key, file):
     return ids
 
 
+def read_roster(path, timing, run, count, candidate):
+    # Older reports predate the roster. A new measurement must have both
+    # the marker and the export, including on the edited pass.
+    if "testRoster" not in timing and not path.exists():
+        return None
+    if timing.get("testRoster") != 1 or not path.is_file():
+        raise ValueError("missing Supercov test roster")
+    saved = json.loads(path.read_text())
+    if not isinstance(saved, dict) or not run or saved.get("run") != run:
+        raise ValueError("test roster belongs to another run")
+    tests = saved.get("tests")
+    if not isinstance(tests, list) or len(tests) != count:
+        raise ValueError("test roster does not match the measured count")
+    outcomes = {}
+    files = set()
+    for entry in tests:
+        if not isinstance(entry, list) or len(entry) != 3 or not all(isinstance(s, str) for s in entry):
+            raise ValueError("malformed test roster entry")
+        file, name, status = entry
+        test = f"{file}::{name}"
+        if test in outcomes or status not in ("passed", "skipped"):
+            raise ValueError(f"duplicate or unsuccessful baseline test {test}")
+        outcomes[test] = status
+        files.add(file)
+    if files != set(timing["testFiles"]):
+        raise ValueError("test roster does not cover the package test files")
+    for row in candidate:
+        strong = row["strong"]
+        test = strong.get("killedBy")
+        if test is not None and (strong["status"] != "killed" or outcomes.get(test) != "passed"):
+            raise ValueError(f"invalid detection by {test} for {row['id']}")
+    return outcomes
+
+
 def check_edit(clean, edit, file):
     for tool, key in [("mutant", "key"), ("supercov", "id")]:
         if changes(clean[tool], key, file) != changes(edit[tool], key, file):
             raise ValueError(f"{tool} did not repeat the same changes to {file}")
     if clean["tests"] != edit["tests"]:
         raise ValueError("Supercov test count changed after a comment-only edit")
+    if clean.get("roster") != edit.get("roster"):
+        raise ValueError("test names or outcomes changed after a comment-only edit")
 
 
 def read_stage(out, stage, times):
@@ -160,7 +196,8 @@ def read_stage(out, stage, times):
     rival = json.loads(report.read_text())
     check_baseline(rival)
     reference = rival["mutants"]
-    summary = json.loads((out / f"{stage}-supercov.stdout").read_text())["summary"]
+    result = json.loads((out / f"{stage}-supercov.stdout").read_text())
+    summary = result["summary"]
     # A --file pass exports the whole plan, including untouched files.
     candidate = [m for m in rows(out / f"{stage}-supercov.jsonl") if not b["file"] or m["file"] == b["file"]]
     if (not reference or rival["summary"]["total"] != len(reference)
@@ -175,6 +212,7 @@ def read_stage(out, stage, times):
         raise ValueError("incomplete Supercov strong pass")
     log = (out / f"{stage}-supercov.log").read_text()
     tests = measured_tests(log)
+    roster = read_roster(out / f"{stage}-supercov-tests.json", b, result.get("run"), tests, candidate)
     compared = compare(reference, candidate)
     counts = Counter(pair["verdict"] for pair in compared["pairs"])
     if not counts["agree"] + counts["different"]:
@@ -188,7 +226,7 @@ def read_stage(out, stage, times):
             f"| {len(reference)} | {len(candidate)} | {counts['agree'] - other_status} | {other_status} | {counts['different']} | {counts['undecided']} "
             f"| {len(compared['mutantOnly'])} / {len(compared['supercovOnly'])} |")
     return line, dict(mutant=reference, supercov=candidate, tests=tests, log=log,
-                      files=rival["baseline"]["testFiles"])
+                      files=rival["baseline"]["testFiles"], roster=roster)
 
 
 def report(out):
@@ -204,6 +242,11 @@ def report(out):
     note = check_commands(times, measured_command(clean["log"]), measured_command(edit["log"]), clean["files"], edit["files"])
     print(f"### {times[0]['project']} at {times[0]['commit']}\n")
     print(f"{note} The mutant baseline covered {len(clean['files'])} test files on the full run and {len(edit['files'])} on the edit.\n")
+    if clean["roster"] is not None:
+        print(f"Supercov recorded the same {clean['tests']} tests and outcomes before and after the edit. "
+              "Every test named as detecting a mutation passed in the corresponding baseline.\n")
+    else:
+        print("These older results only checked the number of Supercov tests across the edit.\n")
     print("Elapsed time includes each tool’s own mutants and Supercov’s measured test run. Speed is mutant time divided by Supercov time. "
           "The edit reruns one source file. Kills and timeouts both count as detected. The table treats noCoverage and no-coverage as the same status. Other statuses with the same detection result are separate. Invalid and unviable pairs are undecided. "
           "The comparison JSON files include all unmatched changes and each paired verdict.\n")
