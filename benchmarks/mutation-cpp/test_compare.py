@@ -3,7 +3,35 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from compare import mull_verdicts, reconcile, write_verdicts
+from compare import mull_verdicts, place, reconcile, write_verdicts
+
+
+class Operators(unittest.TestCase):
+    def operator(self, source, kind, before, after, original, replacement):
+        line = source.encode()
+        start = line.index(before.encode()) + 1
+        mutant = {
+            "id": f"file.cc:1:{start}-1:{start + len(before)}:{kind}:{after}",
+            "file": "file.cc", "mutator": kind, "original": original, "replacement": replacement,
+            "span": {"start": [1, start], "end": [1, start + len(before)]},
+        }
+        return place(mutant, [line])
+
+    def test_operator_spans_count_bytes_after_utf8(self):
+        self.assertEqual(self.operator("    /* π */ ++x;", "UpdateOperator", "++", "--", "++x", "--x"),
+                         ("file.cc", 1, 14, "cxx_pre_inc_to_pre_dec"))
+        self.assertEqual(self.operator("    /* café */ n--;", "UpdateOperator", "--", "++", "n--", "n++"),
+                         ("file.cc", 1, 18, "cxx_post_dec_to_post_inc"))
+        self.assertEqual(self.operator("    /* Ω */ if (x != n)", "EqualityOperator", "!=", "==", "x != n", "x == n"),
+                         ("file.cc", 1, 20, "cxx_ne_to_eq"))
+        self.assertEqual(self.operator("        /* résumé */ return x + n;", "ArithmeticOperator", "+", "-", "x + n", "x - n"),
+                         ("file.cc", 1, 33, "cxx_add_to_sub"))
+
+    def test_a_bad_update_cannot_count_as_a_match(self):
+        with self.assertRaisesRegex(ValueError, "unknown update"):
+            self.operator("n += 2;", "UpdateOperator", "+=", "++", "n += 2", "n++")
+        with self.assertRaisesRegex(ValueError, "inconsistent update"):
+            self.operator("++n;", "UpdateOperator", "++", "--", "++n", "n--")
 
 
 class Reports(unittest.TestCase):
