@@ -480,8 +480,77 @@ function stackAsWritten(stack, whereItRan = false) {
         .join("\n");
 }
 
+// A test using Undici directly bypasses global fetch. On a shared local
+// server those requests could be credited to whichever test made an
+// assertion in the same millisecond. Match the two ends of the connection
+// in this process without putting test details on the wire.
+function followLocalRequests(currentRequestContext) {
+    const channels = require("node:diagnostics_channel");
+    if (!channels?.subscribe)
+        return;
+    const clients = new WeakMap();
+    const waiting = new Map();
+    const received = new WeakMap();
+    const loopback = (ip) => ip === "::1" ? 6 : ip === "127.0.0.1" || ip === "::ffff:127.0.0.1" ? 4 : 0;
+    const connection = (from, port, to, dest) => {
+        const source = loopback(from), target = loopback(to);
+        return source && target && port && dest && `${source}:${port}-${target}:${dest}`;
+    };
+    // A pool may send the next test's request in the previous test's
+    // context. Take ownership at creation and queue in HTTP/1 wire order.
+    channels.subscribe("undici:request:create", (message) => {
+        const request = message?.request;
+        if (request && typeof request === "object")
+            clients.set(request, { context: currentRequestContext(), method: request.method, path: request.path });
+    });
+    const remove = (client) => {
+        if (!client?.key)
+            return;
+        const queue = waiting.get(client.key);
+        queue.delete(client);
+        if (!queue.size)
+            waiting.delete(client.key);
+        client.key = void 0;
+        client.socket = void 0;
+    };
+    channels.subscribe("undici:client:sendHeaders", (message) => {
+        const socket = message?.socket;
+        const client = clients.get(message?.request);
+        if (!client || !socket || message.request.upgrade || client.method === "CONNECT")
+            return;
+        remove(client);
+        const key = connection(socket.localAddress, socket.localPort, socket.remoteAddress, socket.remotePort);
+        if (!key)
+            return;
+        client.key = key;
+        client.socket = socket;
+        if (!waiting.has(key))
+            waiting.set(key, new Set());
+        waiting.get(key).add(client);
+    });
+    // Another local process may have answered, or the request may fail.
+    const forget = (message) => remove(clients.get(message?.request));
+    channels.subscribe("undici:request:headers", forget);
+    channels.subscribe("undici:request:error", forget);
+    const accept = (request) => {
+        if (!waiting.size || !request.socket)
+            return;
+        const peer = request.socket;
+        const queue = waiting.get(connection(peer.remoteAddress, peer.remotePort, peer.localAddress, peer.localPort));
+        if (!queue)
+            return;
+        const client = queue.values().next().value;
+        const { scope, phaseId } = client.context;
+        if (scope && !client.socket.destroyed && client.method === request.method && client.path === request.url)
+            received.set(request, { scope, phaseId });
+        remove(client);
+    };
+    return { received, accept };
+}
+
 module.exports = {
     __proto__: null,
+    followLocalRequests,
     framesAbove,
     inTheCheckout,
     placeOf,

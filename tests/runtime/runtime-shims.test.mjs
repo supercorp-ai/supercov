@@ -729,6 +729,47 @@ test("background records are written once per turn through one open shard", () =
   }
 });
 
+test("node:test keeps the sender of concurrent local Undici requests without changing the headers", () => {
+  const runtime = pathToFileURL(resolve("runtime/javascript/runtime.mjs")).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import http from "node:http";
+    import assert from "node:assert/strict";
+    // Like a direct import from Undici, this bypasses the global wrapper.
+    const send = globalThis.fetch;
+    const runtime = await import(${JSON.stringify(runtime)});
+    const { followLocalRequests } = await import("./runtime/javascript/runnerEvidence.cjs");
+    runtime.followNodeTests(followLocalRequests);
+    const slot = runtime.strongSlot("src/a.js");
+    const inTest = (id, body) => runtime.withCoverageCarrier({
+      version: 1,
+      scope: { version: 1, runId: "run", workerId: "node:test-1",
+        testId: id, testKey: id, retry: 0, attemptId: id, mutant: "src/a.js#" + id },
+    }, body);
+    const reply = (req, res) => {
+      res.end(JSON.stringify([runtime.coverageCarrier().scope?.attemptId ?? null, slot.a,
+        Object.keys(req.headers).some(key => key.includes("supercov"))]));
+    };
+    const wrapped = runtime.withRequestPhase(reply);
+    const server = http.createServer((req, res) => (req.url === "/" ? reply : wrapped)(req, res));
+    await new Promise(done => server.listen(0, "127.0.0.1", done));
+    try {
+      const url = "http://127.0.0.1:" + server.address().port;
+      const ask = (path, headers) => send(url + path, { headers }).then(r => r.json());
+      for (const path of ["/", "/wrapped", "/"]) {
+        const results = await Promise.all(["3", "5"].map(id => inTest(id, () => ask(path))));
+        assert.deepEqual(results, [["3", 3, false], ["5", 5, false]]);
+        assert.deepEqual(await ask(path), [null, 7, false]);
+        const headers = inTest("9", () => runtime.coverageContextHeaders());
+        assert.deepEqual(await inTest("2", () => ask(path, headers)), ["9", 9, true]);
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise(done => server.close(done));
+    }
+  `], { encoding: "utf8", timeout: 15000, env: { ...process.env, SUPERCOV_ACTIVE_MUTANT: "src/a.js#7" } });
+  assert.equal(child.status, 0, child.stderr);
+});
+
 test("a loopback request that loses its carrier is retained as background evidence", () => {
   const root = mkdtempSync(resolve(tmpdir(), "supercov-loopback-background-"));
   try {
