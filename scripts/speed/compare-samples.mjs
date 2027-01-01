@@ -69,9 +69,10 @@ function fingerprints(path) {
 function saveRecords(path, directory, sample) {
   const keys = new Set(JSON.parse(readFileSync(0, 'utf8')));
   visit(normalized(path), (identity, record) => {
-    if (identity[0] !== 'result') return;
     const key = digest(identity);
-    if (keys.has(key)) appendFileSync(join(directory, key), JSON.stringify([sample, record]) + '\n');
+    if (!keys.has(key)) return;
+    const value = identity[0] === 'journal' ? record[1] : record;
+    appendFileSync(join(directory, key), JSON.stringify([sample, value]) + '\n');
   });
 }
 
@@ -83,6 +84,22 @@ function differentObservation(lines) {
       const key = JSON.stringify(parts);
       seen.set(key, (seen.get(key) ?? 0) | sample);
     };
+    if (Array.isArray(record)) {
+      // A journal can vary even when one observation is missing in both
+      // runs of a build. A scope applies until another event replaces it.
+      let scope;
+      for (const { scope: owner, ...event } of record) {
+        if (owner && owner !== 'previous') {
+          // A TAP setup can get a fresh attempt ID on every run. Compare
+          // observations by test, retry and phase, keeping the complete
+          // journal (including IDs and order) in the first comparison.
+          scope = { ...owner };
+          delete scope.attemptId;
+        }
+        include('journal', scope, event);
+      }
+      continue;
+    }
     for (const field of ['status', 'expectedStatus', 'attribution', 'role']) include(field, record[field]);
     const inspect = (source, trace) => {
       for (const hit of trace.hits ?? []) include(source, 'hit', hit);
