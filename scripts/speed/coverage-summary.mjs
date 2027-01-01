@@ -85,6 +85,11 @@ export function report(rows) {
     }
   }
   const go = valid.filter((row) => row.goTestCount);
+  const dart = valid.filter((row) => row.dartTestCount);
+  if (dart.length) {
+    lines.push('', 'Dart checks each test file, title and outcome in every saved run against separate plain and native coverage runs with JSON reporting.', '',
+      dart.map((row) => `${row.project} (${row.dartTestCount})`).join(', '));
+  }
   if (go.length) {
     lines.push('', 'Go checks the packages in every timed round. A separate untimed run compares test and subtest names and outcomes, including skips.', '',
       go.map((row) => `${row.project} (${row.goTestCount})`).join(', '));
