@@ -6,8 +6,8 @@
 // The run's summary and every view of it, every file, every line of every
 // file (with its tests and phases), every decision (MC/DC vectors and
 // witness pairs), every test, the mutants and their candidates, and every
-// record of its evidence. --quick, for a large run, leaves out the files,
-// lines, decisions and, past 300, the tests: each is a query of its own.
+// record of its evidence. --quick keeps the complete list of test outcomes
+// but omits the individual file, line, decision and test detail queries.
 // Random ids (run, attempt, worker, test key), times, process ids and paths
 // are replaced by stable names, and independent records sorted. A change meant
 // not to change what Supercov measures leaves two runs' files equal byte for
@@ -15,6 +15,8 @@
 import { writeFile } from 'node:fs/promises';
 import { answerChunks } from './write-answers.mjs';
 import { answerPaths, fixtureScope } from './answer-paths.mjs';
+import { checkAttempts } from './check-attempts.mjs';
+import { testList } from './test-list.mjs';
 import { answerOrder } from './answer-order.mjs';
 import { allMutants } from './mutant-pages.mjs';
 import { logRecords } from './log-records.mjs';
@@ -322,15 +324,9 @@ if (!quick) files.forEach((file, index) => {
   }
 });
 if (!quick) answers.decision = await queryEach('decision', [...decisionLines]);
-// Every test the run holds, by id.
-const tests = new Set();
-for (const answer of Object.values(answers.line))
-  for (const test of (answer.data ?? answer).tests ?? []) tests.add(test.id);
-answers.test = {};
-// A large suite's tests are each in the evidence and in its lines' answers:
-// asked one by one only where there are a few hundred.
-if (!quick || tests.size <= 300)
-  answers.test = await queryEach('test', [...tests]);
+answers.tests = testList(query, run, summary.data);
+const tests = new Set(answers.tests.map(test => test.id));
+answers.test = quick ? {} : await queryEach('test', [...tests]);
 
 // The evidence, entry by entry: a JSON Lines entry as its set of records.
 answers.evidence = {};
@@ -347,6 +343,7 @@ for (const { path, text } of entries) {
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
 }
+checkAttempts(answers.evidence, run);
 // A worker's journal has a new random name every run. Compare its
 // association by file and contents. Keep every original observation in
 // the run-wide comparison too, including journals with no known owner.
