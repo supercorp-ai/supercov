@@ -148,6 +148,8 @@ struct Catch {
     outcome: Outcome,
     /// Whether how busy the machine was may have caused it.
     doubtful: bool,
+    /// The failure needed a process with the mutant on in child programs too.
+    children: bool,
     confirmed: bool,
 }
 
@@ -573,6 +575,7 @@ impl<'a> Judge<'a> {
             own: own.filter(|own| *own >= 0 && outcome.outcome == "failed"),
             outcome,
             doubtful,
+            children: false,
             confirmed: false,
         }))
     }
@@ -607,7 +610,10 @@ impl<'a> Judge<'a> {
         let caught = self.decide_beyond(case, &mut tally);
         case.tests += tally.tests;
         case.micros += tally.micros;
-        case.caught = caught?;
+        case.caught = caught?.map(|caught| Catch {
+            children: true,
+            ..caught
+        });
         Ok(())
     }
 
@@ -624,7 +630,12 @@ impl<'a> Judge<'a> {
             let mut starting = BTreeSet::new();
             let mut before = None;
             for number in &first.numbers {
-                self.run(&*runners, self.job(file, first, 0, &[*number]))?;
+                let outcome = self.run(&*runners, self.job(file, first, 0, &[*number]))?;
+                // A failed probe may never have reached the child program.
+                // Keep this test for a run with the mutant on in children.
+                if !outcome.passed() || !outcome.ran.iter().any(|row| row.0 == *number) {
+                    starting.insert(*number);
+                }
                 if note.exists() {
                     // What the one before left running may say so only now.
                     starting.extend(before.into_iter().chain([*number]));
@@ -837,7 +848,7 @@ impl<'a> Judge<'a> {
             let outcome = if strict {
                 self.count(|counts| counts.in_new_processes += 1);
                 self.always(Some(case), &data, TIMES, false)?
-            } else if self.own(case).is_some() {
+            } else if caught.children || self.own(case).is_some() {
                 self.always(Some(case), &data, 1, false)?
             } else {
                 Some(self.run(&*self.runners, data)?).filter(|outcome| !outcome.passed())
@@ -2174,6 +2185,38 @@ mod tests {
             })
         });
         assert_eq!(said.verdicts, ["1 error: gone"]);
+    }
+
+    #[test]
+    fn a_failed_isolate_check_does_not_rule_out_a_child_process() {
+        for incomplete in [failed(0), passed(&[]), passed(&[2])] {
+            let said = judged(World {
+                isolates: true,
+                ..world(move |ask| {
+                    if ask.note.is_some() && ask.tests == [0] {
+                        return Some(Ok(incomplete.clone()));
+                    }
+                    (ask.alone && ask.is(1, &[0])).then(|| Ok(failed(0)))
+                })
+            });
+            assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        }
+    }
+
+    #[test]
+    fn a_failure_in_a_child_process_keeps_the_mutant_on_for_confirmation() {
+        let said = judged(World {
+            isolates: true,
+            ..world(|ask| {
+                if let (Some(note), [0]) = (ask.note, ask.tests) {
+                    std::fs::write(note, "").unwrap();
+                }
+                (ask.alone && ask.is(1, &[0])).then(|| Ok(failed_as(slow(0))))
+            })
+        });
+        assert_eq!(said.verdicts, ["1 killed by a/x: no"]);
+        assert_eq!((said.counts.confirmed, said.counts.taken_back), (1, 0));
+        assert!(said.counts.unreliable.is_empty());
     }
 
     /// Code that ran in an isolate a test started has the mutant on only in a
