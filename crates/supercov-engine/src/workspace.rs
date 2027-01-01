@@ -3975,6 +3975,23 @@ fn configured(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Both Git commands speak NUL-separated paths. Index only the rewritten
+/// names and keep the tracked ones in Git's order, without decoding them.
+fn rewritten_in_index(listed: &[u8], files: &[String]) -> Vec<u8> {
+    let rewritten = files
+        .iter()
+        .map(String::as_bytes)
+        .collect::<std::collections::HashSet<_>>();
+    let mut hidden = Vec::new();
+    for path in listed.split(|&byte| byte == 0) {
+        if !path.is_empty() && rewritten.contains(path) {
+            hidden.extend_from_slice(path);
+            hidden.push(0);
+        }
+    }
+    hidden
+}
+
 /// Keep the files Supercov rewrote out of the workspace repository's status:
 /// natively they are unmodified, and a test that checks for a clean tree must
 /// find one. Best effort, as the repository is.
@@ -3982,7 +3999,7 @@ pub fn hide_rewritten_files(workspace: &Path, files: &[String]) {
     if files.is_empty() || !workspace.join(".git").is_dir() {
         return;
     }
-    let run = |arguments: &[&str], input: &str| {
+    let run = |arguments: &[&str], input: &[u8]| {
         let output = crate::fault::io("git", io::ErrorKind::NotFound, || {
             git_at(workspace)
                 .args(arguments)
@@ -3994,30 +4011,22 @@ pub fn hide_rewritten_files(workspace: &Path, files: &[String]) {
                     // Written and closed before the wait; a git that stopped
                     // reading is still waited for.
                     let stdin = child.stdin.take().expect("stdin is piped");
-                    let written = { stdin }.write_all(input.as_bytes());
+                    let written = { stdin }.write_all(input);
                     written.and(child.wait_with_output())
                 })
         })
         .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        output.status.success().then_some(output.stdout)
     };
     // Only tracked files carry the bit; git refuses the rest.
-    let Some(listed) = run(&["ls-files", "-z"], "") else {
+    let Some(listed) = run(&["ls-files", "-z"], b"") else {
         return;
     };
-    let tracked = listed.split('\0').collect::<BTreeSet<_>>();
-    let hidden = files
-        .iter()
-        .filter(|file| tracked.contains(file.as_str()))
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let hidden = rewritten_in_index(&listed, files);
     if !hidden.is_empty() {
         let _ = run(
-            &["update-index", "--skip-worktree", "--stdin"],
-            &hidden.join("\n"),
+            &["update-index", "--skip-worktree", "-z", "--stdin"],
+            &hidden,
         );
     }
 }
@@ -8480,6 +8489,35 @@ mod tests {
         hide_rewritten_files(&workspace, &["src/untracked.ts".to_owned()]);
         assert_eq!(git(&workspace, &["ls-files", "-v"]), "H src/app.ts");
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewritten_paths_are_literal_even_with_quotes_and_newlines() {
+        let (root, workspace) = writeback_fixture("git-literal-names");
+        committed(&root, "main");
+        mirrored(&root, &workspace).unwrap();
+        let names = [
+            "\"other.ts\"",
+            "other.ts",
+            "part.ts",
+            "part.ts\ntail.ts",
+            "tail.ts",
+        ];
+        for name in names {
+            fs::write(workspace.join(name), "original\n").unwrap();
+            git(&workspace, &["add", "--", name]);
+        }
+        hide_rewritten_files(
+            &workspace,
+            &[names[3].into(), "untracked.ts".into(), names[0].into()],
+        );
+        let flags = git(&workspace, &["ls-files", "-v", "-z"]);
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+        assert_eq!(
+            flags,
+            "S \"other.ts\"\0H other.ts\0H part.ts\0S part.ts\ntail.ts\0H src/app.ts\0H tail.ts\0"
+        );
     }
 
     /// Pruning a copy that is not there removes nothing; one without
