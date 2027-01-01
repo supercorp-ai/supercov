@@ -659,7 +659,7 @@ fn run_direct_rust_timed(
                 supervision.termination_grace,
             );
             let run = run_project_tests(
-                &project,
+                &mut project,
                 command,
                 request,
                 rust_workers.as_ref(),
@@ -682,8 +682,8 @@ fn run_direct_rust_timed(
         });
         // Past the deadline the tests that ran are the run, and it ends as
         // a supervised command that timed out does.
-        let (mut run, build_manifest) = match (run, expired) {
-            (Ok((mut run, manifest)), Some(milliseconds))
+        let mut run = match (run, expired) {
+            (Ok(mut run), Some(milliseconds))
                 if run.request.raw_results.iter().any(|raw| raw.role == "test") =>
             {
                 let _ = writeln!(
@@ -691,7 +691,7 @@ fn run_direct_rust_timed(
                     "[supercov] command timed out after {milliseconds} ms: the tests still running were stopped, and no other was started"
                 );
                 run.exit_code = supercov_contracts::COMMAND_TIMEOUT_EXIT_CODE;
-                (run, manifest)
+                run
             }
             (Ok(result), None) => result,
             // No test reported before the deadline: there is nothing to
@@ -743,7 +743,7 @@ fn run_direct_rust_timed(
                 &request.started_at,
                 &integrity.fingerprint.source,
                 &project.source_files,
-                &build_manifest,
+                &project.manifest,
                 &project.probes,
                 &run.artifact_files,
             )?;
