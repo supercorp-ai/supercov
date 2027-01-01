@@ -2806,36 +2806,30 @@ fn walk_output_files(
     directory: &Path,
     entries: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
 ) -> Result<(), WorkspaceError> {
+    // Take each name once. Sorting DirEntry values by file_name would
+    // allocate another copy of both names for every comparison.
     // fault-site: workspace.walk-output-files.read-dir
     let mut listed = fs::read_dir(directory)
         .map_err(|error| io_error(directory, error))?
+        .map(|entry| entry.map(|file| file.file_name()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| io_error(directory, error))?;
     // What Composer installs is a dependency as much as what npm does.
-    let loads = listed
-        .iter()
-        .any(|entry| entry.file_name() == "autoload.php");
+    let loads = listed.iter().any(|name| name == "autoload.php");
     if loads && crate::php_project::installed_by_composer(directory) {
         return Ok(());
     }
     // By name, so a walk meets what it cannot read in the same order on
     // every platform.
-    listed.sort_by_key(fs::DirEntry::file_name);
-    for entry in listed {
-        let path = entry.path();
-        let name = entry.file_name();
-        let relative = path.strip_prefix(workspace);
-        let relative = relative
-            .expect("a walked path is in the workspace")
-            .to_owned();
+    listed.sort_unstable();
+    for name in listed {
         // Supercov's generated state never flows back, `.git` is not a
         // command output, and symlinks (the node_modules link above all) point
         // at the real project already.
-        if relative.components().count() == 1
-            && matches!(name.to_str(), Some(".supercov") | Some(".git"))
-        {
+        if directory == workspace && matches!(name.to_str(), Some(".supercov") | Some(".git")) {
             continue;
         }
+        let path = directory.join(&name);
         // fault-site: workspace.walk-output-files.symlink-metadata
         let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
         // Dependencies are never command outputs. Nested node_modules may be
@@ -2848,6 +2842,10 @@ fn walk_output_files(
             walk_output_files(workspace, &path, entries)?;
         } else if metadata.is_file() {
             let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+            let relative = path
+                .strip_prefix(workspace)
+                .expect("a walked path is in the workspace")
+                .to_owned();
             entries.insert(relative, (metadata.len(), modified));
         }
     }
@@ -6392,6 +6390,42 @@ mod tests {
             fs::read_to_string(root.join("dist/index.html")).unwrap(),
             "mine\n"
         );
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_output_baseline_only_skips_project_state_at_the_root() {
+        let (root, workspace) = writeback_fixture("output-names");
+        let included = [
+            "src/app.ts",
+            "src/.git/config",
+            "src/.supercov/result",
+            "src/node_modules",
+            "unrelated/autoload.php",
+        ];
+        for name in included.iter().chain(&[
+            ".git/config",
+            ".supercov/state.json",
+            "client/node_modules/tool/log",
+            "deps/autoload.php",
+            "deps/composer/autoload_real.php",
+        ]) {
+            let path = workspace.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name).unwrap();
+        }
+        let baseline = workspace_output_baseline(&workspace).unwrap();
+        assert_eq!(baseline.entries.len(), included.len());
+        for name in included {
+            let modified = fs::metadata(workspace.join(name))
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert_eq!(
+                baseline.entries[Path::new(name)],
+                (name.len() as u64, modified)
+            );
+        }
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

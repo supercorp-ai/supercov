@@ -1,0 +1,1 @@
+- Supercov makes fewer copies of file names when checking test outputs. C and C++ mutation runs skip this check when rebuilding in a private copy.

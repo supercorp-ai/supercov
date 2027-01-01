@@ -522,7 +522,12 @@ impl InCopy<'_> {
         let options = SupervisionOptions::from_environment().map_err(said)?;
         // What is in the copy now is Supercov's; what the command adds to
         // it or changes is the command's, and belongs in the project.
-        let before = workspace_output_baseline(&workspace).map_err(said)?;
+        // A rebuild for mutation testing keeps its outputs in the copy.
+        let before = self
+            .keeps_outputs
+            .then(|| workspace_output_baseline(&workspace))
+            .transpose()
+            .map_err(said)?;
         // The old workspace has now moved to the trash. Empty it during
         // the build and tests, including when a mutation run builds a copy.
         crate::lifecycle::sweep_replaced_beside_tests(root);
@@ -540,12 +545,11 @@ impl InCopy<'_> {
             .iter()
             .find(|phase| phase.kind == PhaseKind::Test);
         let test_command_ms = tested.map_or(0.0, |phase| phase.duration_ms as f64);
-        let rewritten = project.rewritten.iter().map(PathBuf::from);
-        let rewritten = rewritten.collect();
         let sync = || {
-            let kind = CommandOutputs::Cpp;
-            self.keeps_outputs
-                .then(|| sync_outputs_of(kind, root, &workspace, &before, &rewritten))
+            before.as_ref().map(|baseline| {
+                let rewritten = project.rewritten.iter().map(PathBuf::from).collect();
+                sync_outputs_of(CommandOutputs::Cpp, root, &workspace, baseline, &rewritten)
+            })
         };
         // What the processes wrote is beside the copy, not in it.
         let (outputs, processes) = crate::threads::both(sync, || read_processes(&evidence, &pipes));

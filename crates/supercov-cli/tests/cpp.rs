@@ -933,8 +933,8 @@ fn the_mutants_of_a_build_run_in_its_programs() {
     let ran = project.supercov_with(&shard, &[("W_SECRET", "value")]);
     contains_all(&ran.stderr(), &["mutant(s) of C and C++ in"]);
     // The programs of a run with mutants are those that run what is left.
-    let pass = |project: &Project| project.supercov(&["runs", "latest", "mutants", "test"]);
-    let rest = pass(&project).stderr();
+    let pass = ["runs", "latest", "mutants", "test"];
+    let rest = project.supercov(&pass).stderr();
     contains_all(&rest, &["mutant(s) of C and C++ in"]);
     assert!(!rest.contains("instrumenting"), "{rest}");
     let expected = [
@@ -961,11 +961,22 @@ fn the_mutants_of_a_build_run_in_its_programs() {
     project
         .supercov(&["--", "ctest", "--test-dir", "build"])
         .succeeds();
+    // Rebuilding just for the mutants leaves everything in the copy.
+    // It should never take an inventory for writing outputs back.
+    let rebuilt = project.supercov_with(
+        &pass,
+        &[(
+            "SUPERCOV_TEST_FAULT",
+            "fs.read_dir#workspace.walk-output-files.read-dir",
+        )],
+    );
     contains_all(
-        &pass(&project).stderr(),
+        &rebuilt.stderr(),
         &["instrumenting 1 source file(s)", "ran 7 mutant(s)"],
     );
-    assert_eq!(verdicts(&project).len(), expected.len());
+    let said = verdicts(&project);
+    let said = said.iter().map(|row| row.split(" (").next().unwrap());
+    assert_eq!(said.collect::<Vec<_>>(), expected);
 }
 
 /// Where the program alone does not say how a test went, or cannot run in a
