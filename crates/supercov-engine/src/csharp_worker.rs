@@ -137,6 +137,11 @@ impl Worker {
         })
     }
 
+    /// The process to check while the tests are running.
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Has it do `work`, for `limit` at most, unless `stopped` says that the
     /// pass is over.
     pub(crate) fn ask(
