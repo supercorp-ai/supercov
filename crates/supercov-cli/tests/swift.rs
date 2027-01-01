@@ -1361,6 +1361,7 @@ public func caught(_ n: Int) -> Int { guard n == 6 else { return 0 }; return n }
 public func ignored(_ n: Int) -> Int { guard n == 7 else { return 0 }; return n }
 public func advances() -> Bool { true }
 public func complete(_ callback: () -> Void) { callback() }
+public func catchesUp() -> Bool { true }
 "#,
             ),
             (
@@ -1406,12 +1407,17 @@ final class SerialTests: XCTestCase {
 // XCTest runs the slow case first. Repeating the same selection
 // would always hide the assertion behind a timeout.
 final class ProgressTests: XCTestCase {
-    func testBlocks() {
-        if !advances() { Thread.sleep(forTimeInterval: 60) }
+    func testBlocks() throws {
+        if !advances() {
+            _ = try attempts("blocked")
+            Thread.sleep(forTimeInterval: 60)
+        }
+        if !catchesUp(), try attempts("second") == 1 { Thread.sleep(forTimeInterval: 60) }
         Thread.sleep(forTimeInterval: 0.1)
     }
     func testChecksProgress() throws {
         if !advances() { _ = try attempts("progress") }
+        if !catchesUp() { _ = try attempts("inconclusive") }
         XCTAssertTrue(advances())
     }
 }
@@ -1460,9 +1466,16 @@ final class ProgressTests: XCTestCase {
             "8 RelationalOperatorReplacement: survived",
             "9 SwapBooleanLiteral: killed",
             "10 RemoveSideEffects: killed",
+            "11 SwapBooleanLiteral: survived",
         ]
     );
+    // The isolated assertion decides the edit before another full timeout.
+    assert_eq!(std::fs::read(tries.root.join("blocked")).unwrap(), b"x");
     assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
+    // A passing case on its own still leaves the whole group to retry.
+    for name in ["second", "inconclusive"] {
+        assert_eq!(std::fs::read(tries.root.join(name)).unwrap(), b"xx");
+    }
     // Both cases pass with the last guard reversed. Each must run in
     // the group and on its own, whichever test the plan puts first.
     for name in ["one", "two"] {

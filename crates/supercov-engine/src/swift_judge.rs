@@ -771,9 +771,8 @@ fn isolated_failure(mut run: impl FnMut(bool) -> Ended) -> Option<String> {
 
 const SHORT_MS: u64 = 50;
 
-/// Only the first extra attempt after two full group timeouts. If it
-/// hangs too, leave the original verdict alone. A failure still needs
-/// all its repeats and controls at their usual deadlines.
+/// Only the first isolated attempt after a group timeout. A failure
+/// still needs all its repeats and controls at their usual deadlines.
 const QUICK_CHECK: Duration = Duration::from_secs(1);
 
 /// A short first group is worth its process only where a long selection
@@ -1121,20 +1120,24 @@ impl Trial<'_> {
         let started = starts.iter().map(|start| start.tests.len()).sum::<usize>();
         let mut unclear = started < mutant.tests.len();
         for start in starts {
-            match self.twice_late(&start, mutant.number) {
+            let mut ended = self.one(&start, mutant.number);
+            if matches!(ended, Ended::Late(_)) {
+                // A hanging case can hide an assertion later in XCTest's
+                // order. Try to prove that failure before waiting again.
+                // Only a confirmed kill with a clean group control can
+                // replace the second full attempt.
+                let quick = quick_case(mutant.number, &start.tests, &self.tests);
+                let kill = quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)));
+                if let Some(kill) = kill.filter(|_| self.passes(&start)) {
+                    return kill;
+                }
+                ended = self.one(&start, mutant.number);
+            }
+            match ended {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
                 _ if !self.passes(&start) => unclear = true,
-                Ended::Late(why) => {
-                    // Both attempts timed out and this group passed unchanged.
-                    let quick = quick_case(mutant.number, &start.tests, &self.tests);
-                    if let Some(kill) =
-                        quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)))
-                    {
-                        return kill;
-                    }
-                    return Said::Late(why);
-                }
+                Ended::Late(why) => return Said::Late(why),
                 Ended::Failed(line, running) => {
                     let by = self.culprit(&line, running.as_deref(), &start.tests);
                     return Said::Killed { line, by };
@@ -1150,6 +1153,7 @@ impl Trial<'_> {
 
     /// How tests end with a mutant, late only where they are so twice: a
     /// machine that is busy with something else can hold them up once.
+    #[cfg(target_os = "macos")]
     pub(crate) fn twice_late(&self, start: &Start, mutant: u32) -> Ended {
         match self.one(start, mutant) {
             Ended::Late(_) => self.one(start, mutant),
