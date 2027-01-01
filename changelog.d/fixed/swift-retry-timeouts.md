@@ -1,2 +1,3 @@
 - Swift mutation testing now confirms failures and timeouts separately. An assertion that failed once and then hung could make an edit look caught. A single slow run of the full test command could also count as a timeout.
 - In a Swift package, when one of two selected XCTest cases hangs, Supercov now checks the other case even if it originally took more than 50 ms. A failing assertion there could otherwise go unnoticed.
+- When one XCTest case blocks both the short group and the full selection in a Swift package, Supercov can still check the quickest cases individually.

@@ -814,7 +814,9 @@ fn quick_cases(
         return Vec::new();
     }
     let milliseconds = |i: usize| tests[i].milliseconds;
-    if !first_group(group, milliseconds).is_empty() {
+    // A short group can stall on the same case as the full selection.
+    // A package can still check its quickest cases in separate processes.
+    if !package && !first_group(group, milliseconds).is_empty() {
         return Vec::new();
     }
     let pair = package && group.len() == 2;
@@ -1996,6 +1998,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_short_group_must_not_hide_the_fastest_package_test() {
+        // The same eight cases measured on two runners. Only the slower
+        // runner had enough work left over to try a short group first.
+        let group = [0, 1, 2, 3, 4, 5, 6, 7];
+        for (costs, early) in [
+            ([12, 98, 181, 1, 12, 13, 13, 13], false),
+            ([18, 160, 293, 1, 20, 22, 20, 22], true),
+        ] {
+            let tests = costs.map(|milliseconds| Test {
+                name: String::new(),
+                id: String::new(),
+                is_xctest: true,
+                milliseconds,
+                place: None,
+            });
+            let short = first_group(&group, |i| costs[i]);
+            assert_eq!(short.contains(&0) && short.contains(&3), early);
+            assert_eq!(quick_cases(0, &group, &tests, true, None), [3, 0]);
+        }
+    }
+
+    #[test]
     fn a_package_pair_tries_the_other_case_even_after_a_slow_measurement() {
         let mut tests = [0, 50, 100, 500, 51, 1, 2, 0].map(|milliseconds| Test {
             name: String::new(),
@@ -2025,7 +2049,8 @@ mod tests {
             [7, 0]
         );
         assert_eq!(quick(&[0, 2, 4]), [0]);
-        assert!(quick(&[0, 3]).is_empty());
+        assert_eq!(quick(&[0, 3]), [0, 3]);
+        assert!(quick_cases(0, &[0, 3], &tests, false, None).is_empty());
         assert_eq!(quick(&[2, 4]), [4, 2]);
         assert!(quick(&[0]).is_empty());
         assert!(quick(&[]).is_empty());

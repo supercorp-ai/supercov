@@ -1101,7 +1101,10 @@ isolated attempt. The remaining checks use their usual time limits.
 In an Xcode project Supercov can try just the quickest case, and
 only if it originally took at most 50 ms.
 
-Supercov skips these extra checks if it already tried a short group.
+In a Swift package, the same case can block both the short group and
+the full selection. Supercov still checks individual cases after that
+timeout. In an Xcode project it skips this step after a short group.
+
 One case must fail five times with the edit and pass ten times without
 it. The group must also pass without the edit. Otherwise Supercov
 retries the full group with the edit before deciding.
