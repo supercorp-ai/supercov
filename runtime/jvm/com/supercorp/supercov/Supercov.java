@@ -295,6 +295,22 @@ public final class Supercov {
     enterTest(name, "");
   }
 
+  /**
+   * A skipped test never starts. Leave the probes and the current test alone,
+   * even when a runner announces a skip while another test is running.
+   */
+  public static synchronized void skipTest(String name, String runner, String[] tags) {
+    outside();
+    claimOutside(runner);
+    Record record = new Record(name);
+    record.runner = runner;
+    record.tags = tags;
+    record.unattributed = overlapped;
+    record.status = "skipped";
+    record.millis = 0;
+    records.add(record);
+  }
+
   /** Binds every probe that fires next to this test of this runner. */
   public static synchronized void enterTest(String name, String runner) {
     enterTest(name, runner, new String[0]);

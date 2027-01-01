@@ -1,0 +1,1 @@
+- Java and Kotlin coverage reports now list tests in disabled JUnit classes as skipped, including tests in nested classes.
