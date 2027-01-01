@@ -98,6 +98,25 @@ test('each phase must meet the target in the same case', () => {
   assert.match(output, /Individual cases \| 1\/2 \| 1\/2 \| 2\/2 \| 0\/2/);
 });
 
+test('rank first, repeat and edit gaps even when the repeat already meets the target', () => {
+  const measured = evaluate(samples);
+  const phase = (supercov) => ({ plain: 1, native: 2, supercov });
+  const result = report([
+    measured,
+    { ...measured, project: 'edit', edited: phase(1.05001) },
+    { ...measured, project: 'first', cold: phase(1.3), warm: phase(1.05) },
+    { ...measured, project: 'several', warm: phase(1.15), edited: phase(1.55) },
+    { project: 'failed', reason: 'failed command' },
+  ]);
+  const rows = result.split('### Time above')[1].split('\n').filter((line) => line.startsWith('| ')).slice(2);
+  assert.deepEqual(rows, [
+    '| several | — | 100.0 ms | 500.0 ms | 1.000 s | 2.000 s | 1.150 s (1.150×) |',
+    '| first | 250.0 ms | — | — | 1.000 s | 2.000 s | 1.050 s (1.050×) |',
+    '| edit | — | — | <0.1 ms | 2.000 s | 2.000 s | 2.000 s (1.000×) |',
+  ]);
+  assert.doesNotMatch(report([measured]), /### Time above/u);
+});
+
 test('quiet runs use suite reports or a separate check of the Go tests', () => {
   const xml = '<testsuite name="X" tests="9" failures="0" errors="0" skipped="2">';
   assert.deepEqual(junitCounts([xml, xml]), [18, 4, 0, 0]);

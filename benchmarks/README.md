@@ -34,7 +34,8 @@ three timings to meet it. A separate count includes only cases with
 checked test totals and no reported measurement limits.
 
 The workflow summary lists exclusions, test count checks and milliseconds
-above the repeat target. To regenerate it, set `RUN` to the run number in
+to save on first runs, repeats and edits. It ranks cases by the largest
+gap in any phase. To regenerate it, set `RUN` to the run number in
 the Actions URL and use the checkout that supplied the workflow.
 
 ```sh
