@@ -3,7 +3,7 @@ description: >-
   Which of this workflow's jobs a pull request's change can affect, from
   Supercov's own `tests affected` over the Self Coverage run of the newest
   commit the pull request descends from (the map, kept by self-coverage.yml
-  on main every three hours and by every full run by hand; the tests of
+  on main by the slow tier, on a schedule or by hand. The tests of
   every file changed since its commit run too). Every job runs in full on a push,
   a run by hand, a release pull request, a change to how CI runs, and
   whenever there is no map or its answer cannot be trusted. Needs a checkout
@@ -56,22 +56,17 @@ runs:
         mode=$(jq -r .mode <<< "$triage")
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "reused=$(jq -r '.reused // ""' <<< "$triage")" >> "$GITHUB_OUTPUT"
+        # Full measurements on main supply both the map and test times.
+        node scripts/ci-tiers.mjs maps > "$RUNNER_TEMP/coverage-maps"
         [ "$mode" = map ] || exit 0
         base="${AFFECTED_BASE:-$(git rev-parse HEAD^1)}"
-        # The newest Self Coverage run whose commit the base holds, with its
-        # map kept (main's run every three hours keeps one, and so does a
-        # full run by hand): the commits between are ones the map does not
-        # know, and `tests affected` reads them as changes.
+        # Pick the newest measured ancestor. Changes since then also count.
         found=""
         while read -r id sha; do
-          [ -n "$id" ] || continue
           git merge-base --is-ancestor "$sha" "$base" 2>/dev/null || continue
-          if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?name=affected-map" --jq '.artifacts[] | select(.expired | not) | .id' | grep -q .; then
-            found="$id $sha"
-            break
-          fi
-        done < <(gh run list --repo "$GITHUB_REPOSITORY" --workflow self-coverage.yml --limit 60 \
-          --json databaseId,headSha,status --jq '.[] | select(.status == "completed") | "\(.databaseId) \(.headSha)"')
+          found="$id $sha"
+          break
+        done < "$RUNNER_TEMP/coverage-maps"
         if [ -z "$found" ]; then
           echo "MAP_REASON=no Self Coverage map of a commit this pull request descends from" >> "$GITHUB_ENV"
           exit 0
@@ -134,15 +129,14 @@ runs:
       run: |
         : > test-seconds.tsv
         kept=0
-        while read -r id; do
+        while read -r id _; do
           [ -n "$id" ] || continue
           if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n test-seconds -D "$RUNNER_TEMP/test-seconds/$id" 2>/dev/null; then
             kept=$((kept + 1))
             echo "Test seconds of Self Coverage run $id: $(wc -l < "$RUNNER_TEMP/test-seconds/$id/test-seconds.tsv") test(s)."
             [ "$kept" -lt 3 ] || break
           fi
-        done < <(gh run list --repo "$GITHUB_REPOSITORY" --workflow self-coverage.yml --branch main --status success --limit 15 \
-          --json databaseId --jq '.[].databaseId' 2>/dev/null || true)
+        done < "$RUNNER_TEMP/coverage-maps"
         if [ "$kept" -gt 0 ]; then
           cat "$RUNNER_TEMP"/test-seconds/*/test-seconds.tsv \
             | awk -F'\t' '{ if ($2 > w[$1]) w[$1] = $2; if ($3 > c[$1]) c[$1] = $3 } END { for (n in w) printf "%s\t%.1f\t%.1f\n", n, w[n], c[n] }' \

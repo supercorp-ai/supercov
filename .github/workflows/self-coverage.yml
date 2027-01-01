@@ -94,13 +94,15 @@ jobs:
     outputs:
       measure: ${{ steps.due.outputs.measure }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
       - id: due
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          measured=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow self-coverage.yml --commit "$GITHUB_SHA" \
-            --status success --limit 20 --json event --jq '[.[] | select(.event == "schedule" or .event == "push")] | length')
-          if [ "$measured" != 0 ]; then
+          measured=$(node scripts/ci-tiers.mjs maps "$GITHUB_SHA")
+          if [ -n "$measured" ]; then
             echo "measure=false" >> "$GITHUB_OUTPUT"
             echo "$GITHUB_SHA has a map already: nothing changed since main was last measured." >> "$GITHUB_STEP_SUMMARY"
           else
