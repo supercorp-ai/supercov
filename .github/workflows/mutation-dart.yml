@@ -2,6 +2,12 @@ name: Dart and Flutter mutation testing
 
 on:
   workflow_dispatch:
+    inputs:
+      project:
+        description: Compare only this project
+        type: choice
+        options: [all, bloc, flutter_bloc, shelf]
+        default: all
 
 permissions:
   contents: read
@@ -10,9 +16,24 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      projects: ${{ steps.plan.outputs.projects }}
     steps:
       - uses: actions/checkout@v6
       - run: python3 benchmarks/mutation-dart/test_report.py
+      - id: plan
+        working-directory: benchmarks/mutation-dart
+        env:
+          PROJECT: ${{ inputs.project || 'all' }}
+        run: |
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, os
+          from run import PROJECTS
+          project = os.environ["PROJECT"]
+          cases = list(PROJECTS) if project == "all" else [project]
+          assert all(case in PROJECTS for case in cases)
+          print("projects=" + json.dumps(cases))
+          PYTHON
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -31,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [bloc, flutter_bloc, shelf]
+        project: ${{ fromJSON(needs.build.outputs.projects) }}
     env:
       PROJECT: ${{ matrix.project }}
     steps:
