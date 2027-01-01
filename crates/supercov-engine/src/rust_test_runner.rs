@@ -6033,6 +6033,7 @@ harness = false
             assert_eq!(&references[1..], [4, 2, 1, 4, 3, 2, -1]);
             assert!(number_hits(names, vec![], &mut []).is_empty());
         }
+        assert!(number_hits(0, vec![], &mut []).is_empty());
     }
 
     /// A record naming a probe the manifest does not have, or a decision
