@@ -4411,8 +4411,6 @@ enum Options {
 
 struct Obligation {
     id: String,
-    /// Its id's number: obligations of one id are skipped together.
-    key: usize,
     metric: ObligationMetric,
     options: Options,
 }
@@ -4519,14 +4517,10 @@ fn build_obligations(view: &CoverageView, candidates: &[&str]) -> ObligationMode
             .or_insert_with(|| std::rc::Rc::new(set))
             .clone()
     };
-    let mut keys = HashMap::<String, usize>::new();
     let mut obligations = Vec::new();
     let mut push = |id: String, metric: ObligationMetric, options: Options| {
-        let next = keys.len();
-        let key = *keys.entry(id.clone()).or_insert(next);
         obligations.push(Obligation {
             id,
-            key,
             metric,
             options,
         });
@@ -4694,7 +4688,7 @@ impl Search<'_> {
         &mut self,
         start: usize,
         selected: TestSet,
-        skipped: BTreeSet<usize>,
+        mut skipped: Vec<usize>,
         skipped_by_metric: BTreeMap<ObligationMetric, usize>,
     ) -> Result<(), QueryError> {
         self.explored_states += 1;
@@ -4712,28 +4706,24 @@ impl Search<'_> {
         if selected_len >= self.best_len {
             return Ok(());
         }
-        let state = (
-            selected.0.clone(),
-            skipped.iter().copied().collect::<Vec<_>>(),
-        );
+        let state = (selected.0.clone(), skipped.clone());
         if !self.seen.insert(state) {
             return Ok(());
         }
-        // Every earlier obligation is covered or skipped. Neither set
-        // shrinks down a path. A skipped id can also occur later in the list.
-        let Some((offset, obligation)) = self.obligations[start..]
+        // Every earlier obligation is covered or skipped. Record skips by
+        // position in this fixed order: two distinct branch arms can have
+        // the same sort key, and each counts separately toward the target.
+        let Some(offset) = self.obligations[start..]
             .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, obligation)| {
-                !skipped.contains(&obligation.key) && !obligation_satisfied(obligation, &selected)
-            })
+            .position(|obligation| !obligation_satisfied(obligation, &selected))
         else {
             self.best = selected;
             self.best_len = selected_len;
             return Ok(());
         };
-        let resume = start + offset + 1;
+        let position = start + offset;
+        let obligation = self.obligations[position];
+        let resume = position + 1;
         for addition in additions(obligation, &selected) {
             if selected_len + addition.len() >= self.best_len {
                 continue;
@@ -4753,11 +4743,10 @@ impl Search<'_> {
                 .copied()
                 .unwrap_or(0)
         {
-            let mut next_skipped = skipped;
-            next_skipped.insert(obligation.key);
+            skipped.push(position);
             let mut next_counts = skipped_by_metric;
             next_counts.insert(obligation.metric, skipped_count + 1);
-            self.visit(resume, selected, next_skipped, next_counts)?;
+            self.visit(resume, selected, skipped, next_counts)?;
         }
         Ok(())
     }
@@ -4881,7 +4870,7 @@ pub fn minimum_test_set(
     search.visit(
         0,
         TestSet::empty(numbered.len()),
-        BTreeSet::new(),
+        Vec::new(),
         BTreeMap::new(),
     )?;
     let best = search
@@ -5383,6 +5372,30 @@ mod tests {
             minimum_test_set(&report.view, Some(f64::NAN), MinimizeMetric::Mcdc, 5_000),
             Err(QueryError::InvalidTarget(_))
         ));
+    }
+
+    #[test]
+    fn skipping_one_arm_keeps_another_with_the_same_sort_key() {
+        let mut request = two_runner_request();
+        request.manifest.decisions.clear();
+        for result in &mut request.raw_results {
+            result.runtime[0].decisions.clear();
+        }
+        let mut missed = request.manifest.branches[0].clone();
+        // Both keys read "branch:ready:other:arm-taken", but only the
+        // second arm is unreachable. The first is covered by test "arm".
+        request.manifest.branches[0].id = "ready:other".into();
+        missed.line = 6;
+        missed.alternatives[0].id = "other:arm-taken".into();
+        request.manifest.branches.push(missed);
+        let view = analyze_coverage_results(&request).unwrap().view;
+        assert_eq!(view.summary.branches.total, 2);
+        assert_eq!(view.summary.branches.percentage, 50.0);
+        for target in [None, Some(50.0)] {
+            let kept = minimum_test_set(&view, target, MinimizeMetric::Branches, 10).unwrap();
+            assert_eq!(kept.summary.branches, view.summary.branches);
+            assert_eq!(kept.selected, ["arm"]);
+        }
     }
 
     #[test]
