@@ -3498,6 +3498,33 @@ fn page_that_fits(output: &IndexedQueryOutput) -> Option<usize> {
     }
 }
 
+/// A smaller test page is a prefix of this one at the same offset. Keep
+/// the original filters and totals without reading the whole index again.
+fn shorten_test_page(output: &mut IndexedQueryOutput, limit: usize) -> bool {
+    use supercov_engine::coverage_query::CoverageTestData;
+    let supercov_engine::indexed_query::IndexedQueryData::Test(data) = &mut output.data else {
+        return false;
+    };
+    match data.as_mut() {
+        CoverageTestData::Matches(list) => list.tests.truncate(limit),
+        CoverageTestData::Detail(detail) => {
+            // With a single match the limit applies to each of the test's
+            // observations independently, including both lists of hits.
+            for test in &mut detail.tests {
+                test.lines.truncate(limit);
+                test.hits.truncate(limit);
+                test.hit_details.truncate(limit);
+                test.decisions.truncate(limit);
+                test.phases.truncate(limit);
+            }
+        }
+    }
+    // A cut is strictly shorter than the page already returned.
+    let page = output.pagination.as_mut().expect(PAGED);
+    *page = agent_json::pagination(page.offset, limit, limit, page.total);
+    true
+}
+
 /// A page is cut to fit only where it is paginated.
 const PAGED: &str = "a page cut to fit is paginated";
 
@@ -4165,6 +4192,9 @@ fn public_query_command(command: &str, mut arguments: Vec<String>) -> ExitCode {
                     // What fits is fewer than the page returned, which is at
                     // most its limit; the limit falls each time, so this ends.
                     request.limit = fits.min(request.limit - 1);
+                    if shorten_test_page(page, request.limit) {
+                        continue;
+                    }
                     match execute_coverage_query(&root, request, newer_run_id.as_deref()) {
                         Ok((smaller, _)) => {
                             *page = smaller;

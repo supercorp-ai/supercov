@@ -6568,6 +6568,49 @@ fn a_page_too_large_for_one_reply_says_where_the_rest_starts() {
     assert!(small["data"]["pageCut"].is_null(), "{small}");
 }
 
+/// Both kinds of test page have to match a fresh query at each smaller
+/// limit. A single test pages its observations rather than the test list.
+#[test]
+fn a_large_test_page_keeps_its_offset_and_totals() {
+    let project = Project::empty("test-page-cut");
+    project.write("package.json", r#"{ "private": true, "type": "module" }"#);
+    let mut source = String::from("export function wide(n) {\n");
+    for i in 0..500 {
+        source.push_str(&format!("  n += n > {i} ? 1 : 2;\n"));
+    }
+    source.push_str("  return n;\n}\n");
+    project.write("src/wide.js", &source);
+    project.write(
+        "test/wide.test.js",
+        r#"import test from 'node:test';
+import { wide } from '../src/wide.js';
+test('observations', () => { wide(1); });
+for (let i = 0; i < 80; i++) test('listed ' + i + '雪'.repeat(240), () => {});
+"#,
+    );
+    project.git(&["init", "-q"]);
+    project.measure(&[]);
+
+    for selector in ["listed", "observations"] {
+        let ask = |limit: &str| {
+            project.supercov(&[
+                "runs", "latest", "test", selector, "--offset", "3", "--limit", limit, "--json",
+            ])
+        };
+        let large = ask("0");
+        let reply = large.json();
+        let page = &reply["pagination"];
+        assert_eq!(page["offset"], 3);
+        assert_eq!(page["hasMore"], true);
+        let returned = page["returned"].as_u64().unwrap();
+        assert_eq!(page["nextOffset"], 3 + returned);
+        assert!(large.stderr().contains("this page holds"));
+        let exact = ask(&returned.to_string());
+        exact.succeeds();
+        assert_eq!(large.stdout(), exact.stdout());
+    }
+}
+
 /// A page cut to fit carries a note of the cut, and the note is part of
 /// the reply: fitted without it, a page that had just fit went over by the
 /// note and was refused. These lines, sixty long ones then short ones, give
