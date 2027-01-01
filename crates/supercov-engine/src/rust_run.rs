@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     integrity::{
-        ExplicitIntegrityInputs, FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity,
-        explicit_run_integrity,
+        ExplicitIntegrityInputs, FrontendIntegrityInputs, GitBeside, capture_run_inputs,
+        create_explicit_run_integrity,
     },
     lifecycle::{
         ProjectLock, finalize_published_run, recover_abandoned_runs, remove_stored_tree_deferred,
@@ -418,10 +418,8 @@ fn run_direct_rust_timed(
                 &mut inputs.execution_configuration,
                 source_roots.as_deref(),
             );
-            let sources = crate::source_capture::capture(&root, "rust", inputs.assertion_paths())?;
-            let integrity =
-                explicit_run_integrity(&root, &inputs, &FrontendIntegrityInputs::embedded_rust())
-                    .map_err(|error| error.to_string())?;
+            let (sources, integrity) =
+                capture_run_inputs(&root, &inputs, &FrontendIntegrityInputs::embedded_rust())?;
             recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
             let workspace = cached_workspace_path(&root, &lock);
             if let Some(planted) = crate::workspace::planted_cargo_configuration(&root, &workspace)
