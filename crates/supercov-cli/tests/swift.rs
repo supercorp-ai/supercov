@@ -88,16 +88,35 @@ fn a_swift_program_s_run_counts_as_a_whole() {
             "import Foundation\nimport Shop\n\ntry \"\\(double(4))\".write(toFile: \"report.txt\", atomically: true, encoding: .utf8)\n",
         )],
     );
-    let ran = project.supercov(&CHECKS);
+    let ran = project.supercov_with(&CHECKS, &[("SUPERCOV_PHASE_TIMING", "1")]);
     contains_all(
         &ran.stderr(),
         &[
             "[supercov] detected Swift; instrumenting 2 source file(s)",
             "[supercov] building the copy with probes",
+            "[supercov] Swift build timings setup=",
+            "early-observer=false",
             "[supercov] synced 1 file(s) the command created or changed back to the project: report.txt",
             "[supercov] Swift coverage: 0 test(s) across 2 source file(s)",
         ],
     );
+    let diagnostics = ran.stderr();
+    let line = diagnostics
+        .lines()
+        .find(|line| line.starts_with("[supercov] Swift build timings "))
+        .unwrap();
+    let ms = |key: &str| {
+        let (_, number) = line.split_once(key).unwrap();
+        number.split_once("ms").unwrap().0.parse::<f64>().unwrap()
+    };
+    // The total includes parallel work only once. Each printed duration
+    // rounds independently to a tenth of a millisecond.
+    let sum =
+        ms("setup=") + ms("parallel=") + ms("rewrite=") + ms("furnish=") + ms("package-build=");
+    assert!((sum - ms("total=")).abs() < 0.31, "{line}");
+    assert_eq!(ms(" observer="), 0.0);
+    let wait = (ms("rewriter-ready=") - ms("discovery=")).max(0.0);
+    assert!((wait - ms("wait-for-rewriter=")).abs() < 0.16, "{line}");
     ran.succeeds();
     assert_eq!(project.read("report.txt"), "8");
     assert_eq!(
@@ -113,9 +132,11 @@ fn a_swift_program_s_run_counts_as_a_whole() {
     let asked = project.supercov(&asked).exits(0);
     assert!(asked.contains(": 0 executed statements"), "{asked}");
     // The report is a file of the package too, the next time.
-    project.supercov(&CHECKS).succeeds();
-    let again = project.supercov(&CHECKS);
+    let quiet = [("SUPERCOV_PHASE_TIMING", "0")];
+    project.supercov_with(&CHECKS, &quiet).succeeds();
+    let again = project.supercov_with(&CHECKS, &quiet);
     assert!(!again.stderr().contains("building the copy"));
+    assert!(!again.stderr().contains("Swift build timings"));
     again.succeeds();
 }
 

@@ -1,0 +1,1 @@
+- Rust coverage uses less CPU to match repeated hits and decision outcomes to the assertions that witnessed them.

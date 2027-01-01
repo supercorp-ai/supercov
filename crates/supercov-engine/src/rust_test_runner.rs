@@ -256,7 +256,7 @@ fn rust_archive_result(
         provenance: raw.provenance.clone(),
         role: raw.role.clone(),
         attribution: raw.attribution.clone(),
-        phases: raw.phases.clone(),
+        phases: &raw.phases,
         browser: raw.browser.clone(),
         server: raw.server.clone(),
         span: raw.span,
@@ -1958,6 +1958,35 @@ fn expand_events(snapshot: &mut RuntimeSnapshot, phases: &[CoveragePhase], event
     ));
 }
 
+/// Give each observation its index in the test's sorted set of hits.
+/// Outcome hits share slot zero, which no event reads.
+fn number_hits(names: usize, mut hits: Vec<(u32, i64)>, references: &mut [i64]) -> Vec<u32> {
+    // For a small test in a large project sorting can touch less memory
+    // than scanning a bit for every possible hit.
+    if hits.len() < names.div_ceil(64) {
+        hits.sort_unstable_by_key(|hit| hit.0);
+        let mut distinct = Vec::with_capacity(hits.len());
+        for (place, sequence) in hits {
+            if distinct.last() != Some(&place) {
+                distinct.push(place);
+            }
+            references[sequence as usize] = (distinct.len() - 1) as i64;
+        }
+        return distinct;
+    }
+    let mut seen = crate::hits::Marks::new(names);
+    for &(place, _) in &hits {
+        seen.mark(place);
+    }
+    {
+        let rank = seen.ranks();
+        for (place, sequence) in hits {
+            references[sequence as usize] = rank(place) as i64;
+        }
+    }
+    seen.ordered()
+}
+
 fn dense_regions<'r>(
     index: &EvidenceIndex<'_>,
     regions: impl IntoIterator<Item = Vec<crate::rust_runtime::RustProbeEntry<'r>>>,
@@ -1984,6 +2013,8 @@ fn dense_regions<'r>(
     // and a sequence number preserves exactly that.
     let mut references = vec![0_i64];
     for observations in regions {
+        references.reserve(observations.len());
+        hits.reserve(observations.len());
         for entry in observations {
             let sequence = references.len() as i64;
             references.push(0);
@@ -2034,7 +2065,7 @@ fn dense_regions<'r>(
                     let Some(point) = asserting.get(id) else {
                         return Err(RustTestRunnerError::UnknownProbe(id.into()));
                     };
-                    let witnessed = pending.remove(&thread).unwrap_or_default();
+                    let witnessed = pending.entry(thread).or_default();
                     let phase_id = format!("{attempt}:assertion:{sequence}");
                     phases.push(CoveragePhase {
                         id: phase_id,
@@ -2052,23 +2083,14 @@ fn dense_regions<'r>(
                         status: Some("passed".into()),
                         error: None,
                     });
-                    rows.extend(witnessed.into_iter().map(|r| (phases.len() - 1, r)));
+                    rows.extend(witnessed.drain(..).map(|r| (phases.len() - 1, r)));
                 }
             }
         }
     }
-    // Number hits and vectors as we produce the snapshot in lexical
-    // order. Every occurrence has a position, including repeated hits in
-    // different regions. Slot zero is unused by real sequence numbers.
-    hits.sort_unstable();
-    let mut distinct = Vec::with_capacity(hits.len());
-    for (place, sequence) in hits {
-        if distinct.last() != Some(&place) {
-            distinct.push(place);
-        }
-        references[sequence as usize] = (distinct.len() - 1) as i64;
-    }
-    vectors.sort_unstable();
+    let distinct = number_hits(names.len(), hits, &mut references);
+    // Equal vectors share a reference regardless of their observation order.
+    vectors.sort_unstable_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
     let mut decision_snapshots = Vec::<DecisionSnapshot>::new();
     let mut count = 0_i64;
     for (id, values, outcome, sequence) in vectors {
@@ -5989,6 +6011,29 @@ harness = false
                 .collect::<Vec<_>>(),
             [("hit", "a:missed"), ("decision", "b:missed")]
         );
+    }
+
+    #[test]
+    fn sparse_and_dense_hits_keep_each_observations_reference() {
+        let hits = vec![
+            (192, 1),
+            (64, 2),
+            (63, 3),
+            (0, 0),
+            (192, 4),
+            (65, 5),
+            (64, 6),
+        ];
+        for names in [193, 64 * hits.len(), 64 * hits.len() + 1] {
+            let mut references = [-1; 8];
+            assert_eq!(
+                number_hits(names, hits.clone(), &mut references),
+                [0, 63, 64, 65, 192]
+            );
+            assert_eq!(&references[1..], [4, 2, 1, 4, 3, 2, -1]);
+            assert!(number_hits(names, vec![], &mut []).is_empty());
+        }
+        assert!(number_hits(0, vec![], &mut []).is_empty());
     }
 
     /// A record naming a probe the manifest does not have, or a decision

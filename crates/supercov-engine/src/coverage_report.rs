@@ -1062,11 +1062,13 @@ impl CheckedTestResult {
     test,
     schemars(
         rename = "RawTestResult",
-        bound = "S: schemars::JsonSchema, B: schemars::JsonSchema, V: Default + Serialize"
+        bound = "S: schemars::JsonSchema, B: schemars::JsonSchema, V: Default + Serialize, P: schemars::JsonSchema"
     )
 )]
-#[serde(bound(deserialize = "S: Deserialize<'de>, B: Deserialize<'de>, V: ServerWork"))]
-pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>> {
+#[serde(bound(
+    deserialize = "S: Deserialize<'de>, B: Deserialize<'de>, V: ServerWork, P: From<Vec<CoveragePhase>>"
+))]
+pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>, P = Vec<CoveragePhase>> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1099,7 +1101,8 @@ pub struct TestResultRecord<S, B = RuntimeSnapshot, V = Vec<ServerRecord>> {
     /// hit set, and reporting the second as the first is a wrong number
     /// wearing the shape of a right one.
     pub attribution: String,
-    pub phases: Vec<CoveragePhase>,
+    /// An archive writer can borrow the original phases while packing the snapshots.
+    pub phases: P,
     pub runtime: Vec<S>,
     pub browser: Vec<B>,
     #[cfg_attr(test, schemars(schema_with = "inline_server_schema"))]
@@ -1173,7 +1176,9 @@ struct OwnScope {
     attempt_id: String,
 }
 
-impl<S, B, V: ServerWork> TryFrom<TestResultWire<S, B>> for TestResultRecord<S, B, V> {
+impl<S, B, V: ServerWork, P: From<Vec<CoveragePhase>>> TryFrom<TestResultWire<S, B>>
+    for TestResultRecord<S, B, V, P>
+{
     type Error = &'static str;
 
     fn try_from(record: TestResultWire<S, B>) -> Result<Self, Self::Error> {
@@ -1218,7 +1223,7 @@ impl<S, B, V: ServerWork> TryFrom<TestResultWire<S, B>> for TestResultRecord<S, 
             provenance: record.provenance,
             role: record.role,
             attribution: record.attribution,
-            phases: record.phases,
+            phases: record.phases.into(),
             runtime: record.runtime,
             browser: record.browser,
             server,

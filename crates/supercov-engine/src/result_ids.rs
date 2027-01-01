@@ -33,8 +33,7 @@ use serde_json::ser::{CharEscape, Formatter};
 use crate::{
     coverage_analysis::McdcVector,
     coverage_report::{
-        CoverageManifest, DecisionSnapshot, RawTestResult, RuntimeSnapshot, ServerRecord,
-        TestResultRecord,
+        CoverageManifest, DecisionSnapshot, RawTestResult, RuntimeSnapshot, TestResultRecord,
     },
     hits::Hits,
     interned::FastMap,
@@ -89,10 +88,18 @@ pub(crate) fn repeated<'a>(
     (!ids.is_empty() && named + compact_events >= ids.len() * REPEATS).then_some(ids)
 }
 
+/// Most strings in a result are short JSON keys. Reject impossible id
+/// lengths before looking them up. Lengths 64 apart share a bit and
+/// still need the same exact lookup.
+fn length_bit(text: &str) -> u64 {
+    1_u64.wrapping_shl(text.len() as u32)
+}
+
 /// Writes records with a reference for each id of the table.
 pub(crate) struct Packer<'a> {
     places: FastMap<&'a str, i64>,
     listed: Option<Listed<'a>>,
+    lengths: u64,
 }
 
 /// The list the results' hits are places in.
@@ -122,7 +129,12 @@ impl<'a> Packer<'a> {
                     .map(|name| places.get(name.as_str()).copied())
                     .collect(),
             });
-        Self { places, listed }
+        let lengths = places.keys().fold(0, |mask, id| mask | length_bit(id));
+        Self {
+            places,
+            listed,
+            lengths,
+        }
     }
 
     pub(crate) fn pack_result(&self, result: &RawTestResult) -> Vec<u8> {
@@ -140,6 +152,7 @@ impl<'a> Packer<'a> {
     fn pack_into(&self, bytes: &mut Vec<u8>, record: &impl Serialize, previous: &Cell<i64>) {
         let formatter = References {
             places: &self.places,
+            lengths: self.lengths,
             previous,
             at_start: false,
             held: None,
@@ -253,7 +266,7 @@ fn packed<'a>(
     result: &'a RawTestResult,
     packer: &'a Packer<'a>,
     previous: &'a Cell<i64>,
-) -> TestResultRecord<PackedSnapshot<'a>, PackedSnapshot<'a>, &'a [ServerRecord]> {
+) -> impl Serialize {
     let snapshots = |snapshots: &'a [RuntimeSnapshot]| {
         let packed = |snapshot| PackedSnapshot {
             snapshot,
@@ -275,7 +288,7 @@ fn packed<'a>(
         provenance: result.provenance.clone(),
         role: result.role.clone(),
         attribution: result.attribution.clone(),
-        phases: result.phases.clone(),
+        phases: &result.phases,
         runtime: snapshots(&result.runtime),
         browser: snapshots(&result.browser),
         server: &result.server,
@@ -405,6 +418,7 @@ fn numbered(vector: &McdcVector) -> Option<u64> {
 struct References<'p, 'a> {
     places: &'p FastMap<&'a str, i64>,
     previous: &'p Cell<i64>,
+    lengths: u64,
     at_start: bool,
     /// An id that began the string, and is all of it unless more follows.
     held: Option<(&'a str, i64)>,
@@ -433,7 +447,9 @@ impl Formatter for References<'_, '_> {
     ) -> io::Result<()> {
         if self.at_start {
             self.at_start = false;
-            if let Some((id, place)) = self.places.get_key_value(fragment) {
+            if self.lengths & length_bit(fragment) != 0
+                && let Some((id, place)) = self.places.get_key_value(fragment)
+            {
                 self.held = Some((id, *place));
                 return Ok(());
             }
@@ -671,6 +687,26 @@ mod tests {
         assert_eq!(unpacked(&ids, plain).unwrap().as_bytes(), plain);
     }
 
+    #[test]
+    fn lengths_that_share_a_bit_still_require_the_exact_id() {
+        let long = "x".repeat(65);
+        let other = "y".repeat(129);
+        let ids = ["a", long.as_str()];
+        let strings = ["a", long.as_str(), "b", other.as_str(), "a"];
+        let packed = Packer::new(&ids, &[]).pack(&strings, &Cell::new(0));
+        assert_eq!(
+            packed
+                .windows(2)
+                .filter(|pair| *pair == [b'"', REFERENCE])
+                .count(),
+            3
+        );
+        assert_eq!(
+            unpacked(&ids, &packed).unwrap(),
+            serde_json::to_string(&strings).unwrap()
+        );
+    }
+
     /// Hits known by place are written as the same hits by name are: those of
     /// the shared list, of another list, and of one that has names the table has
     /// not, or that are written with an escape; and everything else of a result beside them.
@@ -847,6 +883,7 @@ mod tests {
             let mut writer = Full { room };
             let formatter = References {
                 places: &packer.places,
+                lengths: packer.lengths,
                 previous: &Cell::new(0),
                 at_start: false,
                 held: None,

@@ -1,0 +1,1 @@
+- Saving a packed coverage report takes less CPU by sharing test phases and skipping lookups for strings that cannot be coverage IDs.

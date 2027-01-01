@@ -1,0 +1,1 @@
+- Rust coverage checks for generated WebAssembly files while listing each directory. It skips Git objects and build outputs when applying ignore rules.

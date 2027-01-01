@@ -634,8 +634,8 @@ struct SlotLayout {
     /// the only store its entry, `entered` or outcome gets.
     #[serde(default)]
     implied: Vec<(usize, Vec<usize>)>,
-    /// By byte, one more than the place in `implied` of what it stands for:
-    /// a suite has a lookup for each byte that each of its tests set.
+    /// By obligation byte, one more than its place in `implied`.
+    /// Decision bytes never imply others. Only `SlotIds` indexes them.
     #[serde(skip)]
     implied_at: Vec<u32>,
 }
@@ -751,12 +751,12 @@ impl SlotLayout {
                 )));
             }
         }
-        layout.implied_at = vec![0; layout.bytes];
+        layout.implied_at = vec![0; id_end];
         for ((head, _), at) in layout.implied.iter().zip(1..) {
             layout.implied_at[*head] = at;
         }
         let mut implied = layout.implied.iter().flat_map(|(_, implied)| implied);
-        if implied.any(|byte| layout.implied_at[*byte] != 0) {
+        if implied.any(|byte| *byte < id_end && layout.implied_at[*byte] != 0) {
             return Err(invalid("an implied byte implies others".into()));
         }
         Ok(layout)
@@ -856,7 +856,7 @@ impl SlotLayout {
     /// What one set byte stands for, with what the layout says it implies.
     fn decode(&self, index: usize, into: &mut Vec<u32>) {
         into.push((index - self.header) as u32);
-        if let Some(at) = self.implied_at[index].checked_sub(1) {
+        if let Some(at) = self.implied_at.get(index).and_then(|at| at.checked_sub(1)) {
             let (_, implied) = &self.implied[at as usize];
             into.extend(implied.iter().map(|byte| (byte - self.header) as u32));
         }
@@ -1560,6 +1560,8 @@ struct SlotIds<'a> {
     known: Vec<bool>,
     /// The obligation of each position before the regions, in `ids`.
     obligations: Vec<u32>,
+    /// For positions after the obligations, the decision owning each byte.
+    decision_at: Vec<u32>,
     decisions: Vec<SlotDecisionIds<'a>>,
 }
 
@@ -1606,7 +1608,19 @@ impl<'a> SlotIds<'a> {
             .map(|decision| decision.id.as_str())
             .collect::<Vec<_>>();
         decision_ids.sort_unstable();
+        let order = decision_ids
+            .into_iter()
+            .enumerate()
+            .map(|(rank, id)| (id, rank))
+            .collect::<crate::interned::FastMap<_, _>>();
+        let mut decision_at = Vec::with_capacity(
+            layout.map_or(0, |layout| layout.bytes - header - obligations.len()),
+        );
+        for (index, decision) in decisions.iter().enumerate() {
+            decision_at.extend(std::iter::repeat_n(index as u32, decision.region_bytes()));
+        }
         Self {
+            decision_at,
             known: ids.iter().map(|id| known(id)).collect(),
             obligations: obligations.iter().map(|id| ranks[id.as_str()]).collect(),
             decisions: decisions
@@ -1614,7 +1628,7 @@ impl<'a> SlotIds<'a> {
                 .map(|decision| SlotDecisionIds {
                     start: decision.start - header,
                     decision,
-                    order: decision_ids.partition_point(|id| *id < decision.id.as_str()),
+                    order: order[decision.id.as_str()],
                     outcome_true: ranks[decision.outcome_true.as_str()],
                     outcome_false: ranks[decision.outcome_false.as_str()],
                     logical: decision
@@ -1636,20 +1650,29 @@ impl<'a> SlotIds<'a> {
     /// The ids `positions` name or imply, and the decision vectors among
     /// them, each once and in order.
     fn read(&self, positions: &[u32]) -> (Vec<u32>, Vec<ObservedVector<'a>>) {
-        let mut reached = Marks::new(positions.iter().max().map_or(0, |last| last + 1) as usize);
-        positions
-            .iter()
-            .for_each(|position| reached.mark(*position));
-        let mut hits = Marks::new(self.ids.len());
-        let mut vectors = Vec::new();
-        for position in reached.ordered() {
-            let position = position as usize;
-            if let Some(rank) = self.obligations.get(position) {
+        let start = self.obligations.len();
+        let end = positions.iter().max().map_or(0, |last| *last as usize + 1);
+        let mut reached = Marks::new(end.saturating_sub(start));
+        let mut hits = Marks::new(if positions.is_empty() {
+            0
+        } else {
+            self.ids.len()
+        });
+        // Mark obligations directly. Only the decision bytes still need
+        // deduplicating before their vectors are decoded.
+        for &position in positions {
+            if let Some(rank) = self.obligations.get(position as usize) {
                 hits.mark(*rank);
-                continue;
+            } else {
+                reached.mark(position - start as u32);
             }
-            let ids =
-                &self.decisions[self.decisions.partition_point(|ids| ids.start <= position) - 1];
+        }
+        let offsets = reached.ordered();
+        let mut vectors = Vec::with_capacity(offsets.len());
+        for offset in offsets {
+            let position = start + offset as usize;
+            let at = self.decision_at[offset as usize];
+            let ids = &self.decisions[at as usize];
             let (values, outcome) = ids.decision.vector(position - ids.start);
             // What the runtime's harvest adds for a vector: the outcome hit,
             // and each logical operator's alternative the vector decided.
@@ -2798,7 +2821,19 @@ pub(crate) mod tests {
                 Err(error) => error.to_string(),
             }
         };
+        assert!(matches!(
+            SlotLayout::read(&path),
+            Err(PythonEvidenceError::Io(_))
+        ));
         assert_eq!(read(&|_| {}), "accepted");
+        assert_eq!(
+            read(&|layout| {
+                layout["decisions"] = json!([]);
+                layout["implied"] = json!([[16, [17]]]);
+                layout["bytes"] = json!(18);
+            }),
+            "accepted"
+        );
         type Edit = Box<dyn Fn(&mut Value)>;
         let cases: Vec<(&str, Edit)> = vec![
             (
@@ -3265,6 +3300,78 @@ pub(crate) mod tests {
                 }
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_logical_operator_bypassed_by_an_outer_condition_has_no_hit() {
+        let directory = temporary("py-nested-logical");
+        let path = directory.join("layout.json");
+        // a or (b and c). If a is true, the inner operator never runs.
+        // If a and b are false, it short-circuits before c.
+        let mut layout = slot_layout();
+        layout["decisions"][0]["width"] = json!(3);
+        layout["decisions"][0]["logical"] = json!([
+            {"evaluated": "or:evaluated", "shortCircuit": "or:short", "previousLeaves": [0], "operandLeaves": [1, 2]},
+            {"evaluated": "and:evaluated", "shortCircuit": "and:short", "previousLeaves": [1], "operandLeaves": [2]}
+        ]);
+        layout["bytes"] = json!(18 + 2 * 27);
+        fs::write(&path, serde_json::to_vec(&layout).unwrap()).unwrap();
+        let layout = SlotLayout::read(&path).unwrap();
+        let slots = SlotIds::new(Some(&layout), |_| true);
+        let hits = |offset: u32| {
+            slots
+                .read(&[2 + offset])
+                .0
+                .into_iter()
+                .map(|rank| slots.ids[rank as usize].as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits(5), ["d:true", "or:short"]);
+        assert_eq!(hits(8), ["and:short", "d:false", "or:evaluated"]);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn repeated_hits_across_adjacent_decision_regions_are_counted_once() {
+        let directory = temporary("py-adjacent-regions");
+        let path = directory.join("layout.json");
+        let mut layout = slot_layout();
+        layout["decisions"].as_array_mut().unwrap().push(json!({
+            "start": 36, "width": 1, "id": "a",
+            "outcomeTrue": "a:true", "outcomeFalse": "a:false", "logical": []
+        }));
+        layout["bytes"] = json!(38);
+        // The last obligation implies the first, and a vector from each region.
+        layout["implied"] = json!([[17, [16, 33, 36]]]);
+        fs::write(&path, serde_json::to_vec(&layout).unwrap()).unwrap();
+        let layout = SlotLayout::read(&path).unwrap();
+        let mut positions = Vec::new();
+        for index in [37, 17, 36, 16, 33, 17] {
+            layout.decode(index, &mut positions);
+        }
+        let slots = SlotIds::new(Some(&layout), |_| true);
+        let (hits, vectors) = slots.read(&positions);
+        let names = |ranks: Vec<u32>| {
+            ranks
+                .into_iter()
+                .map(|rank| slots.ids[rank as usize].as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(hits),
+            ["a:false", "a:true", "d:true", "or:evaluated", "s1", "s2"]
+        );
+        assert_eq!(
+            vectors,
+            [
+                ("a", vec![Some(false)], false),
+                ("a", vec![Some(true)], true),
+                ("d", vec![Some(false), Some(true)], true),
+            ]
+        );
+        assert_eq!(names(slots.read(&[0, 0]).0), ["s1"]);
+        assert_eq!(slots.read(&[]), (vec![], vec![]));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

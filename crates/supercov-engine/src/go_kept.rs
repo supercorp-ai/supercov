@@ -170,12 +170,17 @@ fn kind() -> String {
 
 impl Kept {
     fn read(project: &Path) -> Option<Self> {
-        let data = read(project, KEPT)?;
+        let mut data = read(project, KEPT)?;
         let mut start = 0;
         let mut lines = Vec::new();
-        for line in data.split_inclusive(|byte| *byte == b'\n') {
-            lines.push(start..start + line.len());
-            start += line.len();
+        for at in memchr::memchr_iter(b'\n', &data) {
+            lines.push(start..at + 1);
+            start = at + 1;
+        }
+        if start < data.len() {
+            // A later edit can copy this record before another one.
+            data.push(b'\n');
+            lines.push(start..data.len());
         }
         let (header, lines) = lines.split_first()?;
         let header: Header = serde_json::from_slice(&data[header.clone()]).ok()?;
@@ -366,21 +371,33 @@ fn place(
         }),
         None => end,
     };
-    let numbered = placed.iter().zip(sources).collect::<Vec<_>>();
-    let numbered = crate::threads::parallel_map_up_to(
-        &numbered,
-        numbered.len(),
-        |((draft, start, room), source)| match draft {
-            Draft::New(tree, _) => Some(Instrumented {
+    // Only files needing a new place have to be numbered. On a repeat,
+    // and usually after an edit, there are no workers to start here.
+    let new = placed
+        .iter()
+        .zip(sources)
+        .filter_map(|((draft, start, room), source)| match draft {
+            Draft::New(tree, _) => Some((tree, *start, *room, source)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut numbered =
+        crate::threads::parallel_map_up_to(&new, new.len(), |(tree, start, room, source)| {
+            Instrumented {
                 room: *room,
                 ..Instrumented::at(source, tree, *start, facts)
-            }),
-            _ => None,
-        },
-    );
+            }
+        })
+        .into_iter();
     let (data, mut last) = kept.map_or_else(Default::default, |kept| (kept.data, kept.files));
+    // Avoid copying the whole cache just to discard it. Even if every
+    // remaining file is unchanged, a removed file still needs a rewrite.
+    let all_reused = last.len() == sources.len()
+        && placed
+            .iter()
+            .all(|(draft, ..)| matches!(draft, Draft::Same));
     let mut changed = false;
-    let mut lines = read_again.then(|| {
+    let mut lines = (read_again && !all_reused).then(|| {
         let header = Header {
             kind: kind(),
             sizes,
@@ -391,18 +408,19 @@ fn place(
     });
     let files = placed
         .into_iter()
-        .zip(numbered)
         .zip(sources)
-        .map(|(((draft, ..), numbered), source)| {
+        .map(|((draft, ..), source)| {
             let kept = last.remove(source.file);
-            let instrumented = match (draft, numbered) {
-                (Draft::Unparsed(error), _) => {
+            let instrumented = match draft {
+                Draft::Unparsed(error) => {
                     changed |= kept.is_some();
                     return Err(error);
                 }
-                (Draft::InPlace(instrumented), _) => *instrumented,
-                (_, Some(instrumented)) => instrumented,
-                _ => {
+                Draft::InPlace(instrumented) => *instrumented,
+                Draft::New(..) => numbered
+                    .next()
+                    .expect("each new file was numbered in order"),
+                Draft::Same => {
                     let (line, instrumented) = kept.expect("a file as kept was kept");
                     lines.iter_mut().for_each(|lines| {
                         lines.extend_from_slice(&data[line.clone()]);
@@ -538,6 +556,38 @@ mod tests {
         assert_eq!(fixed.files[0].as_ref().unwrap().start, Sizes::default());
     }
 
+    #[test]
+    fn new_files_keep_their_order_among_reused_and_broken_files() {
+        let root = project("order");
+        let (one, two, three) = (text(1), text(2), text(3));
+        let first = run(Some(&root), &[("a.go", &one), ("b.go", &one)]);
+        let edits = [
+            ("new.go", one.as_str()),
+            ("b.go", &one),
+            ("bad.go", "func {"),
+            ("a.go", &two),
+            ("last.go", &three),
+        ];
+        let edited = run(Some(&root), &edits);
+        assert_eq!(edited.files[1], first.files[1]);
+        assert!(edited.files[2].is_err());
+        for (index, count) in [(0, 1), (3, 2), (4, 3)] {
+            let file = edited.files[index].as_ref().unwrap();
+            assert_eq!(file.decision_widths.len(), count);
+            assert_eq!(
+                file.from,
+                made_from(&Source {
+                    file: edits[index].0,
+                    text: edits[index].1,
+                    language: 22,
+                })
+            );
+        }
+        let repeated = run(Some(&root), &edits);
+        assert_eq!(repeated.files, edited.files);
+        assert!(repeated.keep.is_none());
+    }
+
     /// The Go a file is compiled as decides its probes, and another Supercov
     /// instruments differently.
     #[test]
@@ -555,6 +605,11 @@ mod tests {
         assert!(run(Some(&root), &[("a.go", &one)]).keep.is_some());
         let kept = Kept::read(&root).unwrap();
         let line = String::from_utf8(kept.data.clone()).unwrap();
+        keep(line.trim_end().as_bytes());
+        assert!(run(Some(&root), &[("a.go", &one)]).keep.is_none());
+        let more = [("a.go", one.as_str()), ("b.go", &one)];
+        assert!(run(Some(&root), &more).keep.is_some());
+        assert!(run(Some(&root), &more).keep.is_none());
         keep(line.replacen(&kind(), "another", 1).as_bytes());
         assert!(Kept::read(&root).is_none());
         for damaged in ["", "{", &format!("{line}{{\n")] {

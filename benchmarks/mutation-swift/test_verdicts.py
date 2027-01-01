@@ -1,7 +1,115 @@
 import unittest
 
-from verdicts import (Source, compare_round, repeated, shared_changes, snapshot, test_totals as count_tests,
-                      verify_coverage, verify_shared, verify_sources, verify_tests)
+from verdicts import (Source, checked_selection, compare_round, measured_run, repeated, shared_changes,
+                      snapshot, test_outcomes as outcomes, test_totals as count_tests, verify_coverage,
+                      verify_record, verify_shared, verify_sources, verify_tests)
+
+
+class SwiftStrongReport(unittest.TestCase):
+    log = """Test run with 2 tests passed.
+[coverage] evidence: /src/.supercov/runs/run_ab12/evidence.raw.gz
+[supercov] Swift coverage: 2 test(s) across 2 source file(s)
+Strong mutation for run_ab12 (1 of its 2 mutants, in a.swift): mutation score 100.0%
+  killed        1
+  timeout       0
+  survived      0
+  no coverage   0
+  equivalent    0
+  error         0
+  ran 1 mutant(s) in 10 ms"""
+
+    def setUp(self):
+        self.hit = dict(id="one", file="a.swift", strong=dict(status="killed", killedBy="test"))
+        self.other = dict(id="two", file="b.swift", strong=None)
+        self.record = dict(run="run_ab12", mutantSet="muter@17", mutants={"one": self.hit["strong"]})
+
+    def test_summary_belongs_to_the_measured_run(self):
+        self.assertEqual(measured_run(self.log), "run_ab12")
+        for bad in (self.log.replace("run_ab12", "run_b", 1), self.log.replace("2 tests", "1 test"), self.log * 2):
+            with self.assertRaises(ValueError):
+                measured_run(bad)
+
+    def test_file_and_shared_runs_include_every_requested_verdict_once(self):
+        both = [self.hit, self.other]
+        self.assertEqual(checked_selection(self.log, both, {"a.swift"}, None), [self.hit])
+        self.assertEqual(checked_selection(self.log, both, set(), {"one": "a.swift"}), [self.hit])
+        for rows in ([self.hit], both * 2, [self.hit, dict(self.other, strong=self.hit["strong"])],
+                     [dict(self.hit, strong=None), self.other]):
+            with self.assertRaises(ValueError):
+                checked_selection(self.log, rows, {"a.swift"}, None)
+        with self.assertRaisesRegex(ValueError, "requested"):
+            checked_selection(self.log, both, set(), {"two": "b.swift"})
+
+    def test_summary_counts_even_mutants_without_a_counterpart(self):
+        for bad in (self.log.replace("killed", "unknown"), self.log.replace("killed        1", "killed        0"),
+                    self.log + "\n  error    0"):
+            with self.assertRaisesRegex(ValueError, "totals"):
+                checked_selection(bad, [self.hit, self.other], {"a.swift"}, None)
+
+    def test_only_a_passing_test_can_be_named_for_a_kill(self):
+        verify_record("run_ab12", [self.hit], self.record, {"test": "passed"})
+        for tests in ({}, {"test": "skipped"}, {"test": "failed"}):
+            with self.assertRaisesRegex(ValueError, "killing test"):
+                verify_record("run_ab12", [self.hit], self.record, tests)
+        unnamed = dict(status="killed")
+        verify_record("run_ab12", [dict(self.hit, strong=unnamed)], dict(self.record, mutants={"one": unnamed}), {})
+
+    def test_setup_cannot_kill_a_mutant(self):
+        setup = ".::#<outside every test>"
+        strong = dict(status="killed", killedBy=setup)
+        with self.assertRaisesRegex(ValueError, "killing test"):
+            verify_record("run_ab12", [dict(self.hit, strong=strong)],
+                          dict(self.record, mutants={"one": strong}), {setup: "passed"})
+
+    def test_record_must_match_the_run_and_export(self):
+        for change in (dict(run="run_b"), dict(mutantSet="other"), dict(mutants={}),
+                       dict(anchors={"one": "different"}), dict(mutants={"one": {"status": "timeout"}})):
+            with self.assertRaises(ValueError):
+                verify_record("run_ab12", [self.hit], dict(self.record, **change), {"test": "passed"})
+
+    def test_test_list_can_be_split_by_size(self):
+        def page(offset):
+            row = dict(id=str(offset), outcome="passed")
+            return dict(data=dict(run="run_ab12", tests=[row]),
+                        pagination=dict(offset=offset, returned=1, total=2, nextOffset=1, hasMore=not offset))
+
+        self.assertEqual(outcomes("run_ab12", page, 2), {"0": "passed", "1": "passed"})
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            outcomes("run_ab12", page, 3)
+        with self.assertRaisesRegex(ValueError, "page"):
+            outcomes("run_ab12", lambda _: page(0), 2)
+        with self.assertRaisesRegex(ValueError, "run"):
+            outcomes("run_b", page, 2)
+        detail = page(0)
+        detail["data"]["paginationAppliesTo"] = "lines, hits/hitDetails, decisions, and phases independently within the test"
+        self.assertEqual(outcomes("run_ab12", lambda _: detail, 1), {"0": "passed"})
+
+    def test_only_real_tests_count_toward_the_swift_total(self):
+        setup = dict(id=".::#<outside every test>", outcome="passed")
+        hit = dict(id="case", outcome="passed")
+        skip = dict(id="other", outcome="skipped")
+
+        def page(*rows):
+            return lambda _: dict(data=dict(run="run_ab12", tests=rows),
+                                  pagination=dict(offset=0, returned=len(rows), total=len(rows), hasMore=False))
+
+        baseline = outcomes("run_ab12", page(setup, hit, skip), 2)
+        self.assertEqual(baseline, {"case": "passed", "other": "skipped"})
+        self.assertEqual(outcomes("run_ab12", page(skip, hit), 2, baseline), baseline)
+        for rows in [(hit, setup), (hit, skip, dict(hit, id="third")), (hit, dict(skip, id="")),
+                     (hit, dict(skip, outcome="failed")), (hit, dict(skip, outcome="unknown"))]:
+            with self.assertRaises(ValueError):
+                outcomes("run_ab12", page(*rows), 2)
+        for rows in [(hit, dict(skip, id="third")), (hit, dict(skip, outcome="passed"))]:
+            with self.assertRaisesRegex(ValueError, "warm"):
+                outcomes("run_ab12", page(*rows), 2, baseline)
+
+    def test_single_test_detail_checks_the_outcome_and_identity_too(self):
+        for row in [dict(id=".::#<outside every test>", outcome="passed"), dict(id="a", outcome="failed"),
+                    dict(id="b", outcome="passed")]:
+            detail = dict(data=dict(run="run_ab12", paginationAppliesTo="observations", tests=[row]))
+            with self.assertRaises(ValueError):
+                outcomes("run_ab12", lambda _: detail, 1, {"a": "passed"})
 
 
 class SwiftVerdicts(unittest.TestCase):

@@ -1616,14 +1616,19 @@ fn observed(
     let mut late = None;
     let mut exceeded = false;
     let status = loop {
-        match told.recv_timeout(LOOK) {
+        let mut poll = || child.try_wait().ok().flatten();
+        let finished = match told.recv_timeout(LOOK) {
             Ok(()) => break None,
-            // It closed what it writes to, and has yet to end.
-            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(LOOK),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            break Some(status);
+            // Output often ends with the test. Keep polling if the test
+            // closed its pipes early, without spinning on the closed channel.
+            Err(mpsc::RecvTimeoutError::Disconnected) => poll().or_else(|| {
+                std::thread::sleep(LOOK);
+                poll()
+            }),
+            Err(mpsc::RecvTimeoutError::Timeout) => poll(),
+        };
+        if finished.is_some() {
+            break finished;
         }
         if started.elapsed() > limit {
             late = Some(format!("no end after {:.0} s", limit.as_secs_f64()));
@@ -2062,6 +2067,10 @@ mod tests {
         // What closed its output has not ended.
         let quiet = "exec >&- 2>&-; sleep 0.1";
         assert_eq!(sh(quiet, 9, most, true), (Ended::Passed, 0));
+        assert_eq!(
+            sh("exec >&- 2>&-; sleep 0.1; exit 7", 9, most, true),
+            (Ended::Failed("exit status: 7: ".into(), None), 0)
+        );
         let failing = "echo \"Test Case 'C.test' started\"; echo 'a.swift:1: error: no'; sleep 60";
         assert_eq!(
             sh(failing, 50, most, true).0,

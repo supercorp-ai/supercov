@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compareSamples } from './compare-samples.mjs';
 import { allPages } from './query-pages.mjs';
+import { rustGroups, rustSaved } from './rust-results.mjs';
 import { allMutants } from './mutant-pages.mjs';
 import { failedCommands, goPackages, goResults, goSaved, goTopLevel, junitCounts, kinds, languageOf, score, testCounts } from './coverage-score.mjs';
 import { report } from './coverage-summary.mjs';
@@ -12,7 +13,10 @@ import { report } from './coverage-summary.mjs';
 const samples = [...kinds, 'second'].flatMap((kind) =>
   [1, 3].flatMap((seconds, round) =>
     ['plain', 'native', 'supercov'].map((variant) => ({ kind, variant, round, seconds, status: 0, run: 'r1' }))));
-const swift = (n) => `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`;
+const swift = (n) => [
+  ...Array.from({ length: n }, (_, i) => `✔ Test test${i}() passed after 0.1 seconds.`),
+  `✔ Test run with ${n} tests in 4 suites passed after 0.1 seconds.`,
+].join('\n');
 const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.stringify({
   command: 'coverage.summary', ok: true, data: {
     run: 'r1', valid: true, stale: false, testExitCode: 0,
@@ -22,6 +26,19 @@ const summary = (changes = {}) => '$ supercov runs r1 --json\nexit 0\n' + JSON.s
   },
 });
 const logs = (log) => (name) => name.endsWith('-first-query') ? summary() : log(name);
+const goLogs = (log) => logs((name) => name === 'verify-plain' ? [
+  '{"Action":"fail","Package":"a","Test":"TestA/inner"}',
+  '{"Action":"pass","Package":"a","Test":"TestA"}',
+  '{"Action":"pass","Package":"a","Test":"TestB"}',
+  '{"Action":"pass","Package":"a"}',
+  '{"Action":"skip","Package":"b","Test":"TestC"}',
+  '{"Action":"pass","Package":"b"}',
+  '{"Action":"skip","Package":"c"}',
+].join('\n') : log(name));
+const libtest = [
+  'test one ... ok', 'test two - should panic ... ok', 'test three ... ignored, requires nightly',
+  'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out',
+].join('\n');
 const evaluate = (runs, log = () => swift(7)) => score('swift-log', 'log.swift', runs, logs(log));
 
 test('the target is separate for languages that share an adapter', () => {
@@ -41,6 +58,43 @@ test('both Swift runners count, including multiple test bundles', () => {
   assert.deepEqual(testCounts('swift-a', swift(177) + '\n' + swift(10)), [0, 0, 0, 187]);
   assert.match(evaluate(samples, (id) => swift(id === 'edited-1-supercov' ? 0 : 7)).reason, /counts/);
   assert.match(evaluate(samples, () => swift(0)).reason, /counts/);
+});
+
+test('Swift compares completed tests within each bundle, including repeated display names and parameter counts', () => {
+  const first = swift(4).replace('test1()', 'test0()').replace('test2()', '"different inputs" with 4 test cases');
+  const second = swift(3);
+  const plain = first + '\n' + second;
+  const check = (changed) => evaluate(samples, (id) => id === 'second-0-native' ? changed : plain);
+  const reordered = first.split('\n');
+  reordered.unshift(reordered.splice(2, 1)[0]);
+  assert.equal(check(second + '\n' + reordered.join('\n').replace('0.1', '0.2')).reason, undefined);
+  for (const changed of [
+    plain.replace('test0()', 'test4()'),
+    plain.replace('4 test cases', '3 test cases'),
+    plain.replace(/^[^\n]+\n/, ''),
+    first.replace('test3()', 'test1()') + '\n' + second.replace('test1()', 'test3()'),
+    plain + '\n✔ Test extra() passed after 0.1 seconds.',
+  ]) assert.match(check(changed).reason, /Swift.*second round 0/);
+  assert.match(evaluate(samples, () => plain.replace(/^[^\n]+\n/, '')).reason, /Swift/);
+});
+
+test('XCTest outcomes must agree by name even when every total is unchanged', () => {
+  const bundle = [
+    "Test Case 'Class.a' passed (0.01 seconds)",
+    "Test Case 'Class.b' skipped (0.0 seconds)",
+    "Test Suite 'All tests' passed at 09:00",
+    '  Executed 2 tests, with 1 test skipped and 0 failures',
+    swift(5),
+  ].join('\n');
+  const run = (log) => score('swift-example', '', samples, (name) =>
+    name.endsWith('-first-query') ? outcomes(6, 1) : log(name));
+  assert.equal(run(() => bundle).reason, undefined);
+  for (const changed of [
+    bundle.replace('Class.a', 'Class.b'),
+    bundle.replace(/Class\.[ab]/g, (name) => name === 'Class.a' ? 'Class.b' : 'Class.a'),
+    bundle.replace('skipped (', 'passed ('),
+    bundle.replace('passed (', 'failed ('),
+  ]) assert.match(run((name) => name.startsWith('edited-1-') ? changed : bundle).reason, /Swift.*edited round 1/);
 });
 
 test('runner totals include all processes and skipped tests', () => {
@@ -64,19 +118,48 @@ test('no speed from a failed, partial or duplicated comparison', () => {
   assert.match(evaluate([...samples, { ...samples[0], variant: 'before' }]).reason, /incomplete/);
   assert.match(evaluate(samples, (id) => swift(id === 'second-0-native' ? 1 : 7)).reason, /counts/);
   assert.match(score('swift-log', '', samples, () => swift(7), { cold: 3 }).reason, /expected 3 cold/);
-  assert.equal(evaluate(samples, () => '').countsChecked, false);
+  assert.match(evaluate(samples, () => '').reason, /counts/);
+  assert.equal(score('cpp-a', 'a.cpp', samples, logs(() => '')).countsChecked, false);
 });
 
 test('a timed suite cannot lose its summary or change between rounds', () => {
   assert.match(evaluate(samples, (id) => id === 'second-0-native' ? '' : swift(7)).reason, /counts.*second round 0/);
   assert.match(evaluate(samples, (id) => id.startsWith('edited-1-') ? '' : swift(7)).reason, /counts.*edited round 1/);
-  assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 1/);
+  assert.match(evaluate(samples, (id) => id.startsWith('cold-0-') ? '' : swift(7)).reason, /counts.*cold round 0/);
   assert.match(evaluate(samples, (id) => swift(id.startsWith('warm-1-') ? 6 : 7)).reason, /counts.*warm round 1/);
 });
 
 const outcomes = (passed, skipped = 0, todo = 0) => summary({
   tests: passed + skipped + todo,
   testOutcomes: { passed, skipped, todo, failed: 0, flaky: 0, timedOut: 0, interrupted: 0, unknown: 0, unstarted: 0 },
+});
+
+test('Python timings need one complete summary with the same passes, skips and expected failures', () => {
+  const project = 'python-markdown';
+  const log = '.....sss\nRan 8 tests in 1.2s\n\nOK (skipped=3)';
+  const check = (changed, query = outcomes(5, 3)) => score(project, 'a.py', samples, (key) =>
+    key.endsWith('-first-query') ? query : key === 'second-1-native' ? changed : log);
+  assert.equal(check(log).reason, undefined);
+  assert.match(check(log.replace('.....sss', '...sss..')).reason, /Python test outcomes/);
+  assert.match(check(log.replace('.....sss', '.x...sss')).reason, /Python test outcomes/);
+  assert.match(check(log.replace('.....sss', '')).reason, /Python test outcomes/);
+  assert.match(check('F\n' + log).reason, /Python test outcomes/);
+  assert.match(check(log, outcomes(6, 2)).reason, /runner reported/);
+  assert.match(check(log.replace('skipped=3', 'expected failures=3')).reason, /counts.*second round 1/);
+  assert.deepEqual(testCounts(project, 'Ran 1 test in 0.001s\n\nOK'), [1, 0, 0]);
+  for (const bad of [log.split('\n')[0], log.replace('OK', 'FAILED'), log + '\n' + log,
+    log.replace('skipped=3', 'skipped=9'), log.replace('skipped=3', 'unexpected successes=3')]) {
+    assert.match(check(bad).reason, /Python summary.*second round 1/);
+  }
+  for (const bad of ['5 passed, 1 failed in 1.0s', '5 passed, 2 xpassed in 1.0s',
+    '5 passed in 1.0s\n5 passed in 1.0s', '']) {
+    assert.match(score('python-click', 'a.py', samples, logs(() => bad)).reason, /Python summary/);
+  }
+  const pytest = (marks) => score('python-click', 'a.py', samples, (key) => key.endsWith('-first-query')
+    ? outcomes(5, 3) : marks + '\n5 passed, 1 skipped, 2 xfailed, 3 warnings in 0.02s');
+  assert.equal(pytest('...s [ 50%]\n.xx. [100%]').reason, undefined);
+  assert.match(pytest('.....ssx [100%]').reason, /Python test outcomes/);
+  assert.match(pytest('X [ 10%]\n.....sxx [100%]').reason, /Python test outcomes/);
 });
 
 test('outcomes saved by either build must agree through the warm-up and edits', () => {
@@ -109,13 +192,15 @@ test('consistent timing logs can still conceal tests missing from every report',
     ['dart-flutter-a', '+7 ~1: All other tests passed!', 7, 1],
     ['jvm-a', 'JUnit totals: 897 40 0 0', 857, 40],
     ['csharp-a', '  Skipped one [1 ms]\n  Skipped two [1 ms]\nFailed: 0, Passed: 9, Skipped: 1, Total: 10', 9, 2],
-    ['python-a', '5 passed, 1 skipped, 2 xfailed in 1.2s', 5, 3],
+    ['python-a', '.....sxx [100%]\n5 passed, 1 skipped, 2 xfailed in 1.2s', 5, 3],
+    ['python-markdown', '.'.repeat(1218) + 's'.repeat(52) + '\nRan 1270 tests in 4.120s\n\nOK (skipped=52)', 1218, 52],
+    ['python-markdown', '.....sxx\r\nRan 8 tests in 1.2s\r\n\r\nOK (skipped=1, expected failures=2)', 5, 3],
     ['ruby-a', '9 runs, 20 assertions, 0 failures, 0 errors, 2 skips', 7, 2],
     ['ruby-money', '5 examples, 0 failures, 1 pending', 4, 1],
     ['php-parser', 'OK (8 tests, 20 assertions)', 8, 0],
     ['php-psr7', 'Tests: 10, Assertions: 24, Skipped: 2, Incomplete: 1.', 7, 3],
     ['php-psr7-xdebug', 'Tests: 10, Assertions: 24, Incomplete: 1.', 9, 1],
-    ['rust-a', 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out', 2, 1],
+    ['rust-a', libtest, 2, 1],
     ['js-a', ' Tests  42 passed | 5 skipped (47)', 42, 5],
     ['js-b', 'ℹ pass 20\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0', 20, 1],
     ['swift-log', swift(7), 7, 0],
@@ -165,13 +250,34 @@ test('Rack compares the whole suite and each file but saves one outcome per test
 });
 
 test('each round keeps the same Go packages and Rust URL cases', () => {
-  const go = (read) => score('go-a', '', samples, logs(read));
-  const order = (id) => id.startsWith('warm-') ? 'ok b\nok a' : 'ok a\nok b';
+  const go = (read) => score('go-a', '', samples, goLogs(read));
+  const order = (id) => id.startsWith('warm-') ? 'ok b 1s\nok a 0.006s' : 'ok a 2s\nok b 1s';
   assert.equal(go(order).reason, undefined);
-  assert.match(go((id) => id.startsWith('edited-') ? 'ok a' : order(id)).reason, /Go packages.*edited round 0/);
-  const rust = (id) => 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n' +
+  assert.match(go((id) => id.startsWith('edited-') ? 'ok a 1s' : order(id)).reason, /Go packages.*edited round 0/);
+  const rust = (id) => libtest + '\n' +
     (id.startsWith('second-') ? '<b> ... ✅' : '<a> ... ✅');
-  assert.match(score('rust-url', '', samples, logs(rust)).reason, /web-platform tests.*second round 0/);
+  assert.match(score('rust-url', '', samples, id => id.endsWith('-first-query') ? outcomes(3, 1) : rust(id)).reason,
+    /web-platform tests.*second round 0/);
+});
+
+test('Go timings must run the packages that reported tests, even when every round agrees', () => {
+  const go = (text) => score('go-a', '', samples, goLogs(() => text));
+  const native = 'ok  a\t0.002s\tcoverage: 99.1% of statements\r\nok\tb\t0.003s\tcoverage: [no statements]';
+  assert.equal(go(native).reason, undefined);
+  for (const bad of [
+    'ok a 0.1s', 'ok a 0.1s\nok c 0.1s', native + '\nok b 0.004s', native + '\nFAIL',
+    native.replace('0.002s', '(cached)'), native + '\t[no tests to run]',
+    native.replace('0.003s', ''), 'ok a\n0.1s\nok b 0.2s',
+  ]) assert.match(go(bad).reason, /Go packages.*cold round 0/);
+  const ran = '{"Package":"a","Test":"TestA","Action":"pass"}\n';
+  const end = '{"Package":"a","Action":"pass"}\n';
+  for (const reference of [
+    '', '{', ran, end, ran + end + end, ran + end + ran, ran + end.replace('pass', 'fail'), ran + end.replace('pass', 'skip'),
+  ]) {
+    assert.match(score('go-a', '', samples, logs(() => reference)).reason, /Go verification/);
+  }
+  const warmup = (id) => id === 'second-0-supercov' ? native.replace('0.003s', '(cached)') : native;
+  assert.match(score('go-a', '', samples, goLogs(warmup)).reason, /Go packages.*second round 0/);
 });
 
 test('geometric mean of ratios, one median per runner, no rounding before the target check', () => {
@@ -233,7 +339,7 @@ test('quiet runs use suite reports or a separate check of the Go tests', () => {
   assert.deepEqual(goPackages('ok  b  1s\n? c [no test files]\nok  a  2s'), ['a', 'b']);
   const results = goResults('diagnostic\n{"Action":"pass","Package":"a"}\n{"Action":"skip","Package":"a","Test":"TestA"}\n');
   assert.deepEqual(results, [['a', 'TestA', 'skip']]);
-  assert.match(score('go-a', '', samples, (id) => id.endsWith('native') ? 'ok b' : 'ok a').reason, /Go packages/);
+  assert.match(score('go-a', '', samples, goLogs((id) => id.endsWith('native') ? 'ok b 1s' : 'ok a 1s\nok b 1s')).reason, /Go packages/);
 });
 
 test('a size limit can split saved Go outcomes across uneven pages', () => {
@@ -320,7 +426,7 @@ test('Testify names retain pointer aliasing, arguments, outcomes and duplicates'
 });
 
 test('checking individual Go results separately does not imply totals in timed logs', () => {
-  const go = score('go-a', '', samples, logs(() => 'ok a'));
+  const go = score('go-a', '', samples, goLogs(() => 'ok a 0.001s\nok b 1s'));
   const output = report([{ ...go, goTestCount: 7, goSavedTestCount: 4 }]);
   assert.match(output, /go-a \(4\)/);
   assert.match(output, /Test totals checked in every timed run/);
@@ -599,12 +705,50 @@ test('a changing journal still exposes a missing hit, vector, outcome or phase',
   for (const change of ['hit', 'vector', 'logical', 'phase']) assert.equal(write(change), 'different', change);
 });
 
+test('Rust checks named results per binary, even with repeated names and equal totals', () => {
+  const second = libtest.replace('two', 'four');
+  const log = libtest + '\n' + second;
+  const changed = (text) => score('rust-example', '', samples, id =>
+    id.endsWith('-first-query') ? outcomes(4, 2) : id === 'second-0-native' ? text : log);
+  const reversed = second + '\n' + libtest.replace('test one ... ok\ntest two - should panic ... ok',
+    'test two - should panic ... ok\ntest one ... ok');
+  assert.equal(changed(reversed).reason, undefined);
+  for (const bad of [
+    log.replace('two', 'other'), log.replace('two', 'one'), log.replace(' - should panic', ''),
+    log.replace('two', 'three').replace('three ... ignored', 'two ... ignored'),
+    log.replace('one', 'four').replace('four - should', 'one - should'),
+    log.replace('0 failed', '1 failed'), log.replace('2 passed', '1 passed'),
+    log.replace('ok.', 'FAILED.'), log + '\ntest extra ... ok', log + '\ntest extra ... FAILED',
+  ]) assert.match(changed(bad).reason, /Rust test names.*second round 0/);
+  assert.equal(rustGroups('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'), undefined);
+});
+
+test('Rust saved IDs, paths and skips have to match the tests that ran', () => {
+  const entry = (id, outcome = 'passed', runner = 'rust-libtest') =>
+    ({ id, name: id, outcome, provenance: { runner } });
+  const ids = [entry('a.rs::one'), entry('a.rs::two'), entry('a.rs::three', 'skipped')];
+  const read = (rows, name = 'rust-example') => rustSaved(name, libtest, rows);
+  assert.deepEqual(read([...ids].reverse()), read(ids));
+  const other = ids.map(row => ({ ...row, name: row.name.replace('a.', 'b.'), id: row.id.replace('a.', 'b.') }));
+  assert.notDeepEqual(read(other), read(ids));
+  const custom = entry('url/tests/wpt.rs::url_wpt', 'passed', 'rust-custom');
+  assert.equal(read([...ids, custom], 'rust-url').length, 4);
+  assert.throws(() => read(ids, 'rust-url-tarpaulin'));
+  assert.throws(() => read([...ids, { ...custom, outcome: 'skipped' }], 'rust-url'));
+  assert.throws(() => read([...ids, custom]));
+  for (const row of [
+    entry('a.rs::two'), entry('a.rs::other'), entry('b.rs::one'), entry('one'),
+    entry('a.rs::one', 'skipped'), entry('a.rs::one', 'passed', 'another'),
+    { ...ids[0], name: 'another' },
+  ]) assert.throws(() => read([row, ...ids.slice(1)]));
+});
+
 test('rust-url includes each web-platform test and result outside the libtest totals', () => {
-  const ordinary = 'test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n';
+  const ordinary = libtest + '\n';
   const lines = ['<a> ... ✅', '<b> ... ✅ (expected fail)'];
   for (const project of ['rust-url', 'rust-url-tarpaulin']) {
     const run = (ours, other = lines) => score(project, 'url/src/parser.rs', samples,
-      logs((name) => ordinary + (name.endsWith('supercov') ? ours : other).join('\n')));
+      name => name.endsWith('-first-query') ? outcomes(3, 1) : ordinary + (name.endsWith('supercov') ? ours : other).join('\n'));
     assert.equal(run([...lines].reverse()).reason, undefined);
     for (const cases of [[], [lines[0]], [lines[0], lines[0]], ['<a> ... ❌', lines[1]]]) {
       assert.match(run(cases).reason, /web-platform/);
