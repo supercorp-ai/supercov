@@ -1,0 +1,1 @@
+- Ruby spends less time clearing coverage probes between test phases with many hits.

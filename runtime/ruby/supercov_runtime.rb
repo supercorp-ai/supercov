@@ -71,10 +71,8 @@ module Supercov
   BLOCKS = []
   # What was stored through a call (see hit).
   SEEN = {}
-  # Those of the files loaded so far, and how many numbers for each make it
-  # quicker to empty them whole (see take_hits).
+  # Only the probe arrays of files loaded so far.
   LOADED = []
-  FEW = 4
   HITS = []
 
   class Apart
@@ -877,9 +875,9 @@ module Supercov
       numbers = HITS.shift(HITS.size)
       SEEN.clear
       size = numbers.size
-      # Emptying a whole array takes as long as emptying a few of its slots
-      # one by one.
-      if size > LOADED.size * FEW
+      # Once there are more hits than loaded arrays, visit each array
+      # once. For a sparse phase, touch only the slots it used.
+      if size > LOADED.size
         LOADED.each { |slots| slots.fill(nil) }
         return numbers
       end
