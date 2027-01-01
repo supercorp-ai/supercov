@@ -482,11 +482,11 @@ const WORKFLOWS = {
   'self-coverage': { measure: { selfCoverage: true } },
 };
 
-// Smaller and more slices and parts: the organisation runs 120 jobs at once,
-// and a run's slowest slice is its wait. With 14 slices of 600 s a slice's
-// measuring took up to 10 of its 12 minutes (setup is about two).
+// Each Self Coverage slice downloads the workspace and installs the tools.
+// Give a large run up to twelve slices per platform. Small selections still
+// use only as many as their recorded durations call for.
 const SLICE_SECONDS = 360;
-const MAX_SLICES = 24;
+const MAX_SLICES = 12;
 // CI's check job: a part's share of the tests, in nextest seconds, which are
 // about half of Self Coverage's (no instrumentation): some two minutes on
 // the runner's four processors. Every Node runs every test in five parts.
@@ -604,8 +604,7 @@ export function plan(workflow, answer, mode = { platforms: 'linux', mode: 'map',
     if (spec.selfCoverage) {
       // Every test to run: the affected ones, and every test written in a
       // file the change touched -- one it added is in no map, and the lines
-      // it was written for are held to the floor. Dealt into as few slices
-      // as hold them at about ten minutes each.
+      // it was written for are held to the floor.
       const written = testsInFiles(fresh);
       const measured = new Set([...run, ...written]);
       selection.names = [...measured];
@@ -613,7 +612,7 @@ export function plan(workflow, answer, mode = { platforms: 'linux', mode: 'map',
       const slices = Math.max(1, Math.min(MAX_SLICES, Math.ceil(total / SLICE_SECONDS)));
       jobs[name] = measured.size === 0
         ? { run: false, mode: 'skip', why: 'no test is affected or written in a changed file' }
-        : { run: true, mode: 'partial', why: `${run.size} affected test(s) and ${written.length} in changed files, about ${Math.round(total / 60)} minutes`, matrix: { slice: Array.from({ length: slices }, (_, index) => index) }, slices };
+        : { run: true, mode: 'partial', why: `${run.size} affected test(s) and ${written.length} in changed files, about ${Math.round(total / 60)} minutes`, matrix: { slice: Array.from({ length: slices }, (_, index) => index) } };
       continue;
     }
     jobs[name] = reasons.length === 0
@@ -621,6 +620,9 @@ export function plan(workflow, answer, mode = { platforms: 'linux', mode: 'map',
       : { run: true, mode: 'full', why: reasons.join('; ') };
   }
   for (const [name, spec] of Object.entries(specs)) {
+    // Both ways of assigning tests must use the number of slices the
+    // workflow starts. A larger divisor silently leaves tests unassigned.
+    if (spec.selfCoverage && jobs[name].run) jobs[name].slices = jobs[name].matrix.slice.length;
     const own = spec.ownPlatform && touched(spec.paths).length > 0;
     if (spec.os && jobs[name].os === undefined) jobs[name].os = mode.platforms === 'all' || own ? spec.os : spec.os.filter((each) => each === LINUX);
   }
