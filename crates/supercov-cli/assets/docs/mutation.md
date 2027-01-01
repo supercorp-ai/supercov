@@ -1082,7 +1082,8 @@ and failures separately throughout these retries.
 
 Tests that only pass together with the rest of their suite run with it.
 Tests that need everything run as your own command runs them. A mutant is
-late when its tests time out twice and pass without it.
+late when its tests time out twice and pass without it. If the full
+command fails once and times out once, a third run decides the result.
 
 For a long selection of XCTest cases, Supercov can try a short group
 first. An early failure counts only when the same test fails alone with

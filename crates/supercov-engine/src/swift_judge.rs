@@ -855,6 +855,28 @@ fn replay_pass(tried: Said, compare: impl FnOnce() -> Said) -> Said {
     }
 }
 
+/// A selection can pass while the full command runs out of time under
+/// load. Require two timeouts or two failures. A split needs one more
+/// attempt, and a passing command always settles it.
+fn whole_result(mut run: impl FnMut() -> Ended) -> Said {
+    let mut failed = false;
+    let mut late = false;
+    loop {
+        match run() {
+            Ended::Passed | Ended::Short => return Said::Survived,
+            Ended::Late(why) if late => return Said::Late(why),
+            Ended::Late(_) => late = true,
+            Ended::Failed(..) if failed => {
+                return Said::Killed {
+                    line: String::new(),
+                    by: None,
+                };
+            }
+            Ended::Failed(..) => failed = true,
+        }
+    }
+}
+
 /// A timeout cannot confirm an assertion failure, or vice versa. Stop
 /// when one result has recurred often enough or neither can still do so.
 fn retried(
@@ -1395,9 +1417,7 @@ impl Trial<'_> {
             return Said::Unclear;
         }
         let _turn = self.turn.lock().expect("no thread panics");
-        let mut late = None;
-        // It has to fail twice, as a single test has to.
-        for _ in 0..2 {
+        whole_result(|| {
             let arguments = self.arguments;
             #[cfg(target_os = "macos")]
             let again = crate::xcode_judge::results_in(self.built);
@@ -1411,22 +1431,8 @@ impl Trial<'_> {
                 .env(MUTANT_VARIABLE, mutant.to_string());
             self.starts.fetch_add(1, Ordering::Relaxed);
             let limit = limit(self.factor, self.whole);
-            match watched(&mut command, limit, u64::MAX, false).0 {
-                Ended::Passed | Ended::Short => return Said::Survived,
-                Ended::Late(why) => {
-                    late = Some(why);
-                    break;
-                }
-                Ended::Failed(..) => {}
-            }
-        }
-        match late {
-            Some(why) => Said::Late(why),
-            None => Said::Killed {
-                line: String::new(),
-                by: None,
-            },
-        }
+            watched(&mut command, limit, u64::MAX, false).0
+        })
     }
 
     /// The test, of those that were started, that a line says has failed.
@@ -1756,6 +1762,32 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn a_full_command_must_time_out_or_fail_twice() {
+        let failed = || Ended::Failed("issue".into(), None);
+        let late = || Ended::Late("busy".into());
+        let check = |attempts: Vec<Ended>| {
+            let mut steps = attempts.into_iter();
+            let result = whole_result(|| steps.next().unwrap());
+            assert_eq!(steps.len(), 0);
+            result
+        };
+        assert_eq!(check(vec![late(), Ended::Passed]), Said::Survived);
+        assert_eq!(check(vec![failed(), Ended::Short]), Said::Survived);
+        assert_eq!(check(vec![failed(), late(), Ended::Passed]), Said::Survived);
+        assert_eq!(check(vec![late(), late()]), Said::Late("busy".into()));
+        assert_eq!(
+            check(vec![late(), failed(), Ended::Late("again".into())]),
+            Said::Late("again".into())
+        );
+        let killed = Said::Killed {
+            line: String::new(),
+            by: None,
+        };
+        assert_eq!(check(vec![failed(), failed()]), killed);
+        assert_eq!(check(vec![failed(), late(), failed()]), killed);
     }
 
     #[test]

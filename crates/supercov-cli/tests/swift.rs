@@ -1364,6 +1364,7 @@ public func complete(_ callback: () -> Void) { callback() }
 public func catchesUp() -> Bool { true }
 public func hasNext() -> Bool { true }
 public func respondsOnTime() -> Bool { true }
+public func inStock() -> Bool { true }
 "#,
             ),
             (
@@ -1450,6 +1451,19 @@ final class SequenceTests: XCTestCase {
     }
 }
 
+// The selected case exits before finishing. Only the full command
+// reaches the check, and that command hangs just once with the edit.
+final class StockTests: XCTestCase {
+    nonisolated(unsafe) static var ready = false
+    func testA() { Self.ready = true }
+    func testAvailable() throws {
+        if !inStock() {
+            if !Self.ready { exit(0) }
+            if try attempts("whole") == 1 { Thread.sleep(forTimeInterval: 60) }
+        }
+    }
+}
+
 // The callback runs during coverage. This one test misses the call on
 // the next run, when the mutation switches are in place but off.
 @Test func checksCompletion() throws {
@@ -1497,8 +1511,10 @@ final class SequenceTests: XCTestCase {
             "11 SwapBooleanLiteral: survived",
             "12 SwapBooleanLiteral: killed",
             "13 SwapBooleanLiteral: survived",
+            "14 SwapBooleanLiteral: survived",
         ]
     );
+    assert_eq!(std::fs::read(tries.root.join("whole")).unwrap(), b"xx");
     // The isolated assertion decides the edit before another full timeout.
     assert_eq!(std::fs::read(tries.root.join("blocked")).unwrap(), b"x");
     assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
