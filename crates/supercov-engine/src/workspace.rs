@@ -2496,6 +2496,13 @@ fn keep_times_of_directories(
             .map(|entry| (entry.file_name(), entry.file_type().ok()))
             .collect::<std::collections::BTreeMap<_, _>>()
     };
+    let previous = names(replaced);
+    // A build directory carried over by rename has all its times already.
+    // Nothing below a missing directory can have an old time to recover.
+    // An unreadable listing alone does not establish that it is gone.
+    if previous.is_empty() && matches!(replaced.try_exists(), Ok(false)) {
+        return;
+    }
     let entries = names(workspace);
     for (name, kind) in &entries {
         // Dependencies are linked to the project's own files, and Supercov's
@@ -2512,7 +2519,7 @@ fn keep_times_of_directories(
             _ => {}
         }
     }
-    if entries == names(replaced) {
+    if entries == previous {
         let _ = keep_time(replaced, workspace);
     }
 }
@@ -4989,6 +4996,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_moved_build_has_no_times_to_compare() {
+        let base = std::env::temp_dir().join(format!("supercov-moved-build-{}", unique()));
+        let (replaced, workspace) = (base.join("replaced"), base.join("workspace"));
+        fs::create_dir_all(replaced.join("build/sub")).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(replaced.join("build/sub/program"), "built").unwrap();
+        fs::rename(replaced.join("build"), workspace.join("build")).unwrap();
+        let mut files = Vec::new();
+        keep_times_of_directories(&replaced, &workspace, &mut files);
+        assert!(files.is_empty());
+        fs::create_dir_all(replaced.join("build/sub")).unwrap();
+        fs::write(replaced.join("build/sub/program"), "older").unwrap();
+        keep_times_of_directories(&replaced, &workspace, &mut files);
+        let expected = [(
+            replaced.join("build/sub/program"),
+            workspace.join("build/sub/program"),
+        )];
+        assert_eq!(files, expected);
+
+        // A failed listing can look empty even though its files exist.
+        // They still need a byte comparison before setting their times.
+        files.clear();
+        crate::fault::during("fs.read_dir@1", || {
+            keep_times_of_directories(&replaced, &workspace, &mut files);
+        });
+        assert_eq!(files, expected);
+        fs::remove_dir_all(base).unwrap();
+    }
 
     /// A new copy's files are all newer than the last build, or as old as the
     /// project's. What did not change takes its old time back, and what did
