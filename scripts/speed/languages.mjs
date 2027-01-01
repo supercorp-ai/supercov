@@ -8,6 +8,7 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
+import { recordedRun, runIds } from './coverage-run.mjs';
 import { allPages } from './query-pages.mjs';
 import { readArchive } from './archive.mjs';
 import { dartResults, dartSaved } from './dart-results.mjs';
@@ -804,35 +805,6 @@ function clone(label) {
   return dir;
 }
 
-function newestRun(dir) {
-  const runs = join(dir, '.supercov', 'runs');
-  if (!existsSync(runs)) return undefined;
-  const entries = readdirSync(runs).filter((entry) => statSync(join(runs, entry)).isDirectory());
-  entries.sort((a, b) => statSync(join(runs, b)).mtimeMs - statSync(join(runs, a)).mtimeMs);
-  return entries[0];
-}
-
-function findTimings(value) {
-  if (!value || typeof value !== 'object') return undefined;
-  if (value.timings && typeof value.timings === 'object' && 'testCommandMs' in value.timings) return value.timings;
-  for (const child of Object.values(value)) {
-    const found = findTimings(child);
-    if (found) return found;
-  }
-  return undefined;
-}
-
-function runTimings(dir, run) {
-  const runDir = join(dir, '.supercov', 'runs', run);
-  for (const file of readdirSync(runDir).filter((entry) => entry.endsWith('.json'))) {
-    try {
-      const found = findTimings(JSON.parse(readFileSync(join(runDir, file), 'utf8')));
-      if (found) return found;
-    } catch {}
-  }
-  return undefined;
-}
-
 const samples = join(output, 'samples.jsonl');
 function record(sample) {
   appendFileSync(samples, `${JSON.stringify(sample)}\n`);
@@ -942,10 +914,9 @@ function measure(variant, round, kind) {
   }
   const binary = binaries.find(({ label }) => label === variant);
   const dir = dirs[variant];
+  const earlier = runIds(dir);
   const { seconds, status, text } = timed(dir, `${binary.path} ${binary.args} -- ${project.test}`, kind, round, variant);
-  const run = newestRun(dir);
-  assert.ok(run, `${variant} did not produce a coverage run`);
-  const timings = runTimings(dir, run);
+  const { run, timings } = recordedRun(dir, earlier, text);
   // The first query after the run, timed: it analyses the run's evidence,
   // which publication leaves to it.
   const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
@@ -1147,17 +1118,17 @@ const lines = [
   `### ${name} (${project.repo} ${project.ref}: \`${project.test}\`)`,
   ...(native ? ['', `native: \`${project.native}\``] : []),
   '',
-  '| Variant | First s (median) | Second s | After an edit s (median) | Warm s (median) | Ratio | Init | Workspace | Adapter | Build | Test command | Publication | First query |',
-  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| Variant | First s (median) | Second s | After an edit s (median) | Warm s (median) | Ratio | Init ms | Workspace ms | Adapter ms | Build ms | Test command ms | Evidence ms | Publication ms | First query s |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
 ];
 for (const variant of labels) {
   const runs = warm(variant);
   const seconds = median(runs.map((sample) => sample.seconds));
   const phase = (key) => {
     const values = runs.map((sample) => sample.timings?.[key]).filter((value) => typeof value === 'number');
-    return values.length ? (median(values) / 1000).toFixed(2) : '';
+    return values.length && values.length === runs.length ? median(values).toFixed(1) : '';
   };
-  lines.push(`| ${variant} | ${middle(variant, 'cold')} | ${middle(variant, 'second')} | ${middle(variant, 'edited')} | ${seconds.toFixed(3)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
+  lines.push(`| ${variant} | ${middle(variant, 'cold')} | ${middle(variant, 'second')} | ${middle(variant, 'edited')} | ${seconds.toFixed(3)} | ${(seconds / plain).toFixed(3)} | ${phase('initializationMs')} | ${phase('workspacePreparationMs')} | ${phase('adapterSetupMs')} | ${phase('instrumentedBuildMs')} | ${phase('testCommandMs')} | ${phase('evidencePublicationMs')} | ${phase('publicationMs')} | ${runs[0]?.firstQuery === undefined ? '' : median(runs.map((sample) => sample.firstQuery)).toFixed(2)} |`);
 }
 const statuses = all.map((sample) => `${sample.variant}:${sample.status}`);
 lines.push('', `Exit statuses: ${[...new Set(statuses)].join(', ')}`, '');
