@@ -151,7 +151,13 @@ pub fn run_direct_dart(
         // one without git goes on.
         let _ = repository.place(&workspace);
         let workspace_preparation_ms = elapsed_ms(workspace_started);
-        let resolved = crate::dart_workspace::furnish(&root, &copy, last.as_deref(), &project)?;
+        let resolved = crate::dart_workspace::furnish(
+            &root,
+            &copy,
+            last.as_deref(),
+            &project,
+            &request.command,
+        )?;
         if let Some(last) = last {
             // fault-site: dart-run.remove-last
             remove_scratch_tree_deferred(&root, &last).map_err(|error| error.to_string())?;
