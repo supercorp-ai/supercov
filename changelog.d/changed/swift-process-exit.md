@@ -1,0 +1,1 @@
+- Swift mutation testing checks for an exit as soon as a test closes its output. A test that keeps running still has to finish within its time and memory limits.
