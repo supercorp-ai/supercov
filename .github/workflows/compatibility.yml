@@ -309,7 +309,9 @@ jobs:
       # what Swift and Xcode are needed for: beside a simulator nothing else is
       # on time.
       - run: cargo nextest run --workspace -E 'not binary(/^(swift|xcode)$/)' ${{ env.AFFECTED == 'true' && '--profile affected' || '' }} --retries 1 --no-fail-fast --no-tests=pass --partition hash:${{ matrix.partition }}/${{ env.AFFECTED == 'true' && 1 || 8 }}
-        timeout-minutes: 30
+        # This step also builds the workspace. On macOS that took 25 minutes
+        # with a cache hit, before a partition that needs another 8 to run.
+        timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 40 || 30 }}
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/flaky-tests
         with:
