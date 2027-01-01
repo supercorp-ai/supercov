@@ -25,6 +25,32 @@ export function recordedRun(dir, earlier, text) {
   return { run, timings: runTimings(metadata, text) };
 }
 
+// CTest counts programs, and many Python and Ruby runners print only
+// progress dots. Compare individual saved cases across all timed builds.
+// C++ setup records appear in the same list. Keep them in the comparison.
+export function savedSuite(tests, summary) {
+  const ids = new Set();
+  const results = [];
+  let skipped = 0;
+  for (const { id, name, outcome, provenance } of tests) {
+    assert.ok(typeof id === 'string' && id && !ids.has(id), 'missing or duplicate test ID');
+    ids.add(id);
+    if (provenance.kind === 'background') {
+      assert.equal(outcome, 'unknown');
+      continue;
+    }
+    assert.ok(typeof name === 'string' && name, 'missing test name');
+    assert.ok(outcome === 'passed' || outcome === 'skipped', `unexpected outcome for ${id}`);
+    if (outcome === 'skipped') skipped++;
+    results.push(JSON.stringify([id, name, provenance.runner, outcome]));
+  }
+  assert.ok(summary.tests > 0);
+  assert.equal(results.length, summary.tests + summary.setups, 'incomplete saved test list');
+  assert.equal(skipped, summary.testOutcomes.skipped);
+  assert.equal(summary.tests - skipped, summary.testOutcomes.passed);
+  return results.sort();
+}
+
 // run.json is written before publication finishes. The CLI reports that
 // additional time to the nearest tenth of a millisecond. Use it only when
 // the six saved phases agree. Older binaries may print no timing line.

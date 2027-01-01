@@ -3,7 +3,36 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { recordedRun, runIds, runTimings } from './coverage-run.mjs';
+import { recordedRun, runIds, runTimings, savedSuite } from './coverage-run.mjs';
+
+test('individual cases must match even when runner totals stay the same', () => {
+  const summary = { tests: 2, setups: 1, testOutcomes: { passed: 1, skipped: 1 } };
+  const one = { id: 'one::reads', name: 'reads', outcome: 'passed', provenance: { runner: 'unity', kind: 'unit' } };
+  const two = { ...one, id: 'two::reads', outcome: 'skipped' };
+  const setup = { ...one, id: 'one::setup', name: 'setup' };
+  const saved = (a, b) => savedSuite([a, b, setup], summary);
+  const expected = saved(one, two);
+  assert.deepEqual(saved(two, one), expected);
+  assert.notDeepEqual(saved({ ...one, id: 'other::reads' }, two), expected);
+  assert.notDeepEqual(saved({ ...one, name: 'writes' }, two), expected);
+  assert.notDeepEqual(saved({ ...one, outcome: 'skipped' }, { ...two, outcome: 'passed' }), expected);
+  assert.throws(() => saved(one, { ...two, id: one.id }), /duplicate/);
+  assert.throws(() => saved({ ...one, id: '' }, two), /missing/);
+  assert.throws(() => saved(one, { ...two, outcome: 'failed' }), /outcome/);
+  assert.throws(() => savedSuite([one, two], summary), /incomplete/);
+  assert.throws(() => saved(one, { ...two, outcome: 'passed' }));
+});
+
+test('Python and Ruby background work is separate from tests regardless of the name', () => {
+  const summary = { tests: 1, setups: 0, testOutcomes: { passed: 1, skipped: 0 } };
+  for (const runner of ['pytest', 'minitest']) {
+    const real = { id: 'real', name: 'background', outcome: 'passed', provenance: { runner, kind: 'unit' } };
+    const other = { id: 'other', name: real.name, outcome: 'unknown', provenance: { runner, kind: 'background' } };
+    assert.deepEqual(savedSuite([other, real], summary), savedSuite([real], summary));
+    assert.throws(() => savedSuite([other], summary));
+    assert.throws(() => savedSuite([{ ...real, outcome: 'unknown' }], summary), /outcome/);
+  }
+});
 
 const timings = {
   initializationMs: 0.1, workspacePreparationMs: 11, adapterSetupMs: 11.599999999999998,

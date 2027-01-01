@@ -8,7 +8,7 @@
 // as the plain run reuses its own. Each Supercov run writes its answers
 // (answers.mjs) so binaries can be compared byte for byte.
 import assert from 'node:assert/strict';
-import { recordedRun, runIds } from './coverage-run.mjs';
+import { recordedRun, runIds, savedSuite } from './coverage-run.mjs';
 import { allPages } from './query-pages.mjs';
 import { readArchive } from './archive.mjs';
 import { dartResults, dartSaved } from './dart-results.mjs';
@@ -892,6 +892,8 @@ const verifyGo = process.env.SPEED_SCORE && name.startsWith('go-');
 const savedGo = new Map();
 const verifyRust = process.env.SPEED_SCORE && name.startsWith('rust-');
 let rustTests;
+const verifySuite = process.env.SPEED_SCORE && /^(cpp|python|ruby)-/.test(name);
+let suite;
 const verifyDart = process.env.SPEED_SCORE && name.startsWith('dart-') && !name.startsWith('dart-flutter-');
 const savedDart = new Map();
 function measure(variant, round, kind) {
@@ -919,10 +921,11 @@ function measure(variant, round, kind) {
   const { run, timings } = recordedRun(dir, earlier, text);
   // The first query after the run, timed: it analyses the run's evidence,
   // which publication leaves to it.
-  const firstQuery = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`).seconds;
+  const first = shell(dir, `${binary.path} runs ${run} --json`, `${kind}-${round}-${variant}-first-query`);
+  const firstQuery = first.seconds;
   // And what each test ran, which the workflow compares across binaries.
   shell(dir, `${binary.path} runs ${run} tests affected --json`, `${kind}-${round}-${variant}-executions`);
-  if (verifyGo || verifyRust) {
+  if (verifyGo || verifyRust || verifySuite) {
     // Read each run before the next cold checkout discards it. Keep this
     // query outside both the measured command and the first query.
     const label = `${kind}-${round}-${variant}-outcomes`;
@@ -934,6 +937,11 @@ function measure(variant, round, kind) {
       return page;
     });
     if (verifyGo) savedGo.set(label, goSaved(data.tests));
+    if (verifySuite) {
+      const current = savedSuite(data.tests, JSON.parse(first.stdout).data);
+      suite ??= current;
+      assert.deepEqual(current, suite, `saved test IDs or outcomes changed in ${label}`);
+    }
     if (verifyRust) {
       const current = rustSaved(name, text, data.tests);
       rustTests ??= current;
