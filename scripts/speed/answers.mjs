@@ -14,7 +14,7 @@
 // byte (docs/performance.md, "Prove a speed-up changes nothing").
 import { writeFile } from 'node:fs/promises';
 import { answerChunks } from './write-answers.mjs';
-import { answerPaths, fixtureScope } from './answer-paths.mjs';
+import { answerPaths, evidenceName, fixtureScope } from './answer-paths.mjs';
 import { checkAttempts } from './check-attempts.mjs';
 import { testList } from './test-list.mjs';
 import { answerOrder } from './answer-order.mjs';
@@ -331,15 +331,7 @@ answers.test = quick ? {} : await queryEach('test', [...tests]);
 // The evidence, entry by entry: a JSON Lines entry as its set of records.
 answers.evidence = {};
 for (const { path, text } of entries) {
-  // Entries named by a process or a random token are one group: their
-  // records together, whoever wrote them.
-  const name = scrub(path)
-    .replace(/^execution\.host\..*\.jsonl$/, 'execution.host.jsonl')
-    .replace(/^server\/background\/process-.*\.jsonl$/, 'server/background/process.jsonl')
-    .replace(/^playwright-(worker|status)-.*\.mcdc\.jsonl$/, 'playwright-$1.mcdc.jsonl')
-    .replace(/^vitest-(worker|status)-.*\.mcdc\.jsonl$/, 'vitest-$1.mcdc.jsonl')
-    .replace(/^node-test-process.*\.jsonl$/, 'node-test-process.jsonl')
-    .replace(/^node_test-.*\.mcdc\.jsonl$/, 'node_test.mcdc.jsonl');
+  const name = evidenceName(scrub(path));
   if (/\.jsonl$/.test(path)) (answers.evidence[name] ??= []).push(...text.split('\n').filter(Boolean).map((line) => JSON.parse(line)));
   else (answers.evidence[name] ??= []).push(/\.json$/.test(path) ? JSON.parse(text) : text);
 }

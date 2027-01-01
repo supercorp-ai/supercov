@@ -127,7 +127,7 @@ fn walk(
         .map_err(|error| format!("{}: {error}", directory.display()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    entries.sort_by_key(fs::DirEntry::file_name);
+    entries.sort_by_cached_key(fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name().into_string().map_err(|_| {

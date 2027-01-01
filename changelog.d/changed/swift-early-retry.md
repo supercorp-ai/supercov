@@ -1,0 +1,1 @@
+- When an XCTest hangs during mutation testing, Supercov can confirm a failure in another test before waiting for a second timeout.

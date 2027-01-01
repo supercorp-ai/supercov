@@ -771,9 +771,8 @@ fn isolated_failure(mut run: impl FnMut(bool) -> Ended) -> Option<String> {
 
 const SHORT_MS: u64 = 50;
 
-/// Only the first extra attempt after two full group timeouts. If it
-/// hangs too, leave the original verdict alone. A failure still needs
-/// all its repeats and controls at their usual deadlines.
+/// Only the first isolated attempt per case after a group timeout. A failure
+/// still needs all its repeats and controls at their usual deadlines.
 const QUICK_CHECK: Duration = Duration::from_secs(1);
 
 /// A short first group is worth its process only where a long selection
@@ -798,22 +797,26 @@ fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usiz
     short
 }
 
-/// XCTest can hang before reaching a quick assertion. Limit the extra
-/// work to one case, and avoid repeating a short group already tried.
-fn quick_case(number: u32, group: &[usize], tests: &[Test]) -> Option<usize> {
+/// The quickest case can itself be the one that hangs. Try at most one
+/// more in a package, where each first attempt has a short deadline.
+/// Don't repeat a short group already tried.
+fn quick_cases(number: u32, group: &[usize], tests: &[Test], package: bool) -> Vec<usize> {
     // A passing control must never become a retry of the changed code.
     if number == NONE || group.len() < 2 || !tests[group[0]].is_xctest {
-        return None;
+        return Vec::new();
     }
     let milliseconds = |i: usize| tests[i].milliseconds;
     if !first_group(group, milliseconds).is_empty() {
-        return None;
+        return Vec::new();
     }
-    group
+    let mut quick = group
         .iter()
         .copied()
-        .min_by_key(|&test| milliseconds(test))
         .filter(|&test| milliseconds(test) <= SHORT_MS)
+        .collect::<Vec<_>>();
+    quick.sort_by_key(|&test| milliseconds(test));
+    quick.truncate(if package { 2 } else { 1 });
+    quick
 }
 
 /// A short group can establish a kill, never a survival. A missing
@@ -1121,20 +1124,31 @@ impl Trial<'_> {
         let started = starts.iter().map(|start| start.tests.len()).sum::<usize>();
         let mut unclear = started < mutant.tests.len();
         for start in starts {
-            match self.twice_late(&start, mutant.number) {
+            let mut ended = self.one(&start, mutant.number);
+            if matches!(ended, Ended::Late(_)) {
+                // A hanging case can hide an assertion later in XCTest's
+                // order. Try to prove that failure before waiting again.
+                // Only a confirmed kill with a clean group control can
+                // replace the second full attempt.
+                let quick = quick_cases(
+                    mutant.number,
+                    &start.tests,
+                    &self.tests,
+                    !self.built.package.is_project,
+                );
+                let kill = quick
+                    .into_iter()
+                    .find_map(|test| self.check_case(mutant, test, Some(QUICK_CHECK)));
+                if let Some(kill) = kill.filter(|_| self.passes(&start)) {
+                    return kill;
+                }
+                ended = self.one(&start, mutant.number);
+            }
+            match ended {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
                 _ if !self.passes(&start) => unclear = true,
-                Ended::Late(why) => {
-                    // Both attempts timed out and this group passed unchanged.
-                    let quick = quick_case(mutant.number, &start.tests, &self.tests);
-                    if let Some(kill) =
-                        quick.and_then(|test| self.check_case(mutant, test, Some(QUICK_CHECK)))
-                    {
-                        return kill;
-                    }
-                    return Said::Late(why);
-                }
+                Ended::Late(why) => return Said::Late(why),
                 Ended::Failed(line, running) => {
                     let by = self.culprit(&line, running.as_deref(), &start.tests);
                     return Said::Killed { line, by };
@@ -1150,6 +1164,7 @@ impl Trial<'_> {
 
     /// How tests end with a mutant, late only where they are so twice: a
     /// machine that is busy with something else can hold them up once.
+    #[cfg(target_os = "macos")]
     pub(crate) fn twice_late(&self, start: &Start, mutant: u32) -> Ended {
         match self.one(start, mutant) {
             Ended::Late(_) => self.one(start, mutant),
@@ -1872,8 +1887,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_quick_case_skipped_by_the_first_group_is_retried() {
-        let mut tests = [0, 50, 100, 500, 51, 1, 2].map(|milliseconds| Test {
+    fn only_quick_cases_skipped_by_the_first_group_are_retried() {
+        let mut tests = [0, 50, 100, 500, 51, 1, 2, 0].map(|milliseconds| Test {
             name: String::new(),
             id: String::new(),
             is_xctest: true,
@@ -1882,15 +1897,17 @@ mod tests {
         });
         tests[5].is_xctest = false;
         tests[6].is_xctest = false;
-        let quick = |order: &[usize]| quick_case(0, order, &tests);
-        assert_eq!(quick_case(NONE, &[1, 2], &tests), None);
-        assert_eq!(quick(&[5, 6]), None);
-        assert_eq!(quick(&[2, 1, 0]), Some(0));
-        assert_eq!(quick(&[1, 2]), Some(1));
-        assert_eq!(quick(&[0, 3]), None);
-        assert_eq!(quick(&[2, 4]), None);
-        assert_eq!(quick(&[0]), None);
-        assert_eq!(quick(&[]), None);
+        let quick = |order: &[usize]| quick_cases(0, order, &tests, true);
+        assert!(quick_cases(NONE, &[1, 2], &tests, true).is_empty());
+        assert!(quick(&[5, 6]).is_empty());
+        assert_eq!(quick(&[2, 1, 0]), [0, 1]);
+        assert_eq!(quick(&[1, 7, 0]), [7, 0]);
+        assert_eq!(quick_cases(0, &[1, 7, 0], &tests, false), [7]);
+        assert_eq!(quick(&[1, 2]), [1]);
+        assert!(quick(&[0, 3]).is_empty());
+        assert!(quick(&[2, 4]).is_empty());
+        assert!(quick(&[0]).is_empty());
+        assert!(quick(&[]).is_empty());
     }
 
     #[test]

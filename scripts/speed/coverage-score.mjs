@@ -74,6 +74,35 @@ function swiftGroups(log) {
   if (!xctest.length && !swift.length && groups.length) return groups.sort();
 }
 
+// Each CMake benchmark runs one parallel CTest suite. The number after
+// '#' identifies the program. The fraction counts completions in arrival
+// order, which can differ even on consecutive runs of the same build.
+function ctestPrograms(log, counts) {
+  if (!counts || counts[0] !== 0 || !counts[1]) return;
+  const count = counts[1];
+  const started = new Map();
+  const passed = new Set();
+  let complete = false;
+  for (const line of stripVTControlCharacters(log).split(/\r?\n/)) {
+    if (/^ *Start +\d+:/.test(line)) {
+      const start = /^ *Start +(\d+): (.+)$/.exec(line);
+      if (!start || complete || started.has(start[1])) return;
+      started.set(start[1], start[2]);
+    } else if (/^ *\d+\/\d+ Test\b/.test(line)) {
+      const end = /^ *(\d+)\/(\d+) Test +#(\d+): (.+?) \.+ +Passed +\d+(?:\.\d+)? sec *$/.exec(line);
+      if (!end || complete) return;
+      const [, position, total, id, name] = end;
+      if (started.get(id) !== name || passed.has(name)) return;
+      passed.add(name);
+      if (Number(position) !== passed.size || Number(total) !== count) return;
+    } else if (/^\d+% tests passed,/.test(line)) {
+      if (complete || line !== `100% tests passed, 0 tests failed out of ${count}`) return;
+      complete = true;
+    }
+  }
+  if (complete && count === started.size && count === passed.size) return [...passed].sort();
+}
+
 // Python-Markdown uses unittest. Its total includes skips and expected
 // failures, unlike pytest's pass count. Keep the two kinds of skip distinct
 // when comparing rounds, even though both are saved as skipped.
@@ -448,6 +477,12 @@ function scoreVariants(project, edit, samples, readLog, expected, variants) {
         return omit(`check Rack file summaries in ${kind} round ${round}`);
       }
       const counts = rack ? rack.map((result) => result.total) : logs.map((log) => testCounts(project, log));
+      if (language === 'C' || language === 'C++') {
+        const programs = logs.map((log, i) => ctestPrograms(log, counts[i]));
+        if (!programs[0] || !matchesSuite('CTest', programs)) {
+          return omit(`check CTest program names and outcomes in ${kind} round ${round}`);
+        }
+      }
       if (counts.some((value) => !value)) {
         if (language === 'Swift') return omit(`check Swift test counts in ${kind} round ${round}`);
         if (['Ruby', 'PHP', 'Python'].includes(language)) return omit(`check ${language} summary in ${kind} round ${round}`);

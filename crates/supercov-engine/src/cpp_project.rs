@@ -292,7 +292,7 @@ impl Tree {
         let mut entries = fs::read_dir(&at)
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(unreadable)?;
-        entries.sort_by_key(fs::DirEntry::file_name);
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
         for entry in entries {
             // A name that is no UTF-8 is one no report could write.
             let Ok(name) = entry.file_name().into_string() else {

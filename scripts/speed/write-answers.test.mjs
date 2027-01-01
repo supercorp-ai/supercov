@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { answerPaths, fixtureScope } from './answer-paths.mjs';
+import { answerPaths, evidenceName, fixtureScope } from './answer-paths.mjs';
 import { answerOrder } from './answer-order.mjs';
 import { readAnswers } from './canonical.mjs';
 import { answerChunks } from './write-answers.mjs';
@@ -131,4 +131,16 @@ test('JUnit File parameters retain the fixture, case and verified key across cop
   assert.equal(fixtureScope(scope, '/tmp/other'), scope);
   const external = { ...scope, testId: scope.testId.replace('build/target', 'foreign/target') };
   assert.equal(fixtureScope(external, '/tmp/build'), external);
+});
+
+test('Mocha records keep their test identity across random journal filenames', () => {
+  const name = 'mocha.mcdc.jsonl';
+  assert.equal(evidenceName('mocha-PID-2fe63f93-0.mcdc.jsonl'), name);
+  assert.equal(evidenceName('mocha-PID-0-1a.mcdc.jsonl'), name);
+  for (const path of ['mocha-shard-1-0.mcdc.jsonl', 'server/mocha-PID-0-1.mcdc.jsonl',
+    'mocha-PID-extra-0.mcdc.jsonl', 'mocha-PID-0-1.jsonl', 'mocha.mcdc.jsonl']) {
+    assert.equal(evidenceName(path), path);
+  }
+  assert.equal(evidenceName('node_test-PID-1.mcdc.jsonl'), 'node_test.mcdc.jsonl');
+  assert.equal(evidenceName('vitest-worker-PID-1.mcdc.jsonl'), 'vitest-worker.mcdc.jsonl');
 });
