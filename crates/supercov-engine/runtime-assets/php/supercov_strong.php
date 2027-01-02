@@ -446,16 +446,18 @@ final class PHPUnit_Supercov
         if ($process === false) {
             return 'it did not start';
         }
-        $until = microtime(true) + $job['seconds'];
-        $wait = 500;
+        $began = microtime(true);
+        $until = $began + $job['seconds'];
         while (($status = proc_get_status($process))['running']) {
-            if (microtime(true) > $until) {
+            $now = microtime(true);
+            if ($now > $until) {
                 proc_terminate($process, 9);
                 proc_close($process);
                 return 'time';
             }
-            usleep($wait);
-            $wait = min(10000, $wait * 2);
+            // Most single-test jobs finish soon after PHP starts. Check
+            // those more often and let long jobs keep the same interval.
+            usleep($now - $began < 0.25 ? 2000 : 10000);
         }
         proc_close($process);
         return "it ended with exit code {$status['exitcode']}";
