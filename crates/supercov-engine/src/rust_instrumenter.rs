@@ -410,6 +410,48 @@ fn bare_name(path: &ast::PathExpr) -> Option<ast::NameRef> {
         .and_then(|segment| segment.name_ref())
 }
 
+/// Keep source order within each kind of syntax. The manifest and the
+/// probe numbers both depend on visiting kinds in their original order.
+/// Collecting the nodes up front saves a full tree walk for each kind.
+#[derive(Default)]
+struct FileNodes {
+    statements: Vec<ast::StmtList>,
+    functions: Vec<ast::Fn>,
+    closures: Vec<ast::ClosureExpr>,
+    conditions: Vec<ast::IfExpr>,
+    while_loops: Vec<ast::WhileExpr>,
+    guards: Vec<ast::MatchGuard>,
+    binary_expressions: Vec<ast::BinExpr>,
+    for_loops: Vec<ast::ForExpr>,
+    matches: Vec<ast::MatchExpr>,
+    try_expressions: Vec<ast::TryExpr>,
+    macros: Vec<ast::MacroCall>,
+}
+
+impl FileNodes {
+    fn collect(file: &SourceFile) -> Self {
+        let mut nodes = Self::default();
+        // The first node is the source file itself, even in an empty file.
+        for node in file.syntax().descendants().skip(1) {
+            match node.kind() {
+                SyntaxKind::STMT_LIST => nodes.statements.extend(ast::StmtList::cast(node)),
+                SyntaxKind::FN => nodes.functions.extend(ast::Fn::cast(node)),
+                SyntaxKind::CLOSURE_EXPR => nodes.closures.extend(ast::ClosureExpr::cast(node)),
+                SyntaxKind::IF_EXPR => nodes.conditions.extend(ast::IfExpr::cast(node)),
+                SyntaxKind::WHILE_EXPR => nodes.while_loops.extend(ast::WhileExpr::cast(node)),
+                SyntaxKind::MATCH_GUARD => nodes.guards.extend(ast::MatchGuard::cast(node)),
+                SyntaxKind::BIN_EXPR => nodes.binary_expressions.extend(ast::BinExpr::cast(node)),
+                SyntaxKind::FOR_EXPR => nodes.for_loops.extend(ast::ForExpr::cast(node)),
+                SyntaxKind::MATCH_EXPR => nodes.matches.extend(ast::MatchExpr::cast(node)),
+                SyntaxKind::TRY_EXPR => nodes.try_expressions.extend(ast::TryExpr::cast(node)),
+                SyntaxKind::MACRO_CALL => nodes.macros.extend(ast::MacroCall::cast(node)),
+                _ => {}
+            }
+        }
+        nodes
+    }
+}
+
 /// A file can have many loops over local variables. Look up their names
 /// without walking the whole tree again for each one. Keep declarations of
 /// the same name in source order, including ones in different modules.
@@ -1370,8 +1412,9 @@ impl<'a> RustObligationCollector<'a> {
         matches: &[TextRange],
     ) -> Result<(CoverageManifest, Vec<Vec<String>>), RustInstrumenterError> {
         let root = file.syntax();
+        let nodes = FileNodes::collect(file);
 
-        for list in root.descendants().filter_map(ast::StmtList::cast) {
+        for list in nodes.statements {
             for statement in list.statements() {
                 match statement {
                     ast::Stmt::ExprStmt(statement) => {
@@ -1388,7 +1431,7 @@ impl<'a> RustObligationCollector<'a> {
             }
         }
 
-        for function in root.descendants().filter_map(ast::Fn::cast) {
+        for function in nodes.functions {
             if function.body().is_none() {
                 continue;
             }
@@ -1409,7 +1452,7 @@ impl<'a> RustObligationCollector<'a> {
             );
         }
 
-        for closure in root.descendants().filter_map(ast::ClosureExpr::cast) {
+        for closure in nodes.closures {
             self.point(
                 closure.syntax().text_range(),
                 PointKind::Function,
@@ -1423,12 +1466,12 @@ impl<'a> RustObligationCollector<'a> {
                 .1 = probed_at(closure.syntax()).text_range();
         }
 
-        for expression in root.descendants().filter_map(ast::IfExpr::cast) {
+        for expression in nodes.conditions {
             if let Some(condition) = expression.condition() {
                 self.decision(&condition, "if");
             }
         }
-        for expression in root.descendants().filter_map(ast::WhileExpr::cast) {
+        for expression in nodes.while_loops {
             if let Some(condition) = expression.condition() {
                 self.decision(&condition, "while");
             }
@@ -1438,7 +1481,7 @@ impl<'a> RustObligationCollector<'a> {
                 [("zero", "zero iterations"), ("entered", "entered")],
             );
         }
-        for guard in root.descendants().filter_map(ast::MatchGuard::cast) {
+        for guard in nodes.guards {
             if let Some(condition) = guard.condition() {
                 self.decision(&condition, "match-guard");
             }
@@ -1455,7 +1498,7 @@ impl<'a> RustObligationCollector<'a> {
             self.decision(&expression, "value");
         }
 
-        for binary in root.descendants().filter_map(ast::BinExpr::cast) {
+        for binary in nodes.binary_expressions {
             let kind = match binary.op_kind() {
                 Some(BinaryOp::LogicOp(LogicOp::And)) => "logical-and",
                 Some(BinaryOp::LogicOp(LogicOp::Or)) => "logical-or",
@@ -1476,7 +1519,7 @@ impl<'a> RustObligationCollector<'a> {
         }
 
         let constants = LoopConstants::new(root);
-        for expression in root.descendants().filter_map(ast::ForExpr::cast) {
+        for expression in nodes.for_loops {
             let range = expression.syntax().text_range();
             if expression
                 .iterable()
@@ -1491,7 +1534,7 @@ impl<'a> RustObligationCollector<'a> {
                 );
             }
         }
-        for expression in root.descendants().filter_map(ast::MatchExpr::cast) {
+        for expression in nodes.matches {
             let list = expression
                 .match_arm_list()
                 .expect("a tree parsed without errors has every part its syntax requires");
@@ -1517,7 +1560,7 @@ impl<'a> RustObligationCollector<'a> {
                 }
             }
         }
-        for expression in root.descendants().filter_map(ast::TryExpr::cast) {
+        for expression in nodes.try_expressions {
             self.branch(
                 expression.syntax().text_range(),
                 "try-operator",
@@ -1533,7 +1576,7 @@ impl<'a> RustObligationCollector<'a> {
         let mut macro_names = BTreeSet::new();
         let mut first_macro = None;
         let mut macro_sites = 0;
-        for call in root.descendants().filter_map(ast::MacroCall::cast) {
+        for call in nodes.macros {
             macro_names.insert(
                 call.path()
                     .map_or("?".into(), |path| path.syntax().text().to_string()),
@@ -3556,7 +3599,7 @@ fn probe_insertions(
     } = parsed;
     let tree = parse.tree();
     let root = tree.syntax();
-    let numbers = numeric_constants(root);
+    let nodes = FileNodes::collect(&tree);
     let mut insertions = Vec::new();
     let mut assertion_calls = assertion_calls;
     assertion_calls.sort_unstable_by_key(|call| call.start());
@@ -3678,7 +3721,7 @@ fn probe_insertions(
             ") }".into(),
         );
     };
-    for list in root.descendants().filter_map(ast::StmtList::cast) {
+    for list in nodes.statements {
         for statement in list.statements() {
             // No statement closes its block: the grammar makes an expression
             // that does, without a semicolon before the `}`, the block's tail,
@@ -3769,14 +3812,7 @@ fn probe_insertions(
     if test_file {
         return (insertions, false);
     }
-    let mut identifiers = root
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .filter(|token| token.kind() == SyntaxKind::IDENT)
-        .map(|token| token.text().to_string())
-        .collect::<BTreeSet<_>>();
-
-    for function in root.descendants().filter_map(ast::Fn::cast) {
+    for function in nodes.functions {
         // `cannot_carry_probe` covers `const fn` itself, since a node's own
         // ancestors include the node.
         if cannot_carry_probe(function.syntax()) {
@@ -3800,7 +3836,7 @@ fn probe_insertions(
         );
     }
 
-    for closure in root.descendants().filter_map(ast::ClosureExpr::cast) {
+    for closure in nodes.closures {
         let body = closure
             .body()
             .expect("a tree parsed without errors has every part its syntax requires");
@@ -3832,18 +3868,24 @@ fn probe_insertions(
     // probes below: match arms, short-circuits, loop entries, `?` and
     // decisions record only branch outcomes and conditions. A run that lists
     // its mutants judges them by those probes, so it places them all.
-    let branches = crate::metric_selection::selected().branches || value_probes();
+    if !crate::metric_selection::selected().branches && !value_probes() {
+        return (insertions, skipped_attributed_statement);
+    }
+    let numbers = numeric_constants(root);
+    let mut identifiers = root
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::IDENT)
+        .map(|token| token.text().to_string())
+        .collect::<BTreeSet<_>>();
+
     // Match arms. One `const` per match, at the entry of the enclosing block,
     // names every arm's `not selected` and `selected` IDs in source order;
     // each arm then records itself as selected and every arm before it as
     // passed over, since a match tries its arms in order and stops at the
     // first that fits. The runtime dedupes by ID, so a hot match costs one
     // record per alternative.
-    for expression in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::MatchExpr::cast)
-    {
+    for expression in nodes.matches {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -3926,11 +3968,7 @@ fn probe_insertions(
     // Logical operators: the left operand alone decides whether the right one
     // runs, so wrapping it records the outcome without touching evaluation
     // order. `&&` short-circuits on false, `||` on true.
-    for binary in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::BinExpr::cast)
-    {
+    for binary in nodes.binary_expressions {
         let short_circuits_when = match binary.op_kind() {
             Some(BinaryOp::LogicOp(LogicOp::And)) => false,
             Some(BinaryOp::LogicOp(LogicOp::Or)) => true,
@@ -3977,11 +4015,7 @@ fn probe_insertions(
     // the first `next`, whether the body ran at all. `into_iter` is called
     // where the loop would have called it, on the same expression.
     let constants = LoopConstants::new(root);
-    for expression in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::ForExpr::cast)
-    {
+    for expression in nodes.for_loops {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -4014,11 +4048,7 @@ fn probe_insertions(
     // `while` loops: a flag beside the loop, cleared by the first body entry
     // and read once the loop is over. The condition stays as written, so
     // `while let` is covered too.
-    for expression in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::WhileExpr::cast)
-    {
+    for expression in &nodes.while_loops {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -4033,8 +4063,8 @@ fn probe_insertions(
             expression.syntax().text_range(),
             "while-loop",
         );
-        let flag = allocate_flag_name(file, &expression, &mut identifiers);
-        let range = range_after_attributes(&expression);
+        let flag = allocate_flag_name(file, expression, &mut identifiers);
+        let range = range_after_attributes(expression);
         push_wrapper(
             &mut insertions,
             range,
@@ -4059,11 +4089,7 @@ fn probe_insertions(
     // The try operator: the operand passes through a probe that reads which
     // way `?` will go. Every stable `Try` type is covered by the runtime's
     // `TryProbe` implementations.
-    for expression in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::TryExpr::cast)
-    {
+    for expression in nodes.try_expressions {
         if cannot_carry_probe(expression.syntax()) {
             continue;
         }
@@ -4092,11 +4118,7 @@ fn probe_insertions(
         );
     }
 
-    for expression in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::IfExpr::cast)
-    {
+    for expression in nodes.conditions {
         let condition = expression
             .condition()
             .expect("a tree parsed without errors has every part its syntax requires");
@@ -4124,11 +4146,7 @@ fn probe_insertions(
             &numbers,
         );
     }
-    for expression in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::WhileExpr::cast)
-    {
+    for expression in nodes.while_loops {
         let condition = expression
             .condition()
             .expect("a tree parsed without errors has every part its syntax requires");
@@ -4156,11 +4174,7 @@ fn probe_insertions(
             &numbers,
         );
     }
-    for guard in root
-        .descendants()
-        .filter(|_| branches)
-        .filter_map(ast::MatchGuard::cast)
-    {
+    for guard in nodes.guards {
         // The grammar gives a guard its condition, and a file that does not
         // parse is refused before this.
         let condition = guard
@@ -4183,7 +4197,7 @@ fn probe_insertions(
     // the panic message -- which `#[should_panic(expected = "...")]` tests
     // read -- so the original text is supplied as the message, exactly as
     // the macro would have built it.
-    for arguments in assertions.iter().filter(|_| branches) {
+    for arguments in &assertions {
         let Some(condition) = assertion_condition(root, *arguments) else {
             continue;
         };
@@ -4215,10 +4229,7 @@ fn probe_insertions(
     }
     // `matches!(e, pat)` is a boolean decision wherever it stands; as a
     // condition of an `if` it is already one of that decision's atoms.
-    for expression in standalone_matches(root, &matches, &assertions)
-        .into_iter()
-        .filter(|_| branches)
-    {
+    for expression in standalone_matches(root, &matches, &assertions) {
         let frame_name = allocate_frame_name(file, &expression, "matches", &mut identifiers);
         instrument_decision(
             &mut insertions,
@@ -4230,10 +4241,7 @@ fn probe_insertions(
             &numbers,
         );
     }
-    for expression in value_decisions(root, &assertions)
-        .into_iter()
-        .filter(|_| branches)
-    {
+    for expression in value_decisions(root, &assertions) {
         let frame_name = allocate_frame_name(file, &expression, "value", &mut identifiers);
         instrument_decision(
             &mut insertions,
@@ -6346,6 +6354,20 @@ fn main() {
             assert_eq!(labels, expected, "{iterable}");
             // The adapter is given an ordinal for each outcome it may report.
             assert!(transformed.code.contains("::for_loop("), "{iterable}");
+        }
+    }
+
+    #[test]
+    fn files_without_items_have_no_probes() {
+        for source in ["", "  // No items\n"] {
+            let result =
+                instrument_rust_source("src/lib.rs", source, "crate::__supercov_runtime_v1")
+                    .unwrap();
+            assert_eq!(result.code, source);
+            assert!(result.manifest.points.is_empty());
+            assert!(result.manifest.branches.is_empty());
+            assert!(result.manifest.decisions.is_empty());
+            assert!(result.probes.hits.is_empty());
         }
     }
 
