@@ -29,6 +29,20 @@ Strong mutation for run_ab12 (1 of its 2 mutants, in a.swift): mutation score 10
             with self.assertRaises(ValueError):
                 measured_run(bad)
 
+    def test_progress_can_quote_the_last_swift_testing_summary(self):
+        summary = "✔ Test run with 2 tests in 1 suite passed after 0.001 seconds."
+        progress = (
+            f"[supercov]   starting: the command's last line: \"{summary}\"\n"
+            f"[supercov]   nothing has ended for 2m10s and no test is running: the command's last line: \"{summary}\"\n"
+        )
+        log = self.log.replace("Test run with 2 tests passed.", summary + "\n" + progress)
+        self.assertEqual(measured_run(log), "run_ab12")
+        self.assertEqual(count_tests(log)["bundles"], [[], [2]])
+        for bad in (log.replace(summary, "", 1), log.replace(summary, "Test run with 1 test passed.", 1),
+                    log + "\n" + summary):
+            with self.assertRaises(ValueError):
+                measured_run(bad)
+
     def test_file_and_shared_runs_include_every_requested_verdict_once(self):
         both = [self.hit, self.other]
         self.assertEqual(checked_selection(self.log, both, {"a.swift"}, None), [self.hit])

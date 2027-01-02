@@ -187,7 +187,9 @@ def compare_round(at, report, rows, added, disputes):
 def test_totals(text):
     """Count each bundle once. XCTest prints the same tests under nested suites too."""
     xctest = re.findall(r"^Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\n\s*Executed (\d+) tests?, with", text, re.M)
-    testing = re.findall(r"Test run with (\d+) tests?\b", text)
+    # During a long mutation check, progress can quote the last test summary.
+    output = re.sub(r"^\[supercov\]   .*the command's last line: .*", "", text, flags=re.M)
+    testing = re.findall(r"Test run with (\d+) tests?\b", output)
     sizes = [sorted(map(int, counts)) for counts in (xctest, testing)]
     return {"xctest": sum(sizes[0]), "testing": sum(sizes[1]), "bundles": sizes}
 
