@@ -1,22 +1,9 @@
 #!/usr/bin/env bash
-# One project of the PHP mutation benchmark: the project's usual tool and
-# Supercov on every mutant, taking turns, each round from nothing.
-#
-#   benchmarks/mutation-php/run-job.sh <project> <out-dir> [rounds]
-#
-# PHPUnit projects are compared with Infection in its quickest setup: PHPUnit
-# writes the coverage with PCOV first, and the mutants run without a coverage
-# extension. Pest projects are compared with Pest's own `--mutate`, alone and
-# with `--parallel`; not with `--processes`, which makes Pest count every
-# mutant as tested (pestphp/pest issues 1937 and 2018).
-#
-# Needs PHP 8.5 with Composer and PCOV (installed, not enabled), git, jq, and
-# Python 3, SUPERCOV_BIN and the engine test binary beside it as export-php-edits.
+# Run both PHP schedulers against the same tests and dependencies.
 set -euo pipefail
 
 project="$1"
 out="$(mkdir -p "$2" && cd "$2" && pwd)"
-rounds="${3:-1}"
 here="$(cd "$(dirname "$0")" && pwd)"
 jobs="${JOBS:-$(nproc)}"
 work="$(mktemp -d)"
@@ -50,21 +37,10 @@ case "$project" in
   termwind) perl -0pi -e 's{<filter>.*</filter>}{<source><include><directory suffix=".php">./src</directory></include></source>}s' phpunit.xml ;;
 esac
 if [ "$tool" = pest ]; then command=(vendor/bin/pest); else command=(vendor/bin/phpunit); fi
+command=(php -d disable_functions=pcntl_fork "${command[@]}")
 if [ "$project" = php-parser ]; then
   while read -r file; do filter+=(--file "$file"); done < <(find lib -name '*.php' ! -name Php7.php ! -name Php8.php)
 fi
-
-if [ "$tool" = infection ]; then
-  mkdir "$work/infection"
-  (cd "$work/infection" && composer init -q --name=benchmark/infection \
-    && composer config allow-plugins.infection/extension-installer true \
-    && composer require -q infection/infection:0.35.16)
-  jq -n --arg source "$source" --argjson excludes "$excludes" \
-    '{source: ({directories: [$source]} + if $excludes == [] then {} else {excludes: $excludes} end), mutators: {"@default": true}}' > infection.json
-fi
-mkdir "$work/pcov"
-printf 'extension=pcov.so\npcov.enabled=1\npcov.directory=%s\n' "$PWD/$source" > "$work/pcov/90.ini"
-with_pcov() { PHP_INI_SCAN_DIR=":$work/pcov" "$@"; }
 
 git add -A
 git -c user.name=benchmark -c user.email=benchmark@localhost commit -q --allow-empty -m benchmark
@@ -77,47 +53,33 @@ seconds() {
   to=$(date +%s.%N)
   jq -nc --arg tool "$tool" --argjson round "$round" --arg step "$step" --argjson exit "$status" \
     --argjson seconds "$(echo "$to - $from" | bc)" '$ARGS.named' | tee -a "$out/times.jsonl"
-}
-
-infection() {
-  local fresh exclude=()
-  fresh="$(mktemp -d)"
-  mkdir "$fresh/coverage" "$fresh/tmp"
-  [ "$project" != diff ] || exclude=(--exclude-source-from-xml-coverage)
-  seconds infection "$1" coverage "$out/infection-coverage-$1.log" with_pcov php vendor/bin/phpunit \
-    --coverage-xml="$fresh/coverage/coverage-xml" --log-junit="$fresh/coverage/junit.xml" "${exclude[@]}"
-  seconds infection "$1" mutants "$out/infection-$1.log" env TMPDIR="$fresh/tmp" php "$work/infection/vendor/bin/infection" \
-    --configuration=infection.json --threads="$jobs" --skip-initial-tests --coverage="$fresh/coverage" \
-    --no-progress --no-interaction --logger-github=false --logger-json="$out/infection-$1.json"
-  # It ends with 0 or, below a score, with 1: what it writes says that it ran.
-  [ -s "$out/infection-$1.json" ] || { tail -40 "$out/infection-$1.log" >&2; exit 1; }
-}
-
-pest() {
-  seconds pest-parallel "$1" mutants "$out/pest-parallel-$1.log" with_pcov php vendor/bin/pest --mutate --everything --covered-only --parallel
-  seconds pest "$1" mutants "$out/pest-$1.log" with_pcov php vendor/bin/pest --mutate --everything --covered-only
+  return "$status"
 }
 
 supercov() {
+  local SUPERCOV_BIN="$RUNNER_TEMP/bin/$2"
   # What an earlier round recorded is out of the way.
   [ ! -d .supercov ] || mv .supercov "$work/supercov-before-$1"
   # Its time to measure and its time for the mutants.
   seconds supercov "$1" coverage "$out/supercov-coverage-$1.log" env SUPERCOV_MUTANTS=1 "$SUPERCOV_BIN" -- "${command[@]}" --fail-on-risky --fail-on-warning
-  seconds supercov "$1" mutants "$out/supercov-$1.log" env SUPERCOV_STRONG_JOBS="$jobs" "$SUPERCOV_BIN" runs latest mutants test --json "${filter[@]}"
+  seconds supercov "$1" mutants "$out/supercov-$1.log" env SUPERCOV_STRONG_JOBS="$jobs" "$SUPERCOV_BIN" runs latest mutants test --json ${filter[@]+"${filter[@]}"}
   "$SUPERCOV_BIN" runs latest mutants --format jsonl --output "$work/all-$1.jsonl" > /dev/null
   jq -c --argjson excludes "$excludes" '.file as $file | select(any($excludes[]; . as $each | $file | endswith($each)) | not)' "$work/all-$1.jsonl" > "$out/supercov-$1.jsonl"
+  python3 -B "$here/control-record.py" "$SUPERCOV_BIN" "$out" "$1"
 }
 
 : > "$out/times.jsonl"
 { nproc; lscpu | grep 'Model name'; php -v; composer show 2>/dev/null | grep -E '^(phpunit/phpunit|pestphp/pest) '; } > "$out/machine.txt"
-# Once untimed: what an earlier run leaves in caches is there for both.
-with_pcov php "${command[@]}" > "$out/plain.log" 2>&1
-for ((round = 0; round < rounds; round++)); do
-  if ((round % 2)); then supercov "$round"; "$tool" "$round"; else "$tool" "$round"; supercov "$round"; fi
-done
-# Use the actual replacement bytes. The public replacement can be just
-# the operator inside a larger expression. Composer has to be set up first.
-SUPERCOV_INFECTION_PARITY="$PWD:$source=$out/edits.jsonl" \
-  "$(dirname "$SUPERCOV_BIN")/export-php-edits" the_mutants_of_named_projects --ignored
-python3 "$here/compare.py" "$project" "$tool" "$out" "$rounds" > "$out/summary.json"
-cat "$out/summary.json"
+
+git rev-parse HEAD > "$out/workspace.txt"
+git rev-parse HEAD^ > "$out/revision.txt"
+sha256sum composer.lock > "$out/dependencies.txt"
+cp "$RUNNER_TEMP/bin/"*.sha256 "$RUNNER_TEMP/bin/"*.commit "$out/"
+"${command[@]}" > "$out/plain.log" 2>&1
+# One warm-up for each binary. Then run one pair in each order.
+supercov 0 before
+supercov 1 candidate
+supercov 2 before
+supercov 3 candidate
+supercov 4 candidate
+supercov 5 before
