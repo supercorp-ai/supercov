@@ -29,6 +29,11 @@ use crate::owned_evidence::{
 /// What ran outside a program's tests is called, after the program's name.
 const OUTSIDE: &str = "#<outside every test>";
 
+/// Earlier builds could run a program linked without the requested probes
+/// or mutation switches. Neither its measurements nor its verdicts can be
+/// reused, even on an unchanged checkout.
+pub(crate) const CPP_FRONTEND_VERSION: &str = "cpp-owned-v2";
+
 /// The runners by the numbers the hooks report as, 0 for programs that nothing
 /// names a test of, then what names a program or a script as one test.
 const RUNNERS: [&str; 9] = [
@@ -66,7 +71,7 @@ pub fn cpp_declaration() -> FrontendRunDeclaration {
     FrontendRunDeclaration {
         protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
         frontend_id: "supercov-cpp".into(),
-        frontend_version: "cpp-owned-v1".into(),
+        frontend_version: CPP_FRONTEND_VERSION.into(),
         language: "cpp".into(),
         structural_source: StructuralSource::OwnedProbes,
         runners: RUNNERS.iter().map(runner).collect(),

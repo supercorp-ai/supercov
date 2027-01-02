@@ -229,6 +229,142 @@ fn assert_verdicts(verdicts: &BTreeMap<String, String>) {
     );
 }
 
+/// Both changes run before the tests. The first test catches a missing
+/// return. The second fails only once, regardless of the changed value.
+#[test]
+fn a_single_indirect_failure_does_not_kill_a_php_mutant() {
+    let Some(php) = php() else {
+        return;
+    };
+    let source = r#"<?php
+function score($value) {
+    return !$value;
+}
+"#;
+    let tests = r#"<?php
+score(false);
+return [
+    'Direct::test' => function () { return is_bool(score(true)); },
+    'Stream::test' => function () {
+        $path = getenv('ATTEMPTS');
+        file_put_contents($path, "x", FILE_APPEND);
+        return strlen(file_get_contents($path)) !== 3;
+    },
+];
+"#;
+    let project = project(
+        "php-indirect",
+        &[("src/w.php", source), ("tests/tests.php", tests)],
+    );
+    let command = [
+        "mutants",
+        "--",
+        &php,
+        "-d",
+        "disable_functions=pcntl_fork",
+        "tests/suite.php",
+    ];
+    // Count across the measured run, the control and the mutant, each in
+    // its own copy of the project.
+    let counter = Project::empty("php-attempts");
+    let path = counter.root.join("attempts");
+    project.supercov_with(
+        &command,
+        &[
+            ("SUPERCOV_STRONG_JOBS", "1"),
+            ("ATTEMPTS", path.to_str().unwrap()),
+        ],
+    );
+    let results = verdicts(&project);
+    assert_eq!(
+        those(&results, "error"),
+        ["3:12-3:19:LogicalNot:$value"],
+        "{results:?}"
+    );
+    assert_eq!(
+        those(&results, "killed"),
+        ["3:5-3:20:ReturnRemoval:removed"],
+        "{results:?}"
+    );
+}
+
+/// A change to subtraction makes amount(2) zero, so the second test
+/// passes even without setup. With the original code it needs setup.
+/// Neither change to the integer should be killed by that missing step.
+#[test]
+fn a_php_mutant_that_masks_missing_setup_is_not_a_control() {
+    let Some(php) = php() else {
+        return;
+    };
+    let source = r#"<?php
+function setupValue()
+{
+    return true;
+}
+function amount($n)
+{
+    return $n + 2;
+}
+"#;
+    let tests = r#"<?php
+$ready = false;
+return [
+    'W::setup' => function () use (&$ready) {
+        $ready = setupValue();
+        return $ready === true;
+    },
+    'W::amount' => function () use (&$ready) {
+        $value = amount(2);
+        return is_int($value) && ($ready || $value === 0);
+    },
+];
+"#;
+    // The two tests belong to one class.
+    let suite = SUITE.replace("'/tests.php', $number]", "'/tests.php', 0]");
+    let project = project(
+        "php-order",
+        &[
+            ("src/w.php", source),
+            ("tests/tests.php", tests),
+            ("tests/suite.php", &suite),
+        ],
+    );
+    let command = ["mutants", "--", &php, "tests/suite.php"];
+    project
+        .supercov_with(&command, &[("SUPERCOV_STRONG_JOBS", "1")])
+        .succeeds();
+    let results = verdicts(&project);
+    assert_eq!(
+        those(&results, "survived"),
+        [
+            "8:12-8:18:Plus:-",
+            "8:17-8:18:DecrementInteger:1",
+            "8:17-8:18:IncrementInteger:3",
+        ],
+        "{results:?}"
+    );
+    assert_eq!(those(&results, "killed").len(), 3, "{results:?}");
+
+    // Even on the same files, earlier runs could have credited a kill
+    // to the test that ran without its setup. Check again just once.
+    let first = project.latest();
+    let file = format!(".supercov/runs/{first}/run.json");
+    let mut run: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+    let old = "supercov-php-php-owned-v1";
+    assert_ne!(run["integrity"]["instrumenterVersion"], old);
+    run["integrity"]["instrumenterVersion"] = old.into();
+    project.write(&file, &run.to_string());
+    let fresh = project.supercov_with(&command, &[("SUPERCOV_STRONG_JOBS", "1")]);
+    contains_all(&fresh.stderr(), &["PHP mutant(s) in 1 file(s)"]);
+    assert!(!fresh.succeeds().contains("kept from"));
+    let second = project.latest();
+    assert_ne!(first, second);
+    assert_eq!(verdicts(&project), results);
+    let again = project.supercov(&command).succeeds();
+    assert!(again.contains("ran 0 mutant(s)"), "{again}");
+    assert_eq!(project.latest(), second);
+}
+
 /// Every mutant has the verdict its tests give it, whether PHP forks for each
 /// or starts the command again, in one process or several. Verdicts that
 /// nothing changed are not reached again.

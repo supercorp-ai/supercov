@@ -136,7 +136,7 @@ impl FrontendIntegrityInputs {
     pub fn embedded_cpp() -> Self {
         Self {
             language: "cpp".into(),
-            version: "cpp-owned-v1".into(),
+            version: crate::cpp_evidence::CPP_FRONTEND_VERSION.into(),
             root: PathBuf::from("."),
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),
@@ -148,7 +148,7 @@ impl FrontendIntegrityInputs {
     pub fn embedded_php() -> Self {
         Self {
             language: "php".into(),
-            version: "php-owned-v1".into(),
+            version: crate::php_evidence::PHP_FRONTEND_VERSION.into(),
             root: PathBuf::from("."),
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),

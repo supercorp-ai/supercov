@@ -5,7 +5,8 @@
 //! whether they pass. Then each mutant runs the tests that reached it, the
 //! quick ones first, until one fails. That it failed counts once the same
 //! tests are known to pass in the same order without the mutant: where
-//! nothing says so yet, a run without one does.
+//! nothing says so yet, a run without one does. A failure from a test
+//! that did not itself run the changed code must also repeat.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -110,6 +111,8 @@ pub(super) enum Finding {
         why: String,
     },
     Survived,
+    /// Two runs of the mutant disagreed on an indirect failure.
+    Inconsistent,
     /// No test of the suite can say anything.
     Nothing {
         why: String,
@@ -146,6 +149,8 @@ struct Trial {
     then: Vec<(ListId, bool)>,
     /// Whether a process that ran it was lost.
     again: bool,
+    /// An indirect failure needs the same test to fail again in this order.
+    repeat: Option<(Outcome, Box<[Option<usize>]>)>,
     tests: u64,
     ms: u64,
 }
@@ -167,7 +172,10 @@ enum Task {
         again: bool,
     },
     /// The start of a list without a mutant, for the doubts it settles.
-    Control(u64),
+    Control {
+        key: u64,
+        length: usize,
+    },
     /// Whole classes without a mutant, in the place of a list whose tests
     /// do not pass in its order.
     Settle(ListId),
@@ -188,6 +196,9 @@ struct List {
     whole: Option<ListId>,
     /// The trials that wait for it, if it is being settled.
     settling: Option<Vec<Trial>>,
+    /// The whole list passed in order without a mutant. A fresh process
+    /// and a fork of a loaded suite can see different setup.
+    confirmed: [bool; 2],
     rounds: u32,
     hopeless: bool,
 }
@@ -247,17 +258,15 @@ impl Lists {
     }
 }
 
-/// A hash of which tests ran, in order, after each of them.
-fn trail(cold: bool, ran: &[Option<usize>]) -> Vec<u64> {
+/// A hash of which tests ran, in order, after each of them. A failed
+/// mutant needs only the last hash, even for thousands of tests.
+fn trail(cold: bool, ran: &[Option<usize>]) -> impl Iterator<Item = u64> {
     let mut hasher = DefaultHasher::new();
     cold.hash(&mut hasher);
-    let known = ran.iter().flatten();
-    known
-        .map(|test| {
-            test.hash(&mut hasher);
-            hasher.finish()
-        })
-        .collect()
+    ran.iter().flatten().map(move |test| {
+        test.hash(&mut hasher);
+        hasher.finish()
+    })
 }
 
 /// The same for a process that ran no test of a list.
@@ -378,6 +387,9 @@ impl Round {
         }
         let task = self.urgent.pop_front().or_else(|| self.queue.pop_front());
         match task {
+            Some((Task::Control { key, .. }, _)) if self.passing.contains(&key) => {
+                Next::Know(self.confirmed(key))
+            }
             Some((task, job)) => {
                 self.next += 1;
                 self.running.insert(self.next, (task, job.clone()));
@@ -450,6 +462,7 @@ impl Round {
                     cold,
                     then,
                     again: false,
+                    repeat: None,
                     tests: 0,
                     ms: 0,
                 },
@@ -539,8 +552,8 @@ impl Round {
                 self.shared(stage, job.list, &answer);
                 Vec::new()
             }
-            Task::Control(key) => self.controlled(key, &job, &answer),
-            Task::Settle(list) => self.settled(list, &job, &answer),
+            Task::Control { key, .. } => self.controlled(key, &job, &answer),
+            Task::Settle(list) => self.settled(list, &answer),
             Task::Trial(trial) => self.tried(trial, answer),
         }
     }
@@ -585,8 +598,8 @@ impl Round {
                 self.shared(stage, job.list, &gone);
                 Vec::new()
             }
-            Task::Control(key) => self.controlled(key, &job, &gone),
-            Task::Settle(list) => self.settled(list, &job, &gone),
+            Task::Control { key, .. } => self.controlled(key, &job, &gone),
+            Task::Settle(list) => self.settled(list, &gone),
         }
     }
 
@@ -595,7 +608,9 @@ impl Round {
         let ended = answer.outcome == Outcome::Passed;
         let last_try = stage == Stage::Class;
         if ended && answer.failed.is_empty() {
-            self.passing.extend(trail(false, &answer.ran));
+            // A worker without fork starts a fresh process for every job,
+            // including this first run of the original tests.
+            self.passing.extend(trail(answer.cold, &answer.ran));
             // It failed while others ran beside it, and not alone.
             self.one_at_a_time |= stage == Stage::Alone;
         }
@@ -641,6 +656,20 @@ impl Round {
     fn tried(&mut self, mut trial: Trial, answer: Answer) -> Vec<Found> {
         trial.tests += answer.ran.len() as u64;
         trial.ms += answer.ms;
+        let last = answer.ran.last().copied().flatten();
+        if let Some((outcome, order)) = trial.repeat.take() {
+            let finding = if (trial.cold, outcome, &*order)
+                == (answer.cold, answer.outcome, answer.ran.as_slice())
+            {
+                Finding::Killed {
+                    by: last,
+                    why: answer.why,
+                }
+            } else {
+                Finding::Inconsistent
+            };
+            return vec![self.found(&trial, finding)];
+        }
         let own_file = self.wanted[trial.wanted].own_file;
         if answer.cold && !trial.cold {
             self.never_forks |= !own_file;
@@ -648,10 +677,10 @@ impl Round {
             trial.then.retain(|(list, _)| !own_file && *list != done);
         }
         trial.cold = answer.cold;
-        let last = answer.ran.last().copied().flatten();
         let finding = match answer.outcome {
             Outcome::Passed => {
-                self.passing.extend(trail(answer.cold, &answer.ran));
+                // A mutant can mask a failure caused by the order of the tests.
+                // Only a run without a mutant can establish a passing order.
                 let never_forks = self.never_forks;
                 trial.then.retain(|(_, cold)| *cold || !never_forks);
                 if !trial.then.is_empty() {
@@ -670,39 +699,84 @@ impl Round {
                 why: answer.why,
             },
         };
-        let keys = trail(answer.cold, &answer.ran);
-        let key = keys.last().copied();
+        let key = trail(answer.cold, &answer.ran).last();
         let key = key.unwrap_or_else(|| at_once(answer.cold, trial.list));
-        if self.passing.contains(&key) {
-            return vec![self.found(&trial, finding)];
-        }
         let until = answer.ran.iter().rev().find_map(|test| *test);
-        let mut job = self.mutated(trial.list, None, answer.cold);
-        job.until = until;
-        let doubts = self.doubts.entry(key).or_default();
-        if doubts.is_empty() {
-            self.urgent.push_back((Task::Control(key), job));
+        let length = answer.ran.len();
+        if let Finding::Killed { by: Some(test), .. } = finding
+            && self.wanted[trial.wanted].others.contains(&test)
+        {
+            trial.repeat = Some((answer.outcome, answer.ran.into_boxed_slice()));
         }
-        doubts.push(Doubt { trial, finding });
+        if self.passing.contains(&key) {
+            return self.checked(Doubt { trial, finding }).into_iter().collect();
+        }
+        if !self.doubts.contains_key(&key) {
+            let mut job = self.mutated(trial.list, None, answer.cold);
+            job.until = until;
+            self.queue_control(key, job, length);
+        }
+        self.doubts
+            .entry(key)
+            .or_default()
+            .push(Doubt { trial, finding });
         Vec::new()
+    }
+
+    /// A later failure in the same list can ask for more of the same tests.
+    /// Check the longest order first. Only the tests that actually passed
+    /// without a mutant will count toward any shorter check.
+    fn queue_control(&mut self, key: u64, job: Job, length: usize) {
+        let control = Task::Control { key, length };
+        if job.until.is_none() || job.until == self.lists.tests(job.list).last().copied() {
+            self.urgent.push_back((control, job));
+            return;
+        }
+        // Keep both the scan and the wait short even for a very large file.
+        let ahead = self
+            .queue
+            .iter()
+            .take(16)
+            .take_while(|(task, next)| {
+                next.list == job.list
+                    && next.cold == job.cold
+                    && !matches!(task, Task::Control { length: other, .. } if *other < length)
+            })
+            .count();
+        self.queue.insert(ahead, (control, job));
+    }
+
+    fn take_doubts(&mut self, key: u64) -> Vec<Doubt> {
+        self.doubts.remove(&key).expect("a control has its doubts")
+    }
+
+    fn checked(&mut self, doubt: Doubt) -> Option<Found> {
+        if doubt.trial.repeat.is_some() {
+            self.queue_trial(doubt.trial, true);
+            return None;
+        }
+        Some(self.found(&doubt.trial, doubt.finding))
+    }
+
+    fn confirmed(&mut self, key: u64) -> Vec<Found> {
+        self.take_doubts(key)
+            .into_iter()
+            .filter_map(|doubt| self.checked(doubt))
+            .collect()
     }
 
     /// Takes in how a list went without a mutant, up to where one failed.
     fn controlled(&mut self, key: u64, job: &Job, answer: &Answer) -> Vec<Found> {
-        let doubts = self.doubts.remove(&key).expect("a control has its doubts");
         let there = job
             .until
             .is_none_or(|test| answer.ran.contains(&Some(test)));
-        if answer.outcome == Outcome::Passed && there {
+        if answer.outcome == Outcome::Passed && there && job.cold == answer.cold {
             self.passing.extend(trail(answer.cold, &answer.ran));
             self.passing.insert(key);
-            let settled = doubts.into_iter();
-            return settled
-                .map(|doubt| self.found(&doubt.trial, doubt.finding))
-                .collect();
+            return self.confirmed(key);
         }
-        let doubts = doubts.into_iter();
-        doubts
+        self.take_doubts(key)
+            .into_iter()
             .filter_map(|doubt| self.with_whole_classes(doubt.trial))
             .collect()
     }
@@ -710,6 +784,8 @@ impl Round {
     /// Has a mutant whose tests do not pass in this order run them as the
     /// suite does, their classes whole.
     fn with_whole_classes(&mut self, mut trial: Trial) -> Option<Found> {
+        // This order also failed without a mutant. Its failure is no evidence.
+        trial.repeat = None;
         let list = &self.lists.all[trial.list];
         let whole = match list.whole {
             Some(whole) => whole,
@@ -726,11 +802,12 @@ impl Round {
                 whole
             }
         };
+        let expanded = trial.list != whole;
         trial.list = whole;
-        self.settle(trial)
+        self.settle(trial, expanded)
     }
 
-    fn settle(&mut self, trial: Trial) -> Option<Found> {
+    fn settle(&mut self, trial: Trial, expanded: bool) -> Option<Found> {
         let whole = trial.list;
         let list = &mut self.lists.all[whole];
         let mut candidates = self.wanted[trial.wanted].candidates.iter();
@@ -742,11 +819,20 @@ impl Round {
             waiting.push(trial);
             return None;
         }
+        // The same missing setup can affect many mutants. Run each
+        // with that setup, without spending a retry on another control.
+        // If this very order failed, it needs a fresh check.
+        let confirmed = &mut list.confirmed[usize::from(trial.cold)];
+        if expanded && *confirmed {
+            self.queue_trial(trial, true);
+            return None;
+        }
+        *confirmed = false;
         list.rounds += 1;
         // Known to pass by now, or tried often enough.
         if list.rounds > 20 {
             list.hopeless = true;
-            return self.settle(trial);
+            return self.settle(trial, false);
         }
         let cold = trial.cold;
         list.settling = Some(vec![trial]);
@@ -760,7 +846,7 @@ impl Round {
         None
     }
 
-    fn settled(&mut self, list: ListId, job: &Job, answer: &Answer) -> Vec<Found> {
+    fn settled(&mut self, list: ListId, answer: &Answer) -> Vec<Found> {
         let waiting = self.lists.all[list].settling.take();
         let waiting = waiting.expect("a list is settled for somebody");
         let ran = answer.ran.iter().zip(&answer.needs);
@@ -774,7 +860,12 @@ impl Round {
             _ => answer.ran.last().copied().flatten().into_iter().collect(),
         };
         if answer.outcome == Outcome::Passed && wrong.is_empty() {
-            self.passing.extend(trail(job.cold, &answer.ran));
+            self.lists.all[list].confirmed[usize::from(answer.cold)] = answer
+                .ran
+                .iter()
+                .copied()
+                .eq(left.iter().copied().map(Some));
+            self.passing.extend(trail(answer.cold, &answer.ran));
             // The command would fail for what is no failure of a test's.
             self.strict &= answer.strict;
             let waiting = waiting.into_iter();
@@ -790,10 +881,13 @@ impl Round {
         let waiting = waiting.into_iter();
         waiting
             .filter_map(|trial| {
-                self.settle(Trial {
-                    list: next,
-                    ..trial
-                })
+                self.settle(
+                    Trial {
+                        list: next,
+                        ..trial
+                    },
+                    false,
+                )
             })
             .collect()
     }

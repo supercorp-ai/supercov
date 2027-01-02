@@ -112,6 +112,7 @@ struct Judged {
     tests: u64,
     ms: u64,
     survives: bool,
+    inconsistent: bool,
     why: Option<String>,
     written: bool,
 }
@@ -390,6 +391,12 @@ impl Pass<'_> {
                     judged.survives = true;
                     None
                 }
+                Finding::Inconsistent => {
+                    // A different suite can still kill this mutant. Passing
+                    // that suite cannot resolve the conflicting runs.
+                    judged.inconsistent = true;
+                    None
+                }
                 Finding::Nothing { why } => {
                     judged.why = Some(why);
                     None
@@ -416,7 +423,10 @@ impl Pass<'_> {
     /// Writes what comes of a mutant that no test failed for.
     fn settle(&self, mutant: &Mutant, judged: &Judged) {
         let cost = (judged.tests, judged.ms);
-        if judged.survives {
+        if judged.inconsistent {
+            let why = "the same test did not fail twice with the mutant";
+            self.write(&mutant.id, "error", None, cost, Some(why));
+        } else if judged.survives {
             self.write(&mutant.id, "survived", None, cost, None);
         } else {
             self.write(&mutant.id, "error", None, cost, judged.why.as_deref());
