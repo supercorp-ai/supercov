@@ -316,6 +316,32 @@ fn what_is_no_failure() {
     assert_eq!(found[&3], Finding::Survived);
 }
 
+/// A change can hide a failure caused by the order of the tests.
+/// Only a run of the original can confirm a failure of the next change.
+#[test]
+fn a_passing_mutant_is_not_a_control() {
+    // Test 1 needs test 0, unless the first change masks the problem.
+    let does = |run: Run| match (run.test, run.mutant) {
+        (1, Some(0)) => Passes,
+        (1, _) if !run.before.contains(&0) => Fails,
+        (1, Some(2)) => Fails,
+        _ => Passes,
+    };
+    let mutants = vec![
+        wanted(0, &[1]),
+        wanted(1, &[1]),
+        wanted(2, &[1]),
+        wanted(3, &[0]),
+    ];
+    let mut suite = Suite::of(&[0, 0], mutants, 1, does);
+    let found = suite.run();
+    assert_eq!(found[&0], Finding::Survived);
+    assert_eq!(found[&1], Finding::Survived);
+    assert_eq!(found[&2], killed(1));
+    assert_eq!(suite.jobs_of(Some(1)), [vec![1], vec![0, 1]]);
+    assert_eq!(suite.jobs_of(Some(2)), [vec![1], vec![0, 1]]);
+}
+
 /// A failure in an order nobody has run without a mutant is looked at
 /// again: here the order alone makes the test fail.
 #[test]

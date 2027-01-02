@@ -229,6 +229,64 @@ fn assert_verdicts(verdicts: &BTreeMap<String, String>) {
     );
 }
 
+/// A change to subtraction makes amount(2) zero, so the second test
+/// passes even without setup. With the original code it needs setup.
+/// Neither change to the integer should be killed by that missing step.
+#[test]
+fn a_php_mutant_that_masks_missing_setup_is_not_a_control() {
+    let Some(php) = php() else {
+        return;
+    };
+    let source = r#"<?php
+function setupValue()
+{
+    return true;
+}
+function amount($n)
+{
+    return $n + 2;
+}
+"#;
+    let tests = r#"<?php
+$ready = false;
+return [
+    'W::setup' => function () use (&$ready) {
+        $ready = setupValue();
+        return $ready === true;
+    },
+    'W::amount' => function () use (&$ready) {
+        $value = amount(2);
+        return is_int($value) && ($ready || $value === 0);
+    },
+];
+"#;
+    // The two tests belong to one class.
+    let suite = SUITE.replace("'/tests.php', $number]", "'/tests.php', 0]");
+    let project = project(
+        "php-order",
+        &[
+            ("src/w.php", source),
+            ("tests/tests.php", tests),
+            ("tests/suite.php", &suite),
+        ],
+    );
+    let command = ["mutants", "--", &php, "tests/suite.php"];
+    project
+        .supercov_with(&command, &[("SUPERCOV_STRONG_JOBS", "1")])
+        .succeeds();
+    let results = verdicts(&project);
+    assert_eq!(
+        those(&results, "survived"),
+        [
+            "8:12-8:18:Plus:-",
+            "8:17-8:18:DecrementInteger:1",
+            "8:17-8:18:IncrementInteger:3",
+        ],
+        "{results:?}"
+    );
+    assert_eq!(those(&results, "killed").len(), 3, "{results:?}");
+}
+
 /// Every mutant has the verdict its tests give it, whether PHP forks for each
 /// or starts the command again, in one process or several. Verdicts that
 /// nothing changed are not reached again.

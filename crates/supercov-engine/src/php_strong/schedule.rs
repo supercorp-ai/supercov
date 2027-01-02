@@ -651,7 +651,8 @@ impl Round {
         let last = answer.ran.last().copied().flatten();
         let finding = match answer.outcome {
             Outcome::Passed => {
-                self.passing.extend(trail(answer.cold, &answer.ran));
+                // A mutant can mask a failure caused by the order of the tests.
+                // Only a run without a mutant can establish a passing order.
                 let never_forks = self.never_forks;
                 trial.then.retain(|(_, cold)| *cold || !never_forks);
                 if !trial.then.is_empty() {
