@@ -397,6 +397,66 @@ fn a_class_that_does_not_pass_whole() {
     assert_eq!(found[&1], Finding::Survived);
 }
 
+/// Every change needs the whole class. A passing run of that class can
+/// confirm them all, however many changes there are.
+#[test]
+fn a_passing_class_is_still_available_after_twenty_mutants() {
+    let does = |run: Run| match (run.test, run.mutant) {
+        (1, _) if !run.before.contains(&0) => Fails,
+        (1, Some(30)) => Fails,
+        _ => Passes,
+    };
+    for anew in [false, true] {
+        let mutants = (0..31).map(|i| wanted(i, &[1])).collect();
+        let mut suite = Suite::of(&[0, 0], mutants, 1, does);
+        suite.anew = anew;
+        let found = suite.run();
+        for i in 0..30 {
+            assert_eq!(found[&i], Finding::Survived);
+        }
+        assert_eq!(found[&30], killed(1));
+        for i in 0..31 {
+            assert_eq!(suite.jobs_of(Some(i)), [vec![1], vec![0, 1]]);
+        }
+        // Once to recover test 0 at the start, then once to confirm
+        // the failing order with both tests back in the class.
+        let controls = suite.jobs_of(None);
+        assert_eq!(
+            controls.iter().filter(|v| v.as_slice() == [0, 1]).count(),
+            2
+        );
+    }
+}
+
+/// A suite built with a mutant on can prepare its tests differently.
+/// Check the original class in both modes, once each.
+#[test]
+fn a_fork_cannot_confirm_a_fresh_suite() {
+    let does = |run: Run| {
+        if run.test == 1 && !run.before.contains(&0) {
+            Fails
+        } else {
+            Passes
+        }
+    };
+    let changes = (0..3).map(|id| Wanted {
+        before_tests: true,
+        ..wanted(id, &[1])
+    });
+    let mut suite = Suite::of(&[0, 0], changes.collect(), 1, does);
+    let found = suite.run();
+    for i in 0..3 {
+        assert_eq!(found[&i], Finding::Survived);
+    }
+    let controls = suite
+        .jobs
+        .iter()
+        .filter(|(mutant, tests, _)| mutant.is_none() && tests == &[0, 1])
+        .map(|(_, _, cold)| *cold)
+        .collect::<Vec<_>>();
+    assert_eq!(controls, [false, false, true]);
+}
+
 /// Where the order goes on breaking something else, it is given up.
 #[test]
 fn rounds_without_an_end() {

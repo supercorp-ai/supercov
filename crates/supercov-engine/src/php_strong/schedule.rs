@@ -188,6 +188,9 @@ struct List {
     whole: Option<ListId>,
     /// The trials that wait for it, if it is being settled.
     settling: Option<Vec<Trial>>,
+    /// The whole list passed in order without a mutant. A fresh process
+    /// and a fork of a loaded suite can see different setup.
+    confirmed: [bool; 2],
     rounds: u32,
     hopeless: bool,
 }
@@ -727,11 +730,12 @@ impl Round {
                 whole
             }
         };
+        let expanded = trial.list != whole;
         trial.list = whole;
-        self.settle(trial)
+        self.settle(trial, expanded)
     }
 
-    fn settle(&mut self, trial: Trial) -> Option<Found> {
+    fn settle(&mut self, trial: Trial, expanded: bool) -> Option<Found> {
         let whole = trial.list;
         let list = &mut self.lists.all[whole];
         let mut candidates = self.wanted[trial.wanted].candidates.iter();
@@ -743,11 +747,20 @@ impl Round {
             waiting.push(trial);
             return None;
         }
+        // The same missing setup can affect many mutants. Run each
+        // with that setup, without spending a retry on another control.
+        // If this very order failed, it needs a fresh check.
+        let confirmed = &mut list.confirmed[usize::from(trial.cold)];
+        if expanded && *confirmed {
+            self.queue_trial(trial, true);
+            return None;
+        }
+        *confirmed = false;
         list.rounds += 1;
         // Known to pass by now, or tried often enough.
         if list.rounds > 20 {
             list.hopeless = true;
-            return self.settle(trial);
+            return self.settle(trial, false);
         }
         let cold = trial.cold;
         list.settling = Some(vec![trial]);
@@ -775,6 +788,11 @@ impl Round {
             _ => answer.ran.last().copied().flatten().into_iter().collect(),
         };
         if answer.outcome == Outcome::Passed && wrong.is_empty() {
+            self.lists.all[list].confirmed[usize::from(answer.cold)] = answer
+                .ran
+                .iter()
+                .copied()
+                .eq(left.iter().copied().map(Some));
             self.passing.extend(trail(job.cold, &answer.ran));
             // The command would fail for what is no failure of a test's.
             self.strict &= answer.strict;
@@ -791,10 +809,13 @@ impl Round {
         let waiting = waiting.into_iter();
         waiting
             .filter_map(|trial| {
-                self.settle(Trial {
-                    list: next,
-                    ..trial
-                })
+                self.settle(
+                    Trial {
+                        list: next,
+                        ..trial
+                    },
+                    false,
+                )
             })
             .collect()
     }
