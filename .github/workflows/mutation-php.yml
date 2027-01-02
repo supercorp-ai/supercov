@@ -1,17 +1,6 @@
-name: PHP mutation validation
+name: PHP mutation control checks
 
-# Infection 0.35.16 on PHPUnit projects and Pest's own mutation testing on Pest
-# projects, against Supercov, on the public projects in
-# benchmarks/mutation-php/jobs.json: one project per runner, the tools in
-# turns. See docs/design/php-mutation.md.
-
-on:
-  push:
-    branches: [bench/mutation-php]
-    paths:
-      - .github/workflows/mutation-php.yml
-      - benchmarks/mutation-php/**
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
   contents: read
@@ -20,111 +9,77 @@ concurrency:
   group: mutation-php-${{ github.ref }}
   cancel-in-progress: true
 
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      projects: ${{ steps.projects.outputs.projects }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: before, commit: 'b8d8ede0f4eb9684df61860a609d2c316b820fc7' }
+          - { name: candidate, commit: '033f070d9cd9d66010ccd0438e8551ab5e38acf6' }
     steps:
       - uses: actions/checkout@v6
-      - id: projects
-        run: |
-          echo "projects=$(jq -c .projects benchmarks/mutation-php/jobs.json)" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ matrix.commit }}
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: mutation-php
-      - run: python3 -B -m unittest discover -s benchmarks/mutation-php
-      - run: cargo build --release -p supercov
+      - run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.commit }}"
+          cargo build --locked --release -p supercov
+          mkdir timed-cli
+          cp target/release/supercov "timed-cli/${{ matrix.name }}"
+          cd timed-cli
+          git -C .. rev-parse HEAD > "${{ matrix.name }}.commit"
+          sha256sum "${{ matrix.name }}" > "${{ matrix.name }}.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: supercov
-          path: target/release/supercov
-          retention-days: 3
-
-  # Only the timed binary needs release optimization. Build the edit
-  # exporter independently so it does not delay the start of the rounds.
-  edits:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - name: Build the PHP edit list exporter from the same commit
-        run: |
-          cargo test -p supercov-engine --lib --no-run --message-format json > "$RUNNER_TEMP/build.jsonl"
-          exporter=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build.jsonl")
-          cp "$exporter" "$RUNNER_TEMP/export-php-edits"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: export-php-edits
-          path: ${{ runner.temp }}/export-php-edits
+          name: cli-${{ matrix.name }}
+          path: timed-cli/
           retention-days: 3
 
   project:
-    needs: [build, edits]
+    needs: build
     name: ${{ matrix.project }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
-        include: ${{ fromJSON(needs.build.outputs.projects) }}
+        project: [psr7, php-parser, pennant, termwind, period]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.5"
           coverage: none
           tools: composer
-          # PHP's settings for development: sebastian/diff's suite warns without
-          # them, and a suite that warns anyway cannot catch a mutant by a warning.
           ini-values: memory_limit=-1, error_reporting=-1, display_errors=1, display_startup_errors=1, zend.assertions=1, assert.exception=1
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # On the runner already, and enabled only where a tool's coverage needs it.
-      - run: test -f "$(php -r 'echo ini_get("extension_dir");')/pcov.so"
       - uses: actions/download-artifact@v4
         with:
-          name: supercov
+          pattern: cli-*
+          merge-multiple: true
           path: ${{ runner.temp }}/bin
-      - uses: actions/download-artifact@v4
-        with:
-          name: export-php-edits
-          path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/supercov" "$RUNNER_TEMP/bin/export-php-edits"
-      - run: SUPERCOV_BIN="$RUNNER_TEMP/bin/supercov" benchmarks/mutation-php/run-job.sh ${{ matrix.project }} out ${{ matrix.rounds }}
+      - run: |
+          cd "$RUNNER_TEMP/bin"
+          test "$(cat before.commit)" = b8d8ede0f4eb9684df61860a609d2c316b820fc7
+          test "$(cat candidate.commit)" = 033f070d9cd9d66010ccd0438e8551ab5e38acf6
+          sha256sum -c *.sha256
+          chmod +x before candidate
+      - run: bash benchmarks/mutation-php/run-job.sh ${{ matrix.project }} out
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: ${{ matrix.project }}
           path: out
-
-  summary:
-    needs: project
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: results
-      - run: |
-          for summary in results/*/summary.json; do
-            echo "### $(jq -r .project "$summary")"
-            echo '```json'
-            cat "$summary"
-            echo '```'
-          done | tee -a "$GITHUB_STEP_SUMMARY"
