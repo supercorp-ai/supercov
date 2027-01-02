@@ -41,6 +41,49 @@ def sources(directory):
             and "target" not in path.relative_to(directory).parts}
 
 
+def prepared(copied, edit):
+    # The engine source digest contributes to the manifest token, crate stamps
+    # and Cargo selection. Keep the raw hashes and these exact values as well.
+    raw = sources(copied)
+    assert edit in raw and "Cargo.lock" in raw
+    collector = ".supercov/recorder/collector.rs"
+    declaration = rb'const TOKEN: &\[u8\] = b"([0-9a-f]{12})";'
+    token, = re.findall(declaration, (copied / collector).read_bytes())
+    selection = None
+    stamps = {}
+    canonical = dict(raw)
+    for name in raw:
+        if not name.endswith(".rs"):
+            continue
+        text = (copied / name).read_bytes()
+        if token not in text:
+            continue
+        found, = re.findall(declaration, text)
+        assert found == token
+        if name != collector:
+            suffix = hashlib.sha256(name.encode()).hexdigest()[:12].encode()
+            for symbol in [b"__supercov_region_", b"__supercov_clear_"]:
+                assert text.count(symbol + token + suffix + b"()") == 1
+            pattern = rb'(native::Collector::new\(COMPILED, \(\d+, )(\d+)(\)\);)'
+            (_, stamp, _), = re.findall(pattern, text)
+            assert 0 < int(stamp) < 2**64 and int(stamp) % 2
+            stamps[name] = stamp.decode()
+            text = re.sub(pattern, rb'\g<1>STAMP\g<3>', text)
+            key, = re.findall(rb'option_env!\("(SUPERCOV_BUILD_[0-9a-f]{64})"\)', text)
+            assert selection is None or selection == key
+            selection = key
+            assert text.count(key) == 1
+            text = text.replace(key, b"SUPERCOV_BUILD_SELECTION")
+        for prefix in [b'const TOKEN: &[u8] = b"', b'SUPERCOV_RUST_EVIDENCE_DIR_',
+                       b'extern crate supercov_collector_', b'__supercov_region_', b'__supercov_clear_']:
+            text = text.replace(prefix + token, prefix + b'TOKEN')
+        assert token not in text, name
+        canonical[name] = hashlib.sha256(text).hexdigest()
+    assert stamps
+    return {"sources": canonical, "raw": raw, "token": token.decode(),
+            "selection": selection.decode(), "stamps": stamps}
+
+
 def collect(root, binary, command, edit):
     def measure():
         result = subprocess.run([binary, "--", *command.split()], cwd=root, stdout=subprocess.PIPE,
@@ -50,10 +93,8 @@ def collect(root, binary, command, edit):
             result.check_returncode()
         tests, = re.findall(r"Rust coverage: (\d+) test\(s\)", result.stdout)
         copied = root / ".supercov/workspaces/workspace" / root.name
-        files = sources(copied)
-        assert int(tests) and edit in files and "Cargo.lock" in files
-        assert ".supercov/recorder/collector.rs" in files
-        return {"sources": files, "tests": int(tests)}
+        assert int(tests)
+        return {"tests": int(tests), **prepared(copied, edit)}
 
     original = measure()
     with (root / edit).open("a") as out:
@@ -83,7 +124,6 @@ def compare(project, binaries, temp):
         a, b = before[case]["sources"], after[case]["sources"]
         differences = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
         print(name, case, len(a), len(b), differences, flush=True)
-    assert before == after
     return {"revision": revision, "input": inputs, "results": rows}
 
 
@@ -95,3 +135,9 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as folder:
             data["projects"][project[0]] = compare(project, tools, Path(folder).resolve())
         Path("prepared.json").write_text(json.dumps(data, indent=2) + "\n")
+    for project in data["projects"].values():
+        before, after = project["results"].values()
+        for case in before:
+            assert before[case]["sources"] == after[case]["sources"]
+            assert before[case]["tests"] == after[case]["tests"]
+            assert before[case]["stamps"].keys() == after[case]["stamps"].keys()
