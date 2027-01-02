@@ -384,8 +384,8 @@ fn in_global_allocator_impl(node: &ra_ap_syntax::SyntaxNode) -> bool {
 /// the adapters that keep every item. Such a loop has no
 /// zero-iterations outcome to observe, as a match's last arm has no skipped
 /// one; the JavaScript instrumenter reads array literals the same way.
-fn never_empty(iterable: &ast::Expr) -> bool {
-    never_empty_naming(iterable, true)
+fn never_empty(iterable: &ast::Expr, constants: &LoopConstants<'_>) -> bool {
+    never_empty_naming(iterable, Some(constants))
 }
 
 /// A decimal integer literal's value, its `_`s and type suffix dropped.
@@ -410,48 +410,69 @@ fn bare_name(path: &ast::PathExpr) -> Option<ast::NameRef> {
         .and_then(|segment| segment.name_ref())
 }
 
-/// The values of every `const` and `static` named `name` in the file that
-/// holds `node`.
-fn constant_bodies(node: &ast::Expr, name: &ast::NameRef) -> impl Iterator<Item = ast::Expr> {
-    let file = node.syntax().ancestors().last();
-    let file = file.expect("a node is among its own ancestors");
-    let name = name.text().to_string();
-    file.descendants().filter_map(move |item| {
-        let (named, body) = match_constant(item)?;
-        (named.text() == name).then_some(body).flatten()
-    })
+/// A file can have many loops over local variables. Look up their names
+/// without walking the whole tree again for each one. Keep declarations of
+/// the same name in source order, including ones in different modules.
+struct LoopConstants<'a> {
+    root: &'a ra_ap_syntax::SyntaxNode,
+    index: std::cell::OnceCell<BTreeMap<String, Vec<ast::Expr>>>,
+}
+
+impl<'a> LoopConstants<'a> {
+    fn new(root: &'a ra_ap_syntax::SyntaxNode) -> Self {
+        Self {
+            root,
+            index: Default::default(),
+        }
+    }
+
+    fn bodies(&self, name: &ast::NameRef) -> &[ast::Expr] {
+        let index = self.index.get_or_init(|| {
+            let mut values = BTreeMap::<String, Vec<ast::Expr>>::new();
+            let items = self.root.descendants().filter_map(ast::Item::cast);
+            for (name, body) in items.filter_map(match_constant) {
+                values
+                    .entry(name.text().to_string())
+                    .or_default()
+                    .extend(body);
+            }
+            values
+        });
+        index.get(name.text()).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// A `const` or `static` item a bare name can refer to: its name and
 /// value. `const _` has no name, and an associated one (in an `impl` or a
 /// `trait`) is reached only through a path. A `static` of a file that parses
 /// is named.
-fn match_constant(item: ra_ap_syntax::SyntaxNode) -> Option<(ast::Name, Option<ast::Expr>)> {
+fn match_constant(item: ast::Item) -> Option<(ast::Name, Option<ast::Expr>)> {
     if item
+        .syntax()
         .parent()
         .is_some_and(|parent| parent.kind() == SyntaxKind::ASSOC_ITEM_LIST)
     {
         return None;
     }
-    if let Some(constant) = ast::Const::cast(item.clone()) {
-        return Some((constant.name()?, constant.body()));
+    match item {
+        ast::Item::Const(constant) => Some((constant.name()?, constant.body())),
+        ast::Item::Static(item) => Some((item.name().expect("a static is named"), item.body())),
+        _ => None,
     }
-    let item = ast::Static::cast(item)?;
-    Some((item.name().expect("a static is named"), item.body()))
 }
 
 /// [`never_empty`], following a constant's name when `constants` is set: a
 /// constant's own value is read without, so a cycle ends.
-fn never_empty_naming(iterable: &ast::Expr, constants: bool) -> bool {
+fn never_empty_naming(iterable: &ast::Expr, constants: Option<&LoopConstants<'_>>) -> bool {
     use ast::RangeItem;
     // A bound written as a decimal integer, or, by its bare name, a
     // `const` of this file that is one: `1..=MOST_COPIES`.
     let integer = |bound: Option<ast::Expr>| match bound {
         Some(ast::Expr::Literal(literal)) => literal_integer(&literal),
-        Some(ast::Expr::PathExpr(path)) if constants => {
+        Some(ast::Expr::PathExpr(path)) => {
             let name = bare_name(&path)?;
-            constant_bodies(iterable, &name).find_map(|body| match body {
-                ast::Expr::Literal(literal) => literal_integer(&literal),
+            constants?.bodies(&name).iter().find_map(|body| match body {
+                ast::Expr::Literal(literal) => literal_integer(literal),
                 _ => None,
             })
         }
@@ -480,8 +501,13 @@ fn never_empty_naming(iterable: &ast::Expr, constants: bool) -> bool {
                     .is_some_and(|inner| never_empty_naming(&inner, constants))
         }
         // A `const` or `static` of this file, by its bare name.
-        ast::Expr::PathExpr(path) if constants => bare_name(path).is_some_and(|name| {
-            constant_bodies(iterable, &name).any(|body| never_empty_naming(&body, false))
+        ast::Expr::PathExpr(path) => constants.is_some_and(|constants| {
+            bare_name(path).is_some_and(|name| {
+                constants
+                    .bodies(&name)
+                    .iter()
+                    .any(|body| never_empty_naming(body, None))
+            })
         }),
         ast::Expr::MethodCallExpr(call)
             if call
@@ -1449,11 +1475,12 @@ impl<'a> RustObligationCollector<'a> {
             );
         }
 
+        let constants = LoopConstants::new(root);
         for expression in root.descendants().filter_map(ast::ForExpr::cast) {
             let range = expression.syntax().text_range();
             if expression
                 .iterable()
-                .is_some_and(|iterable| never_empty(&iterable))
+                .is_some_and(|iterable| never_empty(&iterable, &constants))
             {
                 self.branch(range, "for-loop", [("entered", "entered")]);
             } else {
@@ -3949,6 +3976,7 @@ fn probe_insertions(
     // `for` loops: the iterable passes through an adapter that records, on
     // the first `next`, whether the body ran at all. `into_iter` is called
     // where the loop would have called it, on the same expression.
+    let constants = LoopConstants::new(root);
     for expression in root
         .descendants()
         .filter(|_| branches)
@@ -3965,7 +3993,7 @@ fn probe_insertions(
         // adapter is given its entry ordinal for both, and the first is
         // never reported.
         let entered = hit_ordinal(&format!("{id}:entered"));
-        let zero = if never_empty(&iterable) {
+        let zero = if never_empty(&iterable, &constants) {
             entered
         } else {
             hit_ordinal(&format!("{id}:zero"))
@@ -6318,6 +6346,39 @@ fn main() {
             assert_eq!(labels, expected, "{iterable}");
             // The adapter is given an ordinal for each outcome it may report.
             assert!(transformed.code.contains("::for_loop("), "{iterable}");
+        }
+    }
+
+    /// Bounds with the same spelling can change between files or edits.
+    #[test]
+    fn loops_share_only_the_constants_of_their_file() {
+        for (limit, outcomes) in [(3, 1), (0, 2)] {
+            let source = format!(
+                "const LIMIT: usize = {limit};
+                 static VALUES: [u8; 1] = [1];
+                 fn visit(end: usize) {{
+                     for _ in 0..LIMIT {{}}
+                     for _ in 0..end {{}}
+                     for _ in VALUES.iter() {{}}
+                     for _ in LIMIT..4 {{}}
+                     for _ in 0..LIMIT {{}}
+                 }}"
+            );
+            let result =
+                instrument_rust_source("src/lib.rs", &source, "crate::__supercov_runtime_v1")
+                    .unwrap();
+            let mut loops = result
+                .manifest
+                .branches
+                .iter()
+                .filter(|branch| branch.kind == "for-loop")
+                .collect::<Vec<_>>();
+            loops.sort_by_key(|branch| branch.line);
+            let counts = loops
+                .iter()
+                .map(|branch| branch.alternatives.len())
+                .collect::<Vec<_>>();
+            assert_eq!(counts, [outcomes, 2, 1, 1, outcomes]);
         }
     }
 
