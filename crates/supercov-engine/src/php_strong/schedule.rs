@@ -167,7 +167,10 @@ enum Task {
         again: bool,
     },
     /// The start of a list without a mutant, for the doubts it settles.
-    Control(u64),
+    Control {
+        key: u64,
+        length: usize,
+    },
     /// Whole classes without a mutant, in the place of a list whose tests
     /// do not pass in its order.
     Settle(ListId),
@@ -381,6 +384,9 @@ impl Round {
         }
         let task = self.urgent.pop_front().or_else(|| self.queue.pop_front());
         match task {
+            Some((Task::Control { key, .. }, _)) if self.passing.contains(&key) => {
+                Next::Know(self.confirmed(key))
+            }
             Some((task, job)) => {
                 self.next += 1;
                 self.running.insert(self.next, (task, job.clone()));
@@ -542,7 +548,7 @@ impl Round {
                 self.shared(stage, job.list, &answer);
                 Vec::new()
             }
-            Task::Control(key) => self.controlled(key, &job, &answer),
+            Task::Control { key, .. } => self.controlled(key, &job, &answer),
             Task::Settle(list) => self.settled(list, &job, &answer),
             Task::Trial(trial) => self.tried(trial, answer),
         }
@@ -588,7 +594,7 @@ impl Round {
                 self.shared(stage, job.list, &gone);
                 Vec::new()
             }
-            Task::Control(key) => self.controlled(key, &job, &gone),
+            Task::Control { key, .. } => self.controlled(key, &job, &gone),
             Task::Settle(list) => self.settled(list, &job, &gone),
         }
     }
@@ -680,33 +686,64 @@ impl Round {
         if self.passing.contains(&key) {
             return vec![self.found(&trial, finding)];
         }
-        let until = answer.ran.iter().rev().find_map(|test| *test);
-        let mut job = self.mutated(trial.list, None, answer.cold);
-        job.until = until;
-        let doubts = self.doubts.entry(key).or_default();
-        if doubts.is_empty() {
-            self.urgent.push_back((Task::Control(key), job));
+        if !self.doubts.contains_key(&key) {
+            let mut job = self.mutated(trial.list, None, answer.cold);
+            job.until = answer.ran.iter().rev().find_map(|test| *test);
+            self.queue_control(key, job, answer.ran.len());
         }
-        doubts.push(Doubt { trial, finding });
+        self.doubts
+            .entry(key)
+            .or_default()
+            .push(Doubt { trial, finding });
         Vec::new()
+    }
+
+    /// A later failure in the same list can ask for more of the same tests.
+    /// Check the longest order first. Only the tests that actually passed
+    /// without a mutant will count toward any shorter check.
+    fn queue_control(&mut self, key: u64, job: Job, length: usize) {
+        let control = Task::Control { key, length };
+        if job.until.is_none() || job.until == self.lists.tests(job.list).last().copied() {
+            self.urgent.push_back((control, job));
+            return;
+        }
+        // Keep both the scan and the wait short even for a very large file.
+        let ahead = self
+            .queue
+            .iter()
+            .take(16)
+            .take_while(|(task, next)| {
+                next.list == job.list
+                    && next.cold == job.cold
+                    && !matches!(task, Task::Control { length: other, .. } if *other < length)
+            })
+            .count();
+        self.queue.insert(ahead, (control, job));
+    }
+
+    fn take_doubts(&mut self, key: u64) -> Vec<Doubt> {
+        self.doubts.remove(&key).expect("a control has its doubts")
+    }
+
+    fn confirmed(&mut self, key: u64) -> Vec<Found> {
+        self.take_doubts(key)
+            .into_iter()
+            .map(|doubt| self.found(&doubt.trial, doubt.finding))
+            .collect()
     }
 
     /// Takes in how a list went without a mutant, up to where one failed.
     fn controlled(&mut self, key: u64, job: &Job, answer: &Answer) -> Vec<Found> {
-        let doubts = self.doubts.remove(&key).expect("a control has its doubts");
         let there = job
             .until
             .is_none_or(|test| answer.ran.contains(&Some(test)));
         if answer.outcome == Outcome::Passed && there {
             self.passing.extend(trail(answer.cold, &answer.ran));
             self.passing.insert(key);
-            let settled = doubts.into_iter();
-            return settled
-                .map(|doubt| self.found(&doubt.trial, doubt.finding))
-                .collect();
+            return self.confirmed(key);
         }
-        let doubts = doubts.into_iter();
-        doubts
+        self.take_doubts(key)
+            .into_iter()
             .filter_map(|doubt| self.with_whole_classes(doubt.trial))
             .collect()
     }

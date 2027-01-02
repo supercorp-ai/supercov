@@ -760,3 +760,50 @@ fn a_control_that_ends_early() {
     let whole = suite.round.lists.of(vec![0, 1]);
     assert_eq!(suite.round.settled(whole, &job, &answer), []);
 }
+
+/// The other tests of the class ran after 0 in the suite. Here they run
+/// without it. Only one check of that order is needed, even if the first
+/// mutant fails before the others.
+#[test]
+fn a_longer_passing_control_confirms_the_shorter_orders() {
+    for failures in [[1, 2, 3], [2, 1, 3], [1, 3, 2]] {
+        let mut mutants = failures.map(|n| wanted(n, &[1, 2, 3, 4])).to_vec();
+        mutants.push(wanted(0, &[0]));
+        let mut suite = Suite::of(&[0; 5], mutants, 1, |run| {
+            if run.mutant == Some(run.test) && run.test != 0 {
+                Fails
+            } else {
+                Passes
+            }
+        });
+        let found = suite.run();
+        assert_eq!(found[&0], Finding::Survived);
+        for n in failures {
+            assert_eq!(found[&n], killed(n));
+            assert_eq!(suite.jobs_of(Some(n)), [(1..=n).collect::<Vec<_>>()]);
+        }
+        assert_eq!(suite.jobs_of(None), [vec![0, 1, 2, 3, 4], vec![1, 2, 3]]);
+    }
+}
+
+/// A failure late in the unmutated run cannot settle even its first test.
+/// Check the shorter order separately and retry the other mutant with setup.
+#[test]
+fn a_longer_failing_control_leaves_the_shorter_check_to_run() {
+    let mutants = vec![
+        wanted(1, &[1, 2, 3]),
+        wanted(2, &[1, 2, 3]),
+        wanted(0, &[0]),
+    ];
+    let mut suite = Suite::of(&[0; 4], mutants, 1, |run| match (run.mutant, run.test) {
+        (Some(1), 1) => Fails,
+        (_, 2) if !run.before.contains(&0) => Fails,
+        _ => Passes,
+    });
+    let found = suite.run();
+    assert_eq!(found[&0], Finding::Survived);
+    assert_eq!(found[&1], killed(1));
+    assert_eq!(found[&2], Finding::Survived);
+    assert_eq!(suite.jobs_of(Some(2)), [vec![1, 2], vec![0, 1, 2, 3]]);
+    assert!(suite.jobs_of(None).contains(&vec![1]));
+}
