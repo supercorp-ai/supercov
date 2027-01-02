@@ -26,7 +26,10 @@ use crate::cpp_project::{
 use crate::cpp_strong::Again;
 use crate::fault_fs as fs;
 use crate::frontend_protocol::validate_frontend_report_request;
-use crate::integrity::{FrontendIntegrityInputs, create_explicit_run_integrity};
+use crate::integrity::{
+    ExplicitIntegrityInputs, FrontendIntegrityInputs, GitBeside, capture_run_inputs,
+    create_explicit_run_integrity,
+};
 use crate::lifecycle::{
     ProjectLock, finalize_published_run, note_kept_evidence, publish_archived_run,
     recover_abandoned_runs, remove_scratch_tree_deferred, remove_stored_tree_deferred,
@@ -86,19 +89,19 @@ pub fn current_cpp_integrity(
     // fault-site: cpp-run.current-cpp-integrity
     let root = canonicalize_simplified(root).map_err(said)?;
     let files = discover_cpp_files(&root, source_roots.is_some())?;
-    integrity_of(&root, &files, command, source_roots)
+    let inputs = project_inputs(&files, command, source_roots);
+    create_explicit_run_integrity(&root, &inputs, &FrontendIntegrityInputs::embedded_cpp())
+        .map_err(said)
 }
 
-fn integrity_of(
-    root: &Path,
+fn project_inputs(
     files: &CppFiles,
     command: &[String],
     source_roots: Option<&[String]>,
-) -> Result<RunIntegrity, String> {
+) -> ExplicitIntegrityInputs {
     let mut inputs = cpp_integrity_inputs(files, command);
     fold_roots_into_configuration(&mut inputs.execution_configuration, source_roots);
-    create_explicit_run_integrity(root, &inputs, &FrontendIntegrityInputs::embedded_cpp())
-        .map_err(said)
+    inputs
 }
 
 /// What the project's code and tests are.
@@ -343,6 +346,7 @@ impl InCopy<'_> {
         files: CppFiles,
         diagnostics: &mut dyn Write,
         recorded_in: &std::cell::RefCell<Option<PathBuf>>,
+        before_build: impl FnOnce(),
     ) -> Result<RanInCopy, String> {
         let (root, lock) = (self.root, self.lock);
         let adapter_started = Instant::now();
@@ -472,6 +476,7 @@ impl InCopy<'_> {
         }
         made.and_then(|()| state.keep_json("digests.json", &project.digests))
             .and_then(|()| state.keep_json("place.json", &place))?;
+        before_build();
         let adapter_setup_ms = (elapsed_ms(adapter_started) - workspace_preparation_ms).max(0.0);
         let _ = writeln!(
             diagnostics,
@@ -698,13 +703,13 @@ pub fn run_direct_cpp(
         let adapter_started = Instant::now();
         let ambient = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
         let source_roots = configured_source_roots(&ambient);
+        // Git can read the checkout while the copy is prepared. Finish
+        // before any command of the project can change what git sees.
+        let git = GitBeside::of(&root);
         let files = discover_cpp_files(&root, source_roots.is_some())?;
-        let paths = cpp_integrity_inputs(&files, &request.command).assertion_paths();
-        let (source_inputs, integrity) = crate::threads::both(
-            || crate::source_capture::capture(&root, "cpp", paths),
-            || integrity_of(&root, &files, &request.command, source_roots.as_deref()),
-        );
-        let (source_inputs, integrity) = (source_inputs?, integrity?);
+        let inputs = project_inputs(&files, &request.command, source_roots.as_deref());
+        let (source_inputs, mut integrity) =
+            capture_run_inputs(&root, &inputs, &FrontendIntegrityInputs::embedded_cpp())?;
         let copy = InCopy {
             root: &root,
             command: &request.command,
@@ -716,7 +721,9 @@ pub fn run_direct_cpp(
         };
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         let adapter_ms = elapsed_ms(adapter_started);
-        let ran = copy.run(files, diagnostics, &recorded_in)?;
+        let ran = copy.run(files, diagnostics, &recorded_in, || {
+            integrity.git = git.said();
+        })?;
         let publication_started = ran.ended;
         let (measured, recorded, exit_code) = (ran.measured, ran.recorded, ran.exit_code);
         let mut run = build_frontend_run(OwnedRunInputs {

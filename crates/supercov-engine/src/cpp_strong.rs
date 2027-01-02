@@ -241,7 +241,7 @@ fn prepared(
         mutates: true,
         keeps_outputs: false,
     };
-    let ran = copy.run(files, diagnostics, &std::cell::RefCell::new(None))?;
+    let ran = copy.run(files, diagnostics, &std::cell::RefCell::new(None), || {})?;
     ran.state.forget_evidence(root);
     let again = ran.state.json(AGAIN);
     Ok((ran.workspace, ran.state, again))
