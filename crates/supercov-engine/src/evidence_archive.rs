@@ -12,7 +12,7 @@ use crate::{
 use std::{
     borrow::Cow,
     collections::BTreeSet,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -958,11 +958,42 @@ fn schema_version_from_magic(magic: &[u8]) -> Result<u32, EvidenceArchiveError> 
 }
 
 pub fn read_archive_schema_version(path: &Path) -> Result<u32, EvidenceArchiveError> {
-    let input = BufReader::new(fs::open(path)?);
+    read_schema(BufReader::new(fs::open(path)?))
+}
+
+fn read_schema(input: impl BufRead) -> Result<u32, EvidenceArchiveError> {
     let mut decoder = GzDecoder::new(input);
-    let mut magic = vec![0; EVIDENCE_ARCHIVE_MAGIC.len()];
+    let mut magic = [0; EVIDENCE_ARCHIVE_MAGIC.len()];
     read_exact_or_truncated(&mut decoder, &mut magic, "magic")?;
     schema_version_from_magic(&magic)
+}
+
+// Enough for the magic in a typical archive, including its gzip header.
+const PREFIX_BYTES: usize = 128;
+
+/// One run inventory often has the same start to every archive. Remember
+/// one prefix only if those bytes alone decoded the complete magic. Every
+/// file is opened and compared afresh. Its contents still need their own
+/// validation when read.
+#[derive(Default)]
+pub(crate) struct ArchiveHeaders(std::sync::OnceLock<[u8; PREFIX_BYTES]>);
+
+impl ArchiveHeaders {
+    pub(crate) fn check(&self, path: &Path) -> Result<(), EvidenceArchiveError> {
+        let mut input = BufReader::with_capacity(PREFIX_BYTES, fs::open(path)?);
+        if let Some(prefix) = input.fill_buf()?.first_chunk::<PREFIX_BYTES>() {
+            if let Some(known) = self.0.get() {
+                if prefix == known {
+                    return Ok(());
+                }
+            } else if read_schema(&prefix[..]).is_ok() {
+                let _ = self.0.set(*prefix);
+                return Ok(());
+            }
+        }
+        // A short read, an unfamiliar prefix or a long gzip header.
+        read_schema(input).map(|_| ())
+    }
 }
 
 /// The header of an archive's gzip member, the one `GzBuilder` writes at the
@@ -1033,6 +1064,47 @@ mod tests {
         let path = root.join("archive.gz");
         fs::write(&path, gzip(bytes)).unwrap();
         path
+    }
+
+    #[test]
+    fn a_shared_archive_prefix_must_itself_establish_the_schema() {
+        let root = temporary_directory("prefix");
+        let checks = ArchiveHeaders::default();
+        let mut text = EVIDENCE_ARCHIVE_MAGIC.as_bytes().to_vec();
+        text.extend(0..=255);
+        let path = write_compressed(&root, &text);
+        let bytes = fs::read(&path).unwrap();
+        checks.check(&path).unwrap();
+        assert_eq!(checks.0.get().unwrap(), &bytes[..PREFIX_BYTES]);
+        checks.check(&path).unwrap();
+        fs::write(&path, &bytes[..12]).unwrap();
+        assert!(checks.check(&path).is_err());
+        text[0] ^= 1;
+        write_compressed(&root, &text);
+        assert!(matches!(
+            checks.check(&path),
+            Err(EvidenceArchiveError::InvalidMagic)
+        ));
+        assert!(checks.check(&root.join("missing")).is_err());
+        assert!(checks.check(&root).is_err());
+
+        let long = ArchiveHeaders::default();
+        let named = |text: &[u8]| {
+            let mut out = GzBuilder::new()
+                .filename(vec![b'x'; 200])
+                .write(Vec::new(), Compression::fast());
+            out.write_all(text).unwrap();
+            out.finish().unwrap()
+        };
+        fs::write(&path, named(EVIDENCE_ARCHIVE_MAGIC.as_bytes())).unwrap();
+        long.check(&path).unwrap();
+        assert!(long.0.get().is_none());
+        fs::write(&path, named(&text)).unwrap();
+        assert!(matches!(
+            long.check(&path),
+            Err(EvidenceArchiveError::InvalidMagic)
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// No sources make no entries, and an archive of none has no manifest.

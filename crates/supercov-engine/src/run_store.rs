@@ -21,7 +21,7 @@ use crate::{
         ArchiveReportRequest, CoverageReport, ExitCodeInput, ReportError, TestFilter,
         analyze_coverage_archive,
     },
-    evidence_archive::read_archive_schema_version,
+    evidence_archive::ArchiveHeaders,
     query_index::{QueryIndex, QueryIndexError, write_query_index},
 };
 
@@ -652,18 +652,26 @@ pub const PARTS_DIRECTORY: &str = "parts";
 /// One of the runs `run` was merged from, as the merge kept it, or else as
 /// the store still holds it.
 pub fn merged_part(inventory: &RunInventory, run: &StoredRun, id: &str) -> Option<StoredRun> {
-    load_run(&run.directory.join(PARTS_DIRECTORY).join(id), id)
-        .ok()
-        .or_else(|| {
-            inventory
-                .runs
-                .iter()
-                .find(|stored| stored.id == id)
-                .cloned()
-        })
+    load_run(
+        &run.directory.join(PARTS_DIRECTORY).join(id),
+        id,
+        &ArchiveHeaders::default(),
+    )
+    .ok()
+    .or_else(|| {
+        inventory
+            .runs
+            .iter()
+            .find(|stored| stored.id == id)
+            .cloned()
+    })
 }
 
-fn load_run(directory: &Path, entry: &str) -> Result<StoredRun, RunStoreError> {
+fn load_run(
+    directory: &Path,
+    entry: &str,
+    headers: &ArchiveHeaders,
+) -> Result<StoredRun, RunStoreError> {
     if !valid_run_id(entry) {
         return Err(RunStoreError::InvalidRun("run directory name"));
     }
@@ -693,7 +701,8 @@ fn load_run(directory: &Path, entry: &str) -> Result<StoredRun, RunStoreError> {
     }
     // An archive reads only under the current schema's magic, which the
     // metadata was required to name above: reading it is the whole check.
-    read_archive_schema_version(&evidence_path)
+    headers
+        .check(&evidence_path)
         .map_err(|_| RunStoreError::InvalidRun("raw evidence archive"))?;
     Ok(StoredRun {
         id: entry.into(),
@@ -742,9 +751,10 @@ pub fn discover_runs(project_root: &Path) -> Result<RunInventory, RunStoreError>
     }
     // Each run's own files are read: a store of a few hundred runs, read one
     // after another, was most of the time each new run took to publish.
+    let headers = ArchiveHeaders::default();
     let loaded =
         crate::threads::parallel_map_up_to(&entries, entries.len().div_ceil(16), |(path, name)| {
-            load_run(path, name)
+            load_run(path, name, &headers)
         });
     for ((_, entry), loaded) in entries.into_iter().zip(loaded) {
         match loaded {
@@ -2358,6 +2368,19 @@ mod tests {
         };
         fs::write(metadata_path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
         discover_runs(root).unwrap().runs.remove(0)
+    }
+
+    #[test]
+    fn a_merge_can_still_find_an_original_part_in_the_inventory() {
+        let root = temporary_directory("original-part");
+        create_run(&root, "first");
+        create_run(&root, "merged");
+        let inventory = discover_runs(&root).unwrap();
+        let merged = select_run(&inventory, Some("merged")).unwrap();
+        let part = merged_part(&inventory, merged, "first").unwrap();
+        assert_eq!(part.directory, root.join(".supercov/runs/first"));
+        assert!(merged_part(&inventory, merged, "gone").is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
