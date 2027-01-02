@@ -735,6 +735,46 @@ fn escaped(text: &str) -> String {
     letters.collect()
 }
 
+/// Swift Testing compiles each filter and tries it against the tests in the
+/// bundle. Share the start of nearby names in small groups. Keep the opening
+/// parenthesis in each alternative so e.g. run() cannot select runMore().
+fn swift_filters<'a>(names: impl Iterator<Item = &'a str>) -> Vec<OsString> {
+    let names = names
+        .map(|name| name.split('(').next().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let mut args = Vec::new();
+    for group in names.chunks(8) {
+        // Avoid splitting a grapheme or combining very long names into one
+        // command-line argument.
+        if group.len() == 1 || group.iter().any(|n| !n.is_ascii() || n.len() > 4096) {
+            args.extend(
+                group
+                    .iter()
+                    .flat_map(|name| ["--filter".into(), format!("^{}\\(", escaped(name)).into()]),
+            );
+            continue;
+        }
+        let prefix = group[1..].iter().fold(group[0], |prefix, name| {
+            let len = prefix
+                .bytes()
+                .zip(name.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            &prefix[..len]
+        });
+        let choices = group
+            .iter()
+            .map(|name| format!("{}\\(", escaped(&name[prefix.len()..])))
+            .collect::<Vec<_>>()
+            .join("|");
+        args.extend([
+            "--filter".into(),
+            format!("^{}(?:{choices})", escaped(prefix)).into(),
+        ]);
+    }
+    args
+}
+
 /// How long some tests may take.
 pub(crate) fn limit(factor: f64, took: Duration) -> Duration {
     SPARE + took.mul_f64(factor.max(1.0))
@@ -1344,11 +1384,7 @@ impl Trial<'_> {
         let (program, arguments) = if is_xctest {
             self.xctest(bundle, &names.collect::<Vec<_>>().join(","))
         } else {
-            let filters = names.flat_map(|name| {
-                let name = name.split('(').next().unwrap_or_default();
-                ["--filter".into(), format!("^{}\\(", escaped(name)).into()]
-            });
-            self.swift_testing(bundle, filters)
+            self.swift_testing(bundle, swift_filters(names).into_iter())
         };
         Start {
             program,
@@ -2243,6 +2279,49 @@ mod tests {
     fn a_filter_finds_only_the_test_it_names() {
         assert_eq!(escaped("Shop.A/`a+b`"), "Shop\\.A/`a\\+b`");
         assert_eq!(escaped("Shop.a_b/é"), "Shop\\.a_b/é");
+    }
+
+    #[test]
+    fn swift_filters_match_complete_names_even_when_one_is_a_prefix() {
+        assert!(swift_filters(std::iter::empty()).is_empty());
+        let names = ["Shop.A/run()", "Shop.A/runMore(_:)", "Shop.A/run+|?()"];
+        assert_eq!(
+            swift_filters(names.into_iter()),
+            words(&["--filter", r"^Shop\.A/run(?:\(|More\(|\+\|\?\()"])
+        );
+        let names = ["Shop.A/one()", "Shop.B/two()", "Other.A/one()"];
+        assert_eq!(
+            swift_filters(names.into_iter()),
+            words(&[
+                "--filter",
+                r"^(?:Shop\.A/one\(|Shop\.B/two\(|Other\.A/one\()"
+            ])
+        );
+        let mut names = vec!["Shop.A/same()"; 8];
+        names.push("Shop.A/last()");
+        let args = swift_filters(names.into_iter());
+        assert_eq!(args.len(), 4);
+        assert_eq!(&args[2..], words(&["--filter", r"^Shop\.A/last\("]));
+    }
+
+    #[test]
+    fn swift_filters_leave_unicode_and_long_names_whole() {
+        let names = ["Shop.A/café()", "Shop.A/cafe\u{301}()"];
+        assert_eq!(
+            swift_filters(names.into_iter()),
+            words(&[
+                "--filter",
+                r"^Shop\.A/café\(",
+                "--filter",
+                "^Shop\\.A/cafe\u{301}\\("
+            ])
+        );
+        let long = "x".repeat(4097);
+        let args = swift_filters([long.as_str(), "x"].into_iter());
+        assert_eq!(
+            args,
+            words(&["--filter", &format!("^{long}\\("), "--filter", r"^x\("])
+        );
     }
 
     #[test]

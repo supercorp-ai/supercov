@@ -1,0 +1,1 @@
+- Swift mutation testing groups test names into fewer filters when starting Swift Testing.
