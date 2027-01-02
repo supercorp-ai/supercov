@@ -21,7 +21,7 @@ use supercov_engine::{
     js_instrumenter::instrument_candidate,
     run_query::{RunListData, run_list_query},
     run_store::{
-        RunIndexError, RunInventory, RunStoreError, StoredRun, compare_run_integrity,
+        RunIndexError, RunIntegrity, RunInventory, RunStoreError, StoredRun, compare_run_integrity,
         discover_runs, select_run,
     },
 };
@@ -3224,7 +3224,7 @@ fn current_javascript_integrity(
     root: &Path,
     command: &[String],
     source_roots: Option<&[String]>,
-) -> Option<supercov_engine::run_store::RunIntegrity> {
+) -> Option<RunIntegrity> {
     supercov_engine::javascript_run::current_javascript_integrity(root, command, source_roots).ok()
 }
 
@@ -3316,13 +3316,37 @@ pub(crate) fn checkout_comparison(
     )
 }
 
-fn current_integrity_for_run(
-    root: &Path,
-    run: &StoredRun,
-) -> Option<supercov_engine::run_store::RunIntegrity> {
+fn current_integrity_for_run(root: &Path, run: &StoredRun) -> Option<RunIntegrity> {
     let (command, roots) = integrity_command(root, run);
-    let (command, roots) = (&command, roots.as_deref());
-    match frontend_of(&run.metadata.integrity.instrumenter_version) {
+    let frontend = frontend_of(&run.metadata.integrity.instrumenter_version);
+    current_integrity(root, frontend, &command, roots.as_deref())
+}
+
+/// Each run on a page compares its own fingerprint with the same checkout.
+/// Share only a successful read of the same inputs, within this listing.
+fn listing_integrity(root: &Path) -> impl Fn(&StoredRun) -> Option<RunIntegrity> + '_ {
+    let checked = std::cell::RefCell::new(std::collections::BTreeMap::<_, RunIntegrity>::new());
+    move |run| {
+        let frontend = frontend_of(&run.metadata.integrity.instrumenter_version);
+        let key = (frontend, integrity_command(root, run));
+        let mut checked = checked.borrow_mut();
+        if let Some(current) = checked.get(&key) {
+            return Some(current.clone());
+        }
+        let (command, roots) = &key.1;
+        let current = current_integrity(root, frontend, command, roots.as_deref())?;
+        checked.insert(key, current.clone());
+        Some(current)
+    }
+}
+
+fn current_integrity(
+    root: &Path,
+    frontend: Frontend,
+    command: &[String],
+    roots: Option<&[String]>,
+) -> Option<RunIntegrity> {
+    match frontend {
         Frontend::Rust => {
             supercov_engine::rust_run::current_rust_integrity(root, command, roots).ok()
         }
@@ -3660,13 +3684,8 @@ fn execute_public_query(
             .into_iter()
             .find(|view| view.name() == filter)
             .expect("the public parser validates coverage filters");
-            let (data, page) = run_list_query(
-                &inventory,
-                &|run| current_integrity_for_run(root, run),
-                view,
-                *offset,
-                *limit,
-            );
+            let (data, page) =
+                run_list_query(&inventory, &listing_integrity(root), view, *offset, *limit);
             Ok(PublicQueryOutput::Runs {
                 data,
                 pagination: page,
