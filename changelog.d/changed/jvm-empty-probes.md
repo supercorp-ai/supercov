@@ -1,0 +1,1 @@
+- Java and Kotlin coverage skip groups of untouched probes between tests and avoid repacking a record when nothing ran.

@@ -992,6 +992,12 @@ public class Driver {
             Supercov.exitTest();
         }
         Supercov.exitSetup("passed");
+        // A single set bit in each position of two full blocks and the tail.
+        for (int slot = 29982; slot < Supercov.HITS.length; slot++) {
+            Supercov.enterTest("slot " + slot);
+            Supercov.HITS[slot] = Integer.MIN_VALUE;
+            Supercov.exitTest();
+        }
         Supercov.write(args[0]);
     }
 }
@@ -1038,7 +1044,13 @@ public class Driver {
             .find(|test| test.name == name)
             .unwrap_or_else(|| panic!("{name} is missing"))
     };
-    assert_eq!(evidence.tests.len(), 10_001);
+    assert_eq!(evidence.tests.len(), 10_019);
+    for slot in 29_982..30_000 {
+        let isolated = test(&format!("slot {slot}"));
+        assert_eq!(isolated.probes.len(), 1);
+        assert!(isolated.probes.contains(&(slot, 1 << 31)));
+        assert!(isolated.vectors.is_empty());
+    }
     for (name, from) in [("test 0", 0), ("test 4321", 4321), ("test 9999", 5000)] {
         let expected = (0..1000)
             .map(|probe| (3 + from + probe * 20, 2))

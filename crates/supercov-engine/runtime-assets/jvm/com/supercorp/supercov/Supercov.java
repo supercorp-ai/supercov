@@ -127,6 +127,9 @@ public final class Supercov {
 
     /** Adds what a sweep found to what this record holds. */
     void add(long[][] swept) {
+      if (swept[0].length == 0 && swept[1].length == 0) {
+        return;
+      }
       probes = packed(merged(unpacked(probes), swept[0], true));
       vectors = packed(merged(unpacked(vectors), swept[1], false));
     }
@@ -532,18 +535,25 @@ public final class Supercov {
     }
   }
 
-  /**
-   * Takes what the probes hold and leaves them empty: the probes reached with
-   * their bits, and the decisions evaluated with their keys, as pairs in
-   * order. Once tests ran at once it is nobody's, and only the run-wide
-   * totals take it.
-   */
-  private static long[][] sweep() {
+  // The slot at index was empty. Skip the next eight only if every
+  // bit is zero. The caller resumes at the following slot, so a short
+  // tail or a block with any hits is still read one probe at a time.
+  private static int skipEmptyProbes(int index) {
+    while (index < HITS.length - 8
+        && (HITS[index + 1] | HITS[index + 2] | HITS[index + 3] | HITS[index + 4]
+            | HITS[index + 5] | HITS[index + 6] | HITS[index + 7] | HITS[index + 8]) == 0) {
+      index += 8;
+    }
+    return index;
+  }
+
+  private static long[] harvestProbes() {
     long[] probes = new long[64];
     int reached = 0;
     for (int index = 0; index < HITS.length; index++) {
       int value = HITS[index];
       if (value == 0) {
+        index = skipEmptyProbes(index);
         continue;
       }
       global[index] |= value;
@@ -555,14 +565,27 @@ public final class Supercov {
       reached += 2;
       HITS[index] = 0;
     }
+    return java.util.Arrays.copyOf(probes, reached);
+  }
+
+  /**
+   * Takes what the probes hold and leaves them empty: the probes reached with
+   * their bits, and the decisions evaluated with their keys, as pairs in
+   * order. Once tests ran at once it is nobody's, and only the run-wide
+   * totals take it.
+   */
+  private static long[][] sweep() {
+    long[] probes = harvestProbes();
     long[] vectors = new long[16];
     int evaluated = 0;
     for (int id = 0; id < seen.size(); id++) {
       long[] keys = seen.get(id);
-      if (keys.length > 0) {
-        seen.set(id, new long[0]);
-        java.util.Arrays.sort(keys);
+      // Only remember fills the recent-key cache, together with seen.
+      if (keys.length == 0) {
+        continue;
       }
+      seen.set(id, new long[0]);
+      java.util.Arrays.sort(keys);
       for (long key : overlapped ? new long[0] : keys) {
         if (evaluated == vectors.length) {
           vectors = java.util.Arrays.copyOf(vectors, evaluated * 2);
@@ -575,9 +598,7 @@ public final class Supercov {
       recentFirst[id] = 0L;
       recentSecond[id] = 0L;
     }
-    return new long[][] {
-      java.util.Arrays.copyOf(probes, reached), java.util.Arrays.copyOf(vectors, evaluated)
-    };
+    return new long[][] {probes, java.util.Arrays.copyOf(vectors, evaluated)};
   }
 
   /** {@code keys} with {@code key} in it, which may be {@code keys} itself. */
