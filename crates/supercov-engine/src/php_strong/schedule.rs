@@ -604,7 +604,9 @@ impl Round {
         let ended = answer.outcome == Outcome::Passed;
         let last_try = stage == Stage::Class;
         if ended && answer.failed.is_empty() {
-            self.passing.extend(trail(false, &answer.ran));
+            // A worker without fork starts a fresh process for every job,
+            // including this first run of the original tests.
+            self.passing.extend(trail(answer.cold, &answer.ran));
             // It failed while others ran beside it, and not alone.
             self.one_at_a_time |= stage == Stage::Alone;
         }

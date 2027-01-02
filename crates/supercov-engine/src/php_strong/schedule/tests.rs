@@ -786,6 +786,30 @@ fn a_longer_passing_control_confirms_the_shorter_orders() {
     }
 }
 
+/// A worker without fork starts a fresh suite even for the first check.
+/// That confirms the original order, but not the order that skips test 0.
+#[test]
+fn a_suite_that_cannot_fork_checks_the_original_order_once() {
+    let mutants = vec![
+        wanted(0, &[0, 1, 2]),
+        wanted(1, &[1, 2]),
+        wanted(2, &[1, 2]),
+    ];
+    let mut suite = Suite::of(&[0; 3], mutants, 1, |run| {
+        if run.mutant == Some(run.test) {
+            Fails
+        } else {
+            Passes
+        }
+    });
+    suite.anew = true;
+    let found = suite.run();
+    for n in 0..3 {
+        assert_eq!(found[&n], killed(n));
+    }
+    assert_eq!(suite.jobs_of(None), [vec![0, 1, 2], vec![1], vec![1, 2]]);
+}
+
 /// A failure late in the unmutated run cannot settle even its first test.
 /// Check the shorter order separately and retry the other mutant with setup.
 #[test]
