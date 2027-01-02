@@ -13505,6 +13505,78 @@ fn source_roots_named_after_a_first_run_take_effect() {
 }
 
 #[test]
+fn a_listing_checks_the_checkout_once_per_command_and_scope() {
+    let project = Project::cart("listing-checkout");
+    let first = project.measure(&[]);
+    let second = project.measure(&[]);
+    let list = |attempt: &str| {
+        let fault = format!("fs.symlink_metadata#source-discovery.root@{attempt}");
+        let page = project
+            .supercov_with(&["runs", "--json"], &[("SUPERCOV_TEST_FAULT", &fault)])
+            .json();
+        page["data"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap().to_owned(),
+                    row["stale"].as_bool().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // Two runs of the same command need just one read. A failed read
+    // must not mark the next run stale without trying again.
+    assert_eq!(list("2"), [(second.clone(), false), (first.clone(), false)]);
+    assert_eq!(list("1"), [(second.clone(), true), (first.clone(), false)]);
+
+    let other = project.measure(&["test/cart.test.js"]);
+    project
+        .supercov_with(
+            &["--", "node", "--test"],
+            &[("SUPERCOV_SOURCE_ROOTS", "src")],
+        )
+        .succeeds();
+    let scoped = project.latest();
+    assert_eq!(
+        list("2"),
+        [
+            (scoped, false),
+            (other, true),
+            (second.clone(), false),
+            (first.clone(), false)
+        ]
+    );
+    let third = list("3");
+    assert_eq!(third[2], (second, true));
+    assert_eq!(third[3], (first, false));
+}
+
+#[test]
+fn a_listing_compares_every_run_with_the_current_source() {
+    let project = Project::cart("listing-edits");
+    let first = project.measure(&[]);
+    project.write("src/extra.js", "export const total = 3;\n");
+    let second = project.measure(&[]);
+    let list = || project.supercov(&["runs", "--json"]).json();
+    let page = list();
+    let runs = &page["data"]["runs"];
+    assert_eq!(runs[0]["id"], second);
+    assert_eq!(runs[1]["id"], first);
+    assert_eq!(runs[0]["stale"], false);
+    assert_eq!(runs[1]["stale"], true);
+
+    project.write("src/extra.js", "export const total = 4;\n");
+    let page = list();
+    assert_eq!(page["data"]["runs"][0]["stale"], true);
+    std::fs::remove_file(project.root.join("src/extra.js")).unwrap();
+    let restored = list();
+    assert_eq!(restored["data"]["runs"][0]["stale"], true);
+    assert_eq!(restored["data"]["runs"][1]["stale"], false);
+}
+
+#[test]
 fn a_run_in_which_no_test_ran_is_marked_in_the_listing() {
     // Four runs made only to copy files out of the workspace sat in `runs`
     // as 0.00% beside the real ones, with nothing to tell them apart.
