@@ -158,3 +158,37 @@ func TestResultWithoutACleanupHook(t *testing.T) {
 		t.Fatalf("got %v", records)
 	}
 }
+
+func TestHarvestKeepsIsolatedHitsAcrossEmptyBlocks(t *testing.T) {
+	previous := global
+	pending := append([]uint32(nil), Hits[:]...)
+	defer func() {
+		global = previous
+		copy(Hits[:], pending)
+	}()
+	clear(Hits[:])
+	global = make([]uint32, 51)
+	Arm(len(global), nil)
+
+	// Leave the middle block empty. Each position in the first block
+	// must be enough on its own to keep the block, even for the high bit.
+	for offset := 0; offset < 16; offset++ {
+		done := EnterTest(strconv.Itoa(offset))
+		want := []probeHit{{uint32(offset), 1 << 31}, {32, 1}, {47, 2}, {50, 3}}
+		for _, hit := range want {
+			Hits[hit.index] = hit.value
+		}
+		done()
+
+		got := records[offset].probes
+		if len(got) != len(want) {
+			t.Fatalf("offset %d: got %v, want %v", offset, got, want)
+		}
+		for i, hit := range want {
+			if got[i] != hit || global[hit.index] != hit.value || Hits[hit.index] != 0 {
+				t.Fatalf("offset %d: got %v, total %d, pending %d for %v",
+					offset, got[i], global[hit.index], Hits[hit.index], hit)
+			}
+		}
+	}
+}

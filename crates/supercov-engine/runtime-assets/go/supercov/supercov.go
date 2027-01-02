@@ -375,37 +375,56 @@ func harvest() {
 	if !overlapped && current >= 0 && current < len(records) {
 		into = &records[current]
 	}
-	for index := range global {
-		value := Hits[index]
-		// The plain read is the filter and costs what it always did. Only a
-		// slot that actually holds something is swapped, so the atomic is paid
-		// per line that ran rather than per line that exists.
-		if value == 0 {
-			continue
+	for index := 0; index < len(global); {
+		end := index + 16
+		if end <= len(global) {
+			// A test usually reaches only a small part of the module. Skip a
+			// whole block when no probe fired. A concurrent store after the
+			// check stays in Hits for the next sweep.
+			group := Hits[index:end]
+			a := group[0] | group[1] | group[2] | group[3]
+			b := group[4] | group[5] | group[6] | group[7]
+			c := group[8] | group[9] | group[10] | group[11]
+			d := group[12] | group[13] | group[14] | group[15]
+			if a|b|c|d == 0 {
+				index = end
+				continue
+			}
+		} else {
+			end = len(global)
 		}
-		// Read and clear have to be one operation. As three -- read, OR into
-		// the union, store zero -- a probe storing between the first and the
-		// last leaves nothing behind, and a line reached only in that window
-		// is reported uncovered. Probes are bare stores from whatever
-		// goroutine the code is running on, so the window is open whenever a
-		// test spawns one: samber/lo runs its subtests in parallel and lost
-		// between five and fifty points of line coverage, a different amount
-		// every run, against a suite `go test -cover` measures at 98.9%.
-		//
-		// A swap cannot lose: it returns either the value the probe stored or
-		// the one before it, and in the second case the slot is left set and
-		// the next sweep takes it.
-		value = atomic.SwapUint32(&Hits[index], 0)
-		if value == 0 {
-			continue
-		}
-		global[index] |= value
-		if into != nil {
-			into.probes = append(into.probes, probeHit{uint32(index), value})
+		for ; index < end; index++ {
+			value := Hits[index]
+			if value == 0 {
+				continue
+			}
+			// Read and clear have to be one operation. As three -- read, OR into
+			// the union, store zero -- a probe storing between the first and the
+			// last leaves nothing behind, and a line reached only in that window
+			// is reported uncovered. Probes are bare stores from whatever
+			// goroutine the code is running on, so the window is open whenever a
+			// test spawns one: samber/lo runs its subtests in parallel and lost
+			// between five and fifty points of line coverage, a different amount
+			// every run, against a suite `go test -cover` measures at 98.9%.
+			//
+			// A swap cannot lose: it returns either the value the probe stored or
+			// the one before it, and in the second case the slot is left set and
+			// the next sweep takes it.
+			value = atomic.SwapUint32(&Hits[index], 0)
+			if value == 0 {
+				continue
+			}
+			global[index] |= value
+			if into != nil {
+				into.probes = append(into.probes, probeHit{uint32(index), value})
+			}
 		}
 	}
 	for id := range states {
 		state := &states[id]
+		if state.count == 0 {
+			continue
+		}
 		for block := &state.vectors; block != nil; block = block.more {
 			for _, key := range block.slots[:block.count] {
 				if into != nil {

@@ -1,0 +1,1 @@
+- Go skips empty groups of coverage probes and unused decisions when recording what each test reached.
