@@ -180,7 +180,7 @@ fn built_files(
     built.into_iter().flatten().collect()
 }
 
-fn committed(root: &Path) -> BTreeSet<String> {
+pub(crate) fn committed(root: &Path) -> BTreeSet<String> {
     use crate::fault_process::Launch;
     let listed = std::process::Command::new("git")
         .args(["ls-files", "-z"])
@@ -341,6 +341,7 @@ impl InCopy<'_> {
     pub(crate) fn run(
         &self,
         files: CppFiles,
+        committed: &BTreeSet<String>,
         diagnostics: &mut dyn Write,
         recorded_in: &std::cell::RefCell<Option<PathBuf>>,
     ) -> Result<RanInCopy, String> {
@@ -369,12 +370,8 @@ impl InCopy<'_> {
             .map(Path::new)
             .filter(|path| old.contains(path))
             .collect();
-        let ((committed, mut left), made) = crate::threads::both(
-            || {
-                let committed = committed(root);
-                let built = built_files(root, &committed, &shared);
-                (committed, built)
-            },
+        let (mut left, made) = crate::threads::both(
+            || built_files(root, committed, &shared),
             || files_below(&previous, &old),
         );
         let mut reused = carried(root, &previous, made, &configured, current, &left);
@@ -445,7 +442,7 @@ impl InCopy<'_> {
         let roots = roots.as_ref();
         let mut project =
             prepare_cpp_project(&workspace, &state, files, roots, self.mutates, ahead)?;
-        name_the_copy(root, &workspace, &committed, &reused);
+        name_the_copy(root, &workspace, committed, &reused);
         if let Some(replaced) = replaced {
             if state.json::<BTreeMap<_, _>>("digests.json") != project.digests {
                 wait_out(&state);
@@ -691,7 +688,13 @@ pub fn run_direct_cpp(
         let adapter_started = Instant::now();
         let ambient = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
         let source_roots = configured_source_roots(&ambient);
-        let files = discover_cpp_files(&root, source_roots.is_some())?;
+        // Git reads the index independently of the source walk. The copy
+        // needs both lists to tell build outputs from tracked inputs.
+        let (tracked, files) = crate::threads::both(
+            || committed(&root),
+            || discover_cpp_files(&root, source_roots.is_some()),
+        );
+        let files = files?;
         let paths = cpp_integrity_inputs(&files, &request.command).assertion_paths();
         let (source_inputs, integrity) = crate::threads::both(
             || crate::source_capture::capture(&root, "cpp", paths),
@@ -709,7 +712,7 @@ pub fn run_direct_cpp(
         };
         let source_inputs = source_inputs.manifest_beside_tests(&root);
         let adapter_ms = elapsed_ms(adapter_started);
-        let ran = copy.run(files, diagnostics, &recorded_in)?;
+        let ran = copy.run(files, &tracked, diagnostics, &recorded_in)?;
         let publication_started = ran.ended;
         let (measured, recorded, exit_code) = (ran.measured, ran.recorded, ran.exit_code);
         let mut run = build_frontend_run(OwnedRunInputs {

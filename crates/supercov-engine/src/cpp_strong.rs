@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::cpp_evidence::Program;
 use crate::cpp_judge::judge;
 use crate::cpp_project::{State, discover_cpp_files};
-use crate::cpp_run::{InCopy, digests_of, state_of};
+use crate::cpp_run::{InCopy, committed, digests_of, state_of};
 use crate::fault_fs as fs;
 use crate::lifecycle::ProjectLock;
 use crate::strong_driver::StrongPass;
@@ -241,7 +241,12 @@ fn prepared(
         mutates: true,
         keeps_outputs: false,
     };
-    let ran = copy.run(files, diagnostics, &std::cell::RefCell::new(None))?;
+    let ran = copy.run(
+        files,
+        &committed(root),
+        diagnostics,
+        &std::cell::RefCell::new(None),
+    )?;
     ran.state.forget_evidence(root);
     let again = ran.state.json(AGAIN);
     Ok((ran.workspace, ran.state, again))
