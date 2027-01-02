@@ -599,8 +599,14 @@ final class PHPUnit_Supercov
         $method = static function (string $key): string {
             return (string) preg_replace('/(#| with data set ).*/s', '', $key);
         };
-        $all = unserialize((string) file_get_contents($job['all']));
+        $saved = (string) file_get_contents($job['all']);
         $suite = self::$runner->suite;
+        // A restart normally builds the very same suite. Only a different
+        // roster or order needs new numbers, limits and data set lookups.
+        if (serialize($suite->keys) === $saved) {
+            return $job;
+        }
+        $all = unserialize($saved);
         $known = array_flip($all);
         $methods = $tests = $turns = $most = [];
         foreach ($job['tests'] as $test) {

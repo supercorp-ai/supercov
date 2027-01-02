@@ -23,8 +23,11 @@ final class PHPUnit_SupercovSuite
     /** @var array<string, int> */
     public $numbers = [];
 
-    /** @var array<int, object[]> The suites around each test, the outermost first, and the test. */
+    /** @var array<int, TestSuite[]> The suites around each test, outermost first. */
     private $paths = [];
+
+    /** @var object[] */
+    private $cases = [];
 
     /** @var array<int, string[]> What each depends on. */
     private $needs = [];
@@ -66,7 +69,8 @@ final class PHPUnit_SupercovSuite
             $this->numbers[$key] = $number;
             $this->keys[] = $key;
             $this->tests[] = [$name, $file, $class];
-            $this->paths[] = array_merge($path, [$test]);
+            $this->paths[] = $path;
+            $this->cases[] = $test;
             $called = method_exists($test, 'nameWithDataSet') ? $test->nameWithDataSet() : $test->getName();
             $method = get_class($test) . '::' . preg_replace('/(#| with data set ).*/s', '', $called);
             $this->methods[$method][] = $number;
@@ -103,18 +107,32 @@ final class PHPUnit_SupercovSuite
      */
     public function keep(array $selected): void
     {
-        $all = [];
-        foreach ($selected as $number) {
-            $this->add($number, $all, []);
+        if ($this->needs !== []) {
+            $all = [];
+            foreach ($selected as $number) {
+                $this->add($number, $all, []);
+            }
+            $selected = array_keys($all);
         }
         $suites = $children = [];
-        foreach (array_keys($all) as $number) {
+        $previous = [];
+        foreach ($selected as $number) {
             $path = $this->paths[$number];
-            for ($depth = 0; $depth + 1 < count($path); ++$depth) {
-                $suite = spl_object_id($path[$depth]);
-                $suites[$suite] = $path[$depth];
-                $children[$suite][spl_object_id($path[$depth + 1])] = $path[$depth + 1];
+            // Adjacent cases often belong to the same class or data set.
+            // Keep the entire path in order the first time we visit it.
+            if ($path !== $previous) {
+                $previous = $path;
+                $suite = spl_object_id($path[0]);
+                $suites[$suite] = $path[0];
+                for ($depth = 1; $depth < count($path); ++$depth) {
+                    $next = spl_object_id($path[$depth]);
+                    $children[$suite][$next] = $path[$depth];
+                    $suites[$next] = $path[$depth];
+                    $suite = $next;
+                }
             }
+            $case = $this->cases[$number];
+            $children[$suite][spl_object_id($case)] = $case;
         }
         $tests = new ReflectionProperty(TestSuite::class, 'tests');
         if (PHP_VERSION_ID < 80100) {
