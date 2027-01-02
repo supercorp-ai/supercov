@@ -145,11 +145,15 @@ def supercov(at, selected=None, baseline=None):
     # Vapor's own tests crash now and then, which leaves a tool nothing to
     # judge by: it starts anew then, here and with Muter, and only the time of
     # the run that was sound counts.
-    for _ in range(TRIES):
+    for attempt in range(TRIES):
         fresh("supercov")
+        assert not os.path.exists(os.path.join(SRC, ".supercov"))
         code = run(f"supercov-mutants-{at}", [SUPERCOV, "mutants", *asked, "--", "swift", "test", *TESTS])
         if code == 0:
             break
+        # Keep the entire failed log before the next attempt starts.
+        log = os.path.join(OUT, f"supercov-mutants-{at}")
+        os.rename(log + ".log", f"{log}-failed-{attempt + 1}.log")
     else:
         raise SystemExit("supercov failed")
     text = said(f"supercov-mutants-{at}")
@@ -366,6 +370,51 @@ def mutants(shared=False):
     SUMMARY["differ"] = by_hand(list(disputes.values()))
 
 
+def compare_builds():
+    global SUPERCOV
+    import hashlib
+    from pathlib import Path
+    from collections import Counter
+
+    assert not os.environ.get("SUPERCOV_STRONG_WORKERS")
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SRC, text=True).strip() == SPEC["commit"]
+    # Warm each binary once. Reverse the order halfway to balance early
+    # and late runs. Each run starts with a new Supercov workspace.
+    # The next round clears the workspace after we read its driver summary.
+    os.environ["SUPERCOV_STRONG_KEEP"] = "1"
+    trials = SUMMARY["trials"] = []
+    baseline = reference = None
+    paths = {"before": os.environ["SUPERCOV_BEFORE"], "candidate": SUPERCOV}
+    SUMMARY["binaries"] = {name: hashlib.sha256(Path(path).read_bytes()).hexdigest() for name, path in paths.items()}
+    assert len(set(SUMMARY["binaries"].values())) == 2
+    for at, build in enumerate(["before", "candidate", "before", "candidate", "candidate", "before"]):
+        label = f"{at}-{build}"
+        SUPERCOV = paths[build]
+        rows, tests = supercov(label, baseline=baseline)
+        baseline = tests
+        outcomes = {r["id"]: r["strong"]["status"] for r in rows}
+        assert outcomes and len(outcomes) == len(rows)
+        if reference is None:
+            reference = outcomes
+        assert outcomes.keys() == reference.keys()
+        schedules = []
+        for f in (Path(SRC) / ".supercov").rglob("results.jsonl"):
+            with f.open() as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if row.get("summary") and row.get("driver") == "swift":
+                        schedules.append(row)
+        schedule, = schedules
+        schedule["build"] = build
+        assert schedule["mutants"] > 0 and schedule["mutantsMs"] > 0
+        assert ROWS[-1]["label"] == f"supercov-mutants-{label}" and ROWS[-1]["code"] == 0
+        trial = dict(label=label, warm=at < 2, seconds=ROWS[-1]["seconds"], schedule=schedule,
+                     tests=len(tests), counts=Counter(outcomes.values()),
+                     differences={k: [reference[k], status] for k, status in outcomes.items() if status != reference[k]})
+        trials.append(trial)
+        print(json.dumps(trial), flush=True)
+
+
 if "mutants" in LEGS and "shared" in LEGS:
     raise SystemExit("use separate output directories for full and shared mutation runs")
 os.makedirs(OUT, exist_ok=True)
@@ -375,7 +424,7 @@ for words in (["init", "-q"], ["remote", "add", "origin", f"https://github.com/{
 open(os.path.join(SRC, ".git/info/exclude"), "a").write(".build-*\n.supercov\n")
 try:
     for leg in LEGS:
-        {"coverage": coverage, "mutants": mutants, "shared": lambda: mutants(shared=True)}[leg]()
+        {"compare-builds": compare_builds, "coverage": coverage, "mutants": mutants, "shared": lambda: mutants(shared=True)}[leg]()
 finally:
     json.dump(SUMMARY, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 print(json.dumps(SUMMARY, indent=1))
