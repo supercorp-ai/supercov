@@ -1218,6 +1218,58 @@ fn a_swift_mutation_build_changes_only_the_planned_files() {
     }
 }
 
+/// The range swap gives body a ClosedRange. Swift can point at the nil
+/// return instead. Both guard changes still compile, as does a range swap
+/// in a different function in the same file.
+#[test]
+fn a_swift_range_swap_does_not_hide_other_mutants() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-range",
+        &[
+            ("Package.swift", TESTED),
+            (
+                "Sources/Stock/Stock.swift",
+                r#"private func read<T>(_ action: (Int) -> T) -> T { action(3) }
+public func pick<R>(_ end: Int, _ body: (Range<Int>) -> R) -> R? {
+    return read { limit in
+        guard end <= limit else { return nil }
+        return body(0..<end)
+    }
+}
+public func size(_ n: Int) -> Int { (0..<n).count }
+"#,
+            ),
+            (
+                "Tests/StockTests/StockTests.swift",
+                r#"import Stock
+import XCTest
+final class Ranges: XCTestCase {
+    func testLimit() { XCTAssertEqual(pick(3) { $0.count }, 3) }
+    func testSize() { XCTAssertEqual(size(3), 3) }
+}
+"#,
+            ),
+            ("Tests/More-Tests/More.swift", ""),
+        ],
+    );
+    project
+        .supercov(&["mutants", "--", "swift", "test"])
+        .succeeds();
+    let results = fared(&project);
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert_eq!(results[0], "4 ConditionalBoundaryReplacement: killed");
+    assert_eq!(results[1], "4 RelationalOperatorReplacement: killed");
+    // A compiler that points directly at the change can rule it out.
+    assert!(matches!(
+        results[2].as_str(),
+        "5 SwapRangeOperator: error" | "5 SwapRangeOperator: unviable"
+    ));
+    assert_eq!(results[3], "8 SwapRangeOperator: killed");
+}
+
 /// Every way a mutant can fare: noticed by a test of either library, by a
 /// crash, by never ending, or only by the command as a whole; refused by the
 /// compiler; and missed.

@@ -1124,9 +1124,15 @@ The mutants are Muter's, by its names: `RelationalOperatorReplacement` (`==` to
 `ArithmeticOperatorReplacement` (`+` to `-`), `ChangeLogicalConnector` (`&&` to
 `||`), `SwapTernary`, `SwapBooleanLiteral`, `SwapRangeOperator` (`...` to `..<`)
 and `RemoveSideEffects` (a call whose result nobody uses). Muter leaves out what
-its index of the project cannot show to compile. Supercov needs no index: it
-builds every mutant, and what the compiler refuses is `unviable`, with what it
-said.
+its index of the project cannot show to compile. Supercov tries to build
+every mutant without an index. When the compiler rejects a specific change,
+Supercov reports it as `unviable` with the compiler's message.
+
+Swapping `..<` and `...` changes the type of a range. Swift can report a
+type error elsewhere in the function, even on a line that just returns
+`nil`. If Swift rejects the whole function, Supercov tries its other
+mutants once without the range swaps. A swap set aside this way stays
+an `error` and is left out of the score.
 
 An app, and all that runs in a simulator, takes a second and more to start. So
 for an Xcode project one start goes through many mutants: Supercov opens your
