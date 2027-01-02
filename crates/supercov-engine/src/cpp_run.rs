@@ -377,7 +377,13 @@ impl InCopy<'_> {
             },
             || files_below(&previous, &old),
         );
-        let mut reused = carried(root, &previous, made, &configured, current, &left);
+        // An older copy can have a switched object and an executable that
+        // still has no switches. Rebuild that copy once, even on a repeat.
+        let mut reused = if has_link_time(&state) {
+            carried(root, &previous, made, &configured, current, &left)
+        } else {
+            Vec::new()
+        };
         // The copy a link is in is replaced: it is made again, not moved.
         let links = reused
             .extract_if(.., |path| previous.join(path).is_symlink())
@@ -845,6 +851,10 @@ fn declared_in(build: &Path) -> BTreeMap<String, Declared> {
 
 const LAST_LINK: &str = "last-link.json";
 
+pub(crate) fn has_link_time(state: &State) -> bool {
+    state.json::<Option<u64>>(LAST_LINK).is_some()
+}
+
 /// The link can finish after the last compiler mark or run again after an
 /// edit to the tests alone. A run that reuses a program must not advance
 /// its time. Keep just the second, never the command line.
@@ -862,7 +872,10 @@ fn remember_link(state: &State, programs: &[Program]) -> Result<(), String> {
             let time = fs::metadata(path).and_then(|entry| entry.modified()).ok()?;
             Some(since_epoch(time).as_secs())
         })
-        .max();
+        .max()
+        // Some launchers do not name a file. The link still happened
+        // before the test command returned.
+        .unwrap_or_else(|| since_epoch(SystemTime::now()).as_secs());
     state.keep_json(LAST_LINK, &linked)
 }
 
@@ -941,10 +954,11 @@ mod tests {
             wait_for_link(last_build(&state), Duration::from_secs(linked + 1)),
             None
         );
-        // A missing executable leaves the compiler marks in use.
+        // A launcher that names no file leaves an upper bound on the link.
         std::fs::remove_file(root.join("program")).unwrap();
+        let before = since_epoch(SystemTime::now()).as_secs();
         remember_link(&state, &programs).unwrap();
-        assert_eq!(last_build(&state), Some(compiled));
+        assert!(last_build(&state).unwrap() >= before);
         std::fs::remove_dir_all(root).unwrap();
     }
 
