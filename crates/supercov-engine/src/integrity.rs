@@ -52,7 +52,7 @@ impl FrontendIntegrityInputs {
     pub fn embedded_swift() -> Self {
         Self {
             language: "swift".into(),
-            version: "swift-owned-v1".into(),
+            version: crate::swift_evidence::SWIFT_FRONTEND_VERSION.into(),
             root: PathBuf::from("."),
             instrumenter_files: Vec::new(),
             execution_files: Vec::new(),

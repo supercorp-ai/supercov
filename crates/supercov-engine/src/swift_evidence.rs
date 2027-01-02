@@ -31,6 +31,10 @@ const OUTSIDE: &str = "#<outside every test>";
 pub(crate) const XCTEST: &str = "xctest";
 pub(crate) const SWIFT_TESTING: &str = "swift-testing";
 
+/// Earlier runs could confirm a kill with a test that failed on its own
+/// even without the mutation. Check those verdicts again on the next run.
+pub(crate) const SWIFT_FRONTEND_VERSION: &str = "swift-owned-v2";
+
 /// How Swift's test frameworks attribute what they record.
 pub fn swift_declaration() -> FrontendRunDeclaration {
     let runner = |name: &str| {
@@ -58,7 +62,7 @@ pub fn swift_declaration() -> FrontendRunDeclaration {
     FrontendRunDeclaration {
         protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
         frontend_id: "supercov-swift".into(),
-        frontend_version: "swift-owned-v1".into(),
+        frontend_version: SWIFT_FRONTEND_VERSION.into(),
         language: "swift".into(),
         structural_source: StructuralSource::OwnedProbes,
         runners: vec![runner(XCTEST), runner(SWIFT_TESTING)],

@@ -1277,13 +1277,15 @@ impl Trial<'_> {
         })
     }
 
-    /// Only another failure confirms a named kill. A timeout on the
-    /// isolated retry leaves the full selection to decide.
+    /// An isolated failure can come from missing setup in the group.
+    /// It confirms a kill only if the same test passes alone without the
+    /// change. Otherwise let the full selection decide.
     fn again(&self, mutant: &Judged, by: Option<usize>) -> bool {
         by.is_some_and(|test| {
             let starts = self.starts_of(&[test], false);
-            let mut ended = starts.iter().map(|start| self.one(start, mutant.number));
-            ended.any(|ended| matches!(ended, Ended::Failed(..)))
+            starts.iter().any(|start| {
+                matches!(self.one(start, mutant.number), Ended::Failed(..)) && self.passes(start)
+            })
         })
     }
 

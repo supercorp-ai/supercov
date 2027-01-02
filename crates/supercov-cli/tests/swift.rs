@@ -1861,6 +1861,67 @@ final class ShopTests: XCTestCase {
     assert_eq!(std::fs::read_to_string(tries).unwrap().len(), 11);
 }
 
+/// A test that needs setup from a neighbour always fails in isolation.
+/// Its isolated failure cannot confirm a one-off failure in the group.
+#[test]
+fn a_swift_retry_needs_the_same_setup_with_and_without_the_edit() {
+    if !swift_is_here() {
+        return;
+    }
+    let project = project(
+        "swift-retry-setup",
+        &[
+            (
+                "Package.swift",
+                "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\"), .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])])\n",
+            ),
+            (
+                "Sources/Shop/Price.swift",
+                "public func one(_ n: Int) -> Bool {\n    n == 1\n}\n",
+            ),
+            (
+                "Tests/ShopTests/ShopTests.swift",
+                r#"import XCTest
+import Shop
+nonisolated(unsafe) var ready = false
+
+final class ShopTests: XCTestCase {
+    func testA() {
+        _ = one(1)
+        ready = true
+    }
+    func testB() throws {
+        _ = one(1)
+        let file = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRIES"]!)
+        let tries = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try (tries + (ready ? "g" : "s")).write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(ready)
+        XCTAssertNotEqual(tries.count, 2)
+    }
+}
+"#,
+            ),
+        ],
+    );
+    let scratch = Project::empty("swift-retry-invocations");
+    let tries = scratch.root.join("tries");
+    let env = [("TRIES", tries.to_str().unwrap())];
+    project
+        .supercov_with(&["--", "swift", "test"], &env)
+        .succeeds();
+    project
+        .supercov_with(&["runs", "latest", "mutants", "test"], &env)
+        .succeeds();
+    assert_eq!(
+        fared(&project),
+        ["2 RelationalOperatorReplacement: survived"]
+    );
+    // Two baselines, the changed group and its control, then the
+    // isolated test with and without the edit before trying the group again.
+    let record = std::fs::read_to_string(tries).unwrap();
+    assert!(record.starts_with("ggggssg"), "{record}");
+}
+
 /// Tests that are late without a mutant too, with nothing beside them, say
 /// nothing of it; those that are late with it alone do.
 #[test]

@@ -1,0 +1,1 @@
+- A Swift test that needs setup from another test can fail on its own even without a mutation. Supercov now checks the original code with the same test alone before counting that failure as confirmation.
