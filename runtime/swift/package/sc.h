@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "sc_testing.h"
 // Linux links a direct reference into a shared library only when the symbol is the library's own. On the Mac that is
 // not needed, and Swift's build would hide the symbol from the other modules.
 #ifdef __APPLE__
@@ -20,16 +21,8 @@ extern SC_OWN uint32_t __sc_active;
 /// The bytes of the test that the current task belongs to.
 uint8_t *_Nonnull __sc_find(void);
 
-/// For the test target's part: a test starts or ends, tests run in parallel.
-void __sc_test_begin(const char *_Nonnull name);
-void __sc_test_end(uint8_t how, double seconds);
-int32_t __sc_test_index(const char *_Nonnull name);
-void __sc_resolve_with(int32_t (*_Nonnull resolver)(void));
 /// One more condition of a decision was seen: `seen` has those before it, and `ways` what each is on every way through.
 void __sc_way(uint8_t *_Nonnull probes, uint64_t *_Nonnull seen, int32_t condition, int32_t count, const uint8_t *_Nonnull ways, bool value);
-/// Foundation's own way to stop a run loop.
-uint64_t __sc_now(void);
-void __sc_stop_loop(void *_Nonnull loop);
 
 #define SC_INLINE static inline __attribute__((always_inline))
 

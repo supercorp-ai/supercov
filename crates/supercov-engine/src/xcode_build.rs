@@ -286,6 +286,7 @@ impl Build<'_> {
         let place = self.place.join("library");
         for (path, text) in [
             ("include/sc.h", text_of("sc.h")),
+            ("include/sc_testing.h", text_of("sc_testing.h")),
             ("include/sc_library.h", ""),
             ("include/sc_hits.h", &hits),
             ("include/module.modulemap", crate::swift_build::MAP),

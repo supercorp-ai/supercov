@@ -43,7 +43,10 @@ const OURS: &str = ".supercov-swift";
 const ADDED: &str = "\n// Added by Supercov, in its copy of the project only.\n";
 
 /// Names the runtime for Swift.
-pub(crate) const MAP: &str = "module SupercovRuntime { header \"sc.h\" export * }\n";
+pub(crate) const MAP: &str = concat!(
+    "module SupercovRuntime { header \"sc.h\" export * }\n",
+    "module SupercovTestSupport { header \"sc_testing.h\" export * }\n",
+);
 
 /// The first number a probe has: the runtime keeps those before it.
 const FIRST: u32 = 16;
@@ -988,6 +991,7 @@ impl Build<'_> {
         let ours = self.directory.join(OURS);
         for (path, text) in [
             ("Runtime/include/sc.h", text_of("sc.h")),
+            ("Runtime/include/sc_testing.h", text_of("sc_testing.h")),
             ("Runtime/include/sc_hits.h", &hits),
             ("Runtime/include/module.modulemap", MAP),
             ("Runtime/sc.c", text_of("sc.c")),
@@ -2299,11 +2303,20 @@ mod tests {
         );
         let before = fs::read(&manifest).unwrap();
         let header = build.directory.join(OURS).join("Runtime/sc_config.h");
+        let include = build.directory.join(OURS).join("Runtime/include");
+        let observer = include.join("sc_testing.h");
+        let stable = fs::read_to_string(&observer).unwrap();
+        assert!(stable.contains("__sc_test_begin"));
+        assert!(!stable.contains("sc_hits.h"));
+        let probes = include.join("sc_hits.h");
+        let first = fs::read(&probes).unwrap();
         let initial = fs::read(&header).unwrap();
         build.package.next = 5000;
         build.furnish().unwrap();
         let final_header = fs::read_to_string(&header).unwrap();
         assert_ne!(initial, final_header.as_bytes());
+        assert_ne!(first, fs::read(&probes).unwrap());
+        assert_eq!(stable, fs::read_to_string(&observer).unwrap());
         assert!(final_header.contains("#define SC_SLOTS 5120\n"));
         assert_eq!(fs::read(&manifest).unwrap(), before);
         assert_eq!(build.bytes("package/Package.swift").unwrap(), original);

@@ -1,6 +1,6 @@
 // Tells the runtime which test is running.
 import Foundation
-import SupercovRuntime
+import SupercovTestSupport
 #if canImport(ObjectiveC)
 // XCTest is not imported: its module brings AppKit's, and the project's tests would wait for all of it to compile.
 private final class Observer: NSObject {

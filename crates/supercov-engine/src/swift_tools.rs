@@ -41,11 +41,12 @@ macro_rules! sources {
 }
 
 /// Supercov's part, as it lies on the user's machine.
-const SOURCES: [(&str, &str); 13] = sources![
+const SOURCES: [(&str, &str); 14] = sources![
     "package/SupercovProbes.swift",
     "package/SupercovTests.swift",
     "package/sc.c",
     "package/sc.h",
+    "package/sc_testing.h",
     "xcode/SupercovHost.swift",
     "xcode/host.c",
     "xcode/start.c",

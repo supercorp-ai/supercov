@@ -137,6 +137,7 @@ const mappings = [
     "package/SupercovTests.swift",
     "package/sc.c",
     "package/sc.h",
+    "package/sc_testing.h",
     "xcode/SupercovHost.swift",
     "xcode/host.c",
     "xcode/start.c",

@@ -895,7 +895,7 @@ const verifyGo = process.env.SPEED_SCORE && name.startsWith('go-');
 const savedGo = new Map();
 const verifyRust = process.env.SPEED_SCORE && name.startsWith('rust-');
 let rustTests;
-const verifySuite = process.env.SPEED_SCORE && /^(cpp|python|ruby)-/.test(name);
+const verifySuite = process.env.SPEED_SCORE && /^(cpp|python|ruby|swift)-/.test(name);
 let suite;
 const verifyDart = process.env.SPEED_SCORE && name.startsWith('dart-') && !name.startsWith('dart-flutter-');
 const savedDart = new Map();
