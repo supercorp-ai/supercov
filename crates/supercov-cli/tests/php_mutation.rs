@@ -264,18 +264,18 @@ return [
         "disable_functions=pcntl_fork",
         "tests/suite.php",
     ];
-    // Count across the measured run, the control and the mutant, each in
-    // its own copy of the project.
+    // Count across the measured run, the control and both mutant attempts,
+    // each in its own copy. Give PHP a regular Windows path.
     let counter = Project::empty("php-attempts");
     let path = counter.root.join("attempts");
+    let name = path.to_str().unwrap();
+    let attempts = name.strip_prefix(r"\\?\").unwrap_or(name);
     project.supercov_with(
         &command,
-        &[
-            ("SUPERCOV_STRONG_JOBS", "1"),
-            ("ATTEMPTS", path.to_str().unwrap()),
-        ],
+        &[("SUPERCOV_STRONG_JOBS", "1"), ("ATTEMPTS", attempts)],
     );
     let results = verdicts(&project);
+    assert_eq!(std::fs::read(&path).unwrap(), b"xxxx", "{results:?}");
     assert_eq!(
         those(&results, "error"),
         ["3:12-3:19:LogicalNot:$value"],
