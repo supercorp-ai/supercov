@@ -1,68 +1,86 @@
 name: Windows probe
-
-# Windows can only be exercised on a Windows runner: three dependencies compile
-# C and assembly in their build scripts and need MSVC, and nothing else runs the
-# Windows process supervisor. This builds the release binary and runs the same
-# packed-install coverage gate a release runs, without the staging, packing and
-# size gates a release also needs, so a Windows question can be answered in one
-# dispatch.
-#
-# `SUPERCOV_PHASE_TIMING=1` makes the run print where its setup phase went, and
-# the gate runs twice, because a second run over an identical file set on a
-# machine with real-time scanning is not the same measurement as the first.
-
 on:
   workflow_dispatch:
-    inputs:
-      architectures:
-        description: Which Windows architectures to probe
-        required: false
-        type: choice
-        default: x64
-        options:
-          - x64
-          - both
-
 permissions:
   contents: read
-
-# A cache (npm's, Cargo's, apt's, Maven's) whose download stalls is given up
-# after three minutes a segment, and the job goes on without it: a cache only
-# saves time. On 2026-12-03 Self Coverage's build sat 35 minutes in its setup
-# (the cancelled job kept no log) and the job's limit ended it; a restore
-# that stalls retries for up to ten minutes a segment by default.
 env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
-
+  CARGO_NET_RETRY: "10"
+  SUPERCOV_REQUIRE_PHP: "1"
 jobs:
   probe:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    name: PHP attempt counter
+    runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(inputs.architectures == 'both' && '{"include":[{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]}' || '{"include":[{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]}') }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/stable-rust
         with:
-          targets: ${{ matrix.target }}
-      # The same-version native packages do not exist until a release publishes
-      # them, so the circular optional dependency is omitted here as it is
-      # everywhere else that installs before a release.
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: compatibility
+          save-if: false
       - uses: ./.github/actions/npm-ci
-        with:
-          args: --omit=optional
-      - run: cargo build --release --target ${{ matrix.target }} -p supercov
-      - name: Packed install and real Rust run, first pass
-        env:
-          SUPERCOV_PHASE_TIMING: 1
-        run: node scripts/native-package-integration.mjs --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/supercov.exe
-      - name: Packed install and real Rust run, second pass
-        env:
-          SUPERCOV_PHASE_TIMING: 1
-        run: node scripts/native-package-integration.mjs --target ${{ matrix.target }} --binary target/${{ matrix.target }}/release/supercov.exe
+      - name: Check both file names with PHP and run the CLI tests
+        shell: python {0}
+        run: |
+          from pathlib import Path
+          import os,json,hashlib,subprocess as sp,tempfile
+          test=Path("crates/supercov-cli/tests/php_mutation.rs")
+          base=sp.check_output(["git","show","HEAD~2:"+test.as_posix()])
+          candidate=sp.check_output(["git","show","HEAD~1:"+test.as_posix()])
+          assert hashlib.sha256(base).hexdigest()=="4bd4ac51f328a26b64c770f97481128679a5b23f705eae70de0ded6c1c23d2a6"
+          assert hashlib.sha256(candidate).hexdigest()=="49cdc2d132b508f55c1a7e19c4dc5639dbf112b2a8d076febb67860c778c5d77"
+          assert test.read_bytes().replace(b"\r\n",b"\n")==candidate
+          sp.run(["php","-v"],check=True)
+          sp.run(["cargo","build","--locked","--bin","supercov"],check=True)
+          args=["cargo","test","--locked","-p","supercov","--test","php_mutation"]
+          name="a_single_indirect_failure_does_not_kill_a_php_mutant"
+          def run(label,source,targets,trace=None):
+              if test.read_bytes()!=source:
+                  test.write_bytes(source)
+              env=os.environ.copy()
+              if trace is not None:env["TRACE_COUNTER"]=str(trace)
+              p=sp.run(args+targets,env=env,stdout=sp.PIPE,stderr=sp.STDOUT,text=True,errors="replace")
+              print(label,p.returncode,flush=True)
+              for line in p.stdout.splitlines():
+                  if any(s in line for s in ["LogicalNot","test result:","panicked at","error[","failed to","test "+name]):
+                      print(line[:256],flush=True)
+              return p
+          with tempfile.TemporaryDirectory() as work:
+              loc=Path(work).resolve()
+              example=loc/"attempts"
+              print("PHP stream writes",flush=True)
+              for form,path in [("verbatim","\\\\?\\"+str(example)),("ordinary",str(example))]:
+                  example.unlink(missing_ok=True)
+                  cmd='$p=getenv("ATTEMPTS"); $n=@file_put_contents($p,"x",FILE_APPEND); echo json_encode([$n,@file_get_contents($p)]);'
+                  result=sp.check_output(["php","-r",cmd],env=dict(os.environ,ATTEMPTS=path),text=True)
+                  print(form,result,"present",example.exists(),flush=True)
+              single=[name,"--","--exact","--nocapture"]
+              a=run("original",base,single)
+              for label,source in [("before",base),("after",candidate)]:
+                  trace=loc/(label+".jsonl")
+                  trace.unlink(missing_ok=True)
+                  instrumented=source.replace(b'score(false);\nreturn [',b'$observed = score(false);\nreturn [',1)
+                  instrumented=instrumented.replace(b"'Stream::test' => function () {",b"'Stream::test' => function () use ($observed) {",1)
+                  original=b'file_put_contents($path, "x", FILE_APPEND);'
+                  assert instrumented.count(original)==1
+                  instrumented=instrumented.replace(original,b'$w = @file_put_contents($path, "x", FILE_APPEND); $got = @file_get_contents($path); file_put_contents(getenv("TRACE_COUNTER"), json_encode([$observed, $w, $got]) . PHP_EOL, FILE_APPEND);')
+                  trial=run(label+" trace",instrumented,single,trace)
+                  events=[json.loads(line) for line in trace.read_text().splitlines()] if trace.is_file() else []
+                  print(label,"events",events,flush=True)
+              b=run("candidate",candidate,single)
+              c=run("candidate repeat",candidate,single)
+              all_tests=run("candidate suite",candidate,["--","--test-threads=1"])
+              assert "LogicalNot:$value" in a.stdout or a.returncode==0
+              assert b.returncode==c.returncode==all_tests.returncode==0
+              assert all("1 passed; 0 failed" in p.stdout for p in (b,c))
+              assert "5 passed; 0 failed" in all_tests.stdout
