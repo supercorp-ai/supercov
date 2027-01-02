@@ -1,1 +1,0 @@
-- C++ now measures both empty and nonempty range-based loops when `#if` and `#else` each supply a single expression statement. Coverage includes the statement the compiler selected.

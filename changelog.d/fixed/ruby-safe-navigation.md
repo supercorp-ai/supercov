@@ -1,1 +1,0 @@
-- Ruby coverage now records the correct branch of `&.` when its receiver overrides `nil?` or has no such method. Measuring the call could previously raise a `NoMethodError` on a `BasicObject`.

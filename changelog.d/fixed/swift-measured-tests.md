@@ -1,1 +1,0 @@
-- Swift mutation testing keeps tests that ran the affected code during coverage even when they take another path in the next run. A missed callback could otherwise look like a surviving change.

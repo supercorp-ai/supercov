@@ -1,1 +1,0 @@
-- C# mutation workers allocate less memory at startup by comparing type names directly in assembly metadata.

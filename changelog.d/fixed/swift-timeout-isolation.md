@@ -1,1 +1,0 @@
-- Swift mutation testing can now identify a failing XCTest case hidden behind a timeout in the same group. The case must fail five times on its own and pass ten times without the edit.

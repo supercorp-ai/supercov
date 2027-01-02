@@ -1,1 +1,0 @@
-- In JavaScript, TypeScript, C and C++ runs, filenames with quotes or newlines no longer cause Git to hide changes to unrelated files in the test workspace.

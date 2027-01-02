@@ -2,7 +2,7 @@ name: supercov
 description: >-
   Test coverage, test by test, and mutation testing for dart test and flutter
   test: lines, branches and MC/DC, and which test reached each.
-version: "5.4.3"
+version: "5.4.4"
 homepage: https://supercov.com/docs/dart
 repository: https://github.com/supercorp-ai/supercov
 issue_tracker: https://github.com/supercorp-ai/supercov/issues

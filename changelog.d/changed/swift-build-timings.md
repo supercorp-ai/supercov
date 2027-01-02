@@ -1,1 +1,0 @@
-- With `SUPERCOV_PHASE_TIMING=1`, Swift reports how long each build step takes and how long the package waits for Supercov's source rewriter.

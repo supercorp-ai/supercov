@@ -1,1 +1,0 @@
-- JavaScript and TypeScript coverage measures simple getters and setters when code converts a property value to a string. Reading the accessor function from a property descriptor keeps its original source.

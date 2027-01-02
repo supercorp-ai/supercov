@@ -1,1 +1,0 @@
-- Large test queries can return a shorter page of results without reading the coverage index again.
