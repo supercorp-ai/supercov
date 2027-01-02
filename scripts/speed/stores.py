@@ -42,7 +42,7 @@ def generate(root, project):
                 "--branch", "1.0.23", target, root], check=True, timeout=75)
         assert sp.check_output(["git", "rev-parse", "HEAD"], cwd=root).decode().strip() == revision
         return ["cargo", "test", "--tests"], 34
-    shutil.copytree("tests/compat/fixtures/javascript-node-test", root)
+    shutil.copytree(Path(__file__).resolve().parents[2] / "tests/compat/fixtures/javascript-node-test", root)
     return ["npm", "test"], 3
 
 
@@ -71,38 +71,83 @@ def process(project, root):
         if n not in counts:
             continue
         print(project, n, flush=True)
+        active = root / ".supercov/runs"
         for key in questions:
-            expected = None
-            costs = []
-            for rep in range(-1, rounds):
-                order = list(tools)
-                if rep % 2:
-                    order.reverse()
-                times = {}
-                for label in order:
-                    elapsed, digest, answer = ask(tools[label], root, key)
-                    if expected is None:
-                        expected = digest
-                    assert expected == digest
-                    data = answer["data"]
-                    if key == "list":
-                        assert answer["pagination"]["total"] == n
-                        shown = data["runs"]
-                        assert [row["id"] for row in shown] == result["ids"][::-1][:20]
-                        assert all(row["testExitCode"] == 0 for row in shown)
-                    elif key == "tests":
-                        assert data["tests"] == known and data["run"] == current
-                    else:
-                        assert data["run"] == current and data["testOutcomes"]["passed"] == count
-                    times[label] = elapsed
-                if rep >= 0:
-                    costs.append(times)
-            result["checkpoints"].append(dict(total=n, key=key, sha=expected, ns=costs))
-    for run, digests in zip(result["ids"], result["files"], strict=True):
-        folder = root / ".supercov/runs" / run
-        assert digests == [sha((folder / f).read_bytes()) for f in ["run.json", "evidence.raw.gz"]]
+            with tempfile.TemporaryDirectory(dir=root.parent) as temp:
+                scratch = Path(temp)
+                for label in tools:
+                    shutil.copytree(active, scratch / label)
+                active.rename(scratch / "saved")
+                try:
+                    compare(root, key, scratch, result, known, count, n, current)
+                finally:
+                    (scratch / "saved").rename(active)
+    verify(root / ".supercov/runs", result)
     result["roster"] = known
     return result
+
+
+def compare(root, key, scratch, result, known, count, n, current):
+    active = root / ".supercov/runs"
+    original = indexes(scratch / "saved")
+    assert all(indexes(scratch / label) == original for label in tools)
+    expected = None
+    costs = []
+    initial = {}
+    ready = {}
+    for rep in range(-2, rounds):
+        order = list(tools)
+        if rep % 2:
+            order.reverse()
+        times = {}
+        for label in order:
+            copy = scratch / label
+            copy.rename(active)
+            try:
+                elapsed, digest, answer = ask(tools[label], root, key)
+            finally:
+                active.rename(copy)
+            if rep == -2:
+                initial[label] = dict(ns=elapsed, rebuilt=changed(original, indexes(copy)))
+            elif rep == -1:
+                ready[label] = indexes(copy)
+            if expected is None:
+                expected = digest
+            assert expected == digest
+            data = answer["data"]
+            if key == "list":
+                assert answer["pagination"]["total"] == n
+                shown = data["runs"]
+                assert [row["id"] for row in shown] == result["ids"][::-1][:20]
+                assert all(row["testExitCode"] == 0 for row in shown)
+            elif key == "tests":
+                assert data["tests"] == known and data["run"] == current
+            else:
+                assert data["run"] == current and data["testOutcomes"]["passed"] == count
+            times[label] = elapsed
+        if rep >= 0:
+            costs.append(times)
+    for label in tools:
+        copy = scratch / label
+        assert indexes(copy) == ready[label]
+        verify(copy, result)
+    result["checkpoints"].append(dict(total=n, key=key, sha=expected,
+                                      ns=costs, initial=initial))
+
+
+def indexes(root):
+    return {f.parent.name: (f.stat().st_mtime_ns, sha(f.read_bytes()))
+            for f in root.glob("*/query-index.v1.bin")}
+
+
+def changed(before, after):
+    return sum(before.get(run) != after.get(run) for run in before.keys() | after.keys())
+
+
+def verify(directory, result):
+    for run, digests in zip(result["ids"], result["files"], strict=True):
+        folder = directory / run
+        assert digests == [sha((folder / f).read_bytes()) for f in ["run.json", "evidence.raw.gz"]]
 
 
 report = dict(binaries={k: sha(f.read_bytes()) for k, f in tools.items()},
@@ -110,5 +155,4 @@ report = dict(binaries={k: sha(f.read_bytes()) for k, f in tools.items()},
 for project in ("node", "semver"):
     with tempfile.TemporaryDirectory() as work:
         report["projects"][project] = process(project, Path(work) / project)
-if measure:
-    Path("stores.json").write_text(json.dumps(report, indent=2) + "\n")
+Path("stores.json").write_text(json.dumps(report, indent=2) + "\n")

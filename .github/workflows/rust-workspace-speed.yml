@@ -2,39 +2,10 @@ name: Measure saved-run queries
 on:
   workflow_dispatch:
 permissions:
+  actions: read
   contents: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: base
-            ref: 401b992b4c136e1d51ddf39d2c1a757243082bed
-          - variant: candidate
-            ref: 54582bcefc0742e521cd8fadef3ed904c0e2d327
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ matrix.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-workspace-speed
-          save-if: "false"
-      - run: |
-          test "$(git rev-parse HEAD)" = "${{ matrix.ref }}"
-          cargo build --locked --profile measure --bin supercov
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.variant }}
-          path: target/measure/supercov
-          retention-days: 3
   compare:
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -48,8 +19,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: bin
+          github-token: ${{ github.token }}
+          run-id: 53294838045
       - run: |
           set -euo pipefail
+          echo "a4c927c4468f473cd640239560e6a28928ceb3a0587f0a213998a1a95a9d4c6c  bin/base/supercov" | sha256sum --check
+          echo "1c1ad9dd240e398aa56560b5735869cbf47ff7c15ff1d89af916caec58665d21  bin/candidate/supercov" | sha256sum --check
           chmod +x bin/{base,candidate}/supercov
           python3 -B scripts/speed/stores.py bin/{base,candidate}/supercov
       - uses: actions/upload-artifact@v4
