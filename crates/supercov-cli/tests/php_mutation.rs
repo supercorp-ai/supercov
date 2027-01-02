@@ -229,6 +229,65 @@ fn assert_verdicts(verdicts: &BTreeMap<String, String>) {
     );
 }
 
+/// Both changes run before the tests. The first test catches a missing
+/// return. The second fails only once, regardless of the changed value.
+#[test]
+fn a_single_indirect_failure_does_not_kill_a_php_mutant() {
+    let Some(php) = php() else {
+        return;
+    };
+    let source = r#"<?php
+function score($value) {
+    return !$value;
+}
+"#;
+    let tests = r#"<?php
+score(false);
+return [
+    'Direct::test' => function () { return is_bool(score(true)); },
+    'Stream::test' => function () {
+        $path = getenv('ATTEMPTS');
+        file_put_contents($path, "x", FILE_APPEND);
+        return strlen(file_get_contents($path)) !== 3;
+    },
+];
+"#;
+    let project = project(
+        "php-indirect",
+        &[("src/w.php", source), ("tests/tests.php", tests)],
+    );
+    let command = [
+        "mutants",
+        "--",
+        &php,
+        "-d",
+        "disable_functions=pcntl_fork",
+        "tests/suite.php",
+    ];
+    // Count across the measured run, the control and the mutant, each in
+    // its own copy of the project.
+    let counter = Project::empty("php-attempts");
+    let path = counter.root.join("attempts");
+    project.supercov_with(
+        &command,
+        &[
+            ("SUPERCOV_STRONG_JOBS", "1"),
+            ("ATTEMPTS", path.to_str().unwrap()),
+        ],
+    );
+    let results = verdicts(&project);
+    assert_eq!(
+        those(&results, "error"),
+        ["3:12-3:19:LogicalNot:$value"],
+        "{results:?}"
+    );
+    assert_eq!(
+        those(&results, "killed"),
+        ["3:5-3:20:ReturnRemoval:removed"],
+        "{results:?}"
+    );
+}
+
 /// A change to subtraction makes amount(2) zero, so the second test
 /// passes even without setup. With the original code it needs setup.
 /// Neither change to the integer should be killed by that missing step.

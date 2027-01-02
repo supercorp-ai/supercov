@@ -737,6 +737,7 @@ fn a_control_that_ends_early() {
         cold: false,
         then: Vec::new(),
         again: false,
+        repeat: None,
         tests: 0,
         ms: 0,
     };
@@ -758,7 +759,7 @@ fn a_control_that_ends_early() {
         ..suite.answer(&job, 1)
     };
     let whole = suite.round.lists.of(vec![0, 1]);
-    assert_eq!(suite.round.settled(whole, &job, &answer), []);
+    assert_eq!(suite.round.settled(whole, &answer), []);
 }
 
 /// The other tests of the class ran after 0 in the suite. Here they run
@@ -830,4 +831,82 @@ fn a_longer_failing_control_leaves_the_shorter_check_to_run() {
     assert_eq!(found[&2], Finding::Survived);
     assert_eq!(suite.jobs_of(Some(2)), [vec![1, 2], vec![0, 1, 2, 3]]);
     assert!(suite.jobs_of(None).contains(&vec![1]));
+}
+
+/// A test that saw only the suite setup can also fail for reasons of its
+/// own. Check the same mutant in the same process mode and test order again.
+#[test]
+fn an_indirect_failure_has_to_repeat() {
+    for anew in [false, true] {
+        let attempts = std::cell::Cell::new(0);
+        let mutants = (0..4)
+            .map(|id| Wanted {
+                before_tests: true,
+                others: HashSet::from([1]),
+                ..wanted(id, &[0, 1])
+            })
+            .collect();
+        let mut suite = Suite::of(&[0, 1], mutants, 2, |run| match (run.mutant, run.test) {
+            (Some(0), 1) => {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 { Fails } else { Passes }
+            }
+            (Some(1), 1) => Fails,
+            (Some(2), 0) => Fails,
+            _ => Passes,
+        });
+        suite.anew = anew;
+        let found = suite.run();
+        assert_eq!(found[&0], Finding::Inconsistent);
+        assert_eq!(found[&1], killed(1));
+        assert_eq!(found[&2], killed(0));
+        assert_eq!(found[&3], Finding::Survived);
+        for id in [0, 1] {
+            let jobs: Vec<_> = suite.jobs.iter().filter(|(m, ..)| *m == Some(id)).collect();
+            assert_eq!(jobs.len(), 3);
+            assert_eq!(jobs[1], &(Some(id), vec![0, 1], true));
+            assert_eq!(jobs[1], jobs[2]);
+        }
+        assert_eq!(suite.jobs_of(Some(2)), [vec![0]]);
+    }
+}
+
+/// A control can show the indirect failure was missing setup. The rerun
+/// with the entire class starts with no failure to confirm.
+#[test]
+fn an_indirect_failure_from_missing_setup_is_discarded() {
+    let mut mutant = wanted(0, &[1]);
+    mutant.others.insert(1);
+    let mut suite = Suite::of(&[0, 0], vec![mutant, wanted(1, &[0])], 1, |run| {
+        if run.test == 1 && !run.before.contains(&0) {
+            Fails
+        } else {
+            Passes
+        }
+    });
+    assert_eq!(suite.run()[&0], Finding::Survived);
+    assert_eq!(suite.jobs_of(Some(0)), [vec![1], vec![0, 1]]);
+}
+
+/// A control can be assigned to a worker that has to restart. It did
+/// not confirm the failure seen in a fork. Keep the whole class's
+/// eventual passing order in the mode that actually ran it too.
+#[test]
+fn a_restarted_control_cannot_settle_a_fork() {
+    let mut suite = Suite::of(&[0, 0], vec![wanted(0, &[1])], 1, |run| {
+        if run.mutant.is_some() { Fails } else { Passes }
+    });
+    suite.round.queue.clear();
+    for (mutant, tests) in [(Some(0), vec![1]), (None, vec![1]), (None, vec![0, 1])] {
+        let Next::Do(id, job) = suite.round.next() else {
+            panic!("expected a job");
+        };
+        assert_eq!(job.mutant, mutant);
+        assert_eq!(suite.round.lists.tests(job.list), tests);
+        suite.anew = mutant.is_none();
+        let answer = suite.answer(&job, 1);
+        assert!(suite.round.done(id, answer).is_empty());
+    }
+    let ran = [Some(0), Some(1)];
+    assert_eq!(suite.round.passing, trail(true, &ran).collect());
 }

@@ -384,6 +384,34 @@ fn a_mutant_whose_tests_are_in_one_suite_after_the_other() {
     assert_eq!(verdicts(&stage, &results), ["survived", "survived"]);
 }
 
+/// One suite passes with both mutants. In the other suite only the
+/// second mutant makes its test fail twice.
+#[test]
+fn another_suite_passing_does_not_resolve_a_disagreement() {
+    for pass_first in [true, false] {
+        let stage = stage(&["one", "two"], &[&[0, 1], &[0, 1]]);
+        let (_, results) = stage.with(1, |_, process| {
+            if pass_first {
+                process.has(&["one"]).does_the_rest(None);
+            }
+            let mut other = process.has(&["two"]);
+            let mut failed = false;
+            while let Some((job, tests)) = other.job() {
+                if job["mutant"] == 2 || (job["mutant"] == 1 && !failed) {
+                    failed |= job["mutant"] == 1;
+                    other.answers("failed", &tests, &tests);
+                } else {
+                    other.answers("passed", &tests, &[]);
+                }
+            }
+            if !pass_first {
+                process.has(&["one"]).does_the_rest(None);
+            }
+        });
+        assert_eq!(verdicts(&stage, &results), ["error", "killed"]);
+    }
+}
+
 /// A mutant with a file of its own needs a process that has not loaded the
 /// original: only the dependencies' classes are loaded before it, and one
 /// that has the file by then starts again.
