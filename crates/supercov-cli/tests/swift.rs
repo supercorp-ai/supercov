@@ -1137,6 +1137,44 @@ let package = Package(
 )
 "#;
 
+/// SwiftPM can reuse a caller containing the previous implementation even
+/// after recompiling the library where the function was edited.
+#[test]
+fn swift_tests_see_an_edit_to_a_body_compiled_into_the_caller() {
+    if !swift_is_here() {
+        return;
+    }
+    let source = "Sources/Stock/Item.swift";
+    let project = project(
+        "swift-client-edit",
+        &[
+            ("Package.swift", TESTED),
+            (
+                source,
+                "@_alwaysEmitIntoClient public func value() -> Int { 1 }\n",
+            ),
+            (
+                "Tests/StockTests/ItemTests.swift",
+                "import Stock\nimport XCTest\nfinal class ItemTests: XCTestCase {\n    func testValue() { XCTAssertEqual(Stock.value(), 1) }\n}\n",
+            ),
+            ("Tests/More-Tests/More.swift", ""),
+        ],
+    );
+    let run = || project.supercov(&["--", "swift", "test"]);
+    run().succeeds();
+    let again = run();
+    again.succeeds();
+    assert!(
+        !again.stderr().contains("Build complete!"),
+        "{}",
+        all(&again)
+    );
+    project.edit(source, "{ 1 }", "{ 2 }");
+    contains_all(&run().exits(1), &["testValue", "XCTAssertEqual failed"]);
+    project.edit(source, "{ 2 }", "{ 1 }");
+    run().succeeds();
+}
+
 /// A file filter is for the build with mutants only. Switching files on the
 /// next pass must also rebuild callers of code emitted into their module.
 #[test]

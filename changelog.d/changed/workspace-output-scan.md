@@ -1,1 +1,0 @@
-- Supercov compares the files present before and after a test command in path order, with fewer copies of file names and fewer lookups. C and C++ mutation runs skip this check when rebuilding in a private copy.

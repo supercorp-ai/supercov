@@ -1,1 +1,0 @@
-- Go tests now report failures and skips from cleanup and parallel subtests. A test that fails before it skips is recorded as failed, as it is in `go test`.

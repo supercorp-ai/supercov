@@ -1,1 +1,0 @@
-- Dart mutation testing now reports an assertion that failed before a test stopped responding. The result names the failing test even if a callback never ran.

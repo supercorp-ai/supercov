@@ -1,1 +1,0 @@
-- Vitest worker threads can reuse the code Node compiled for Supercov earlier in the same coverage run.
