@@ -28,6 +28,10 @@ const CLASS_SETUP: &str = "#<class setup>";
 /// What ran before the tests and between their classes.
 const OUTSIDE: &str = "#<outside every test>";
 
+/// Earlier runs could count an order-dependent failure as a kill without
+/// checking that the same tests passed on the original code.
+pub(crate) const PHP_FRONTEND_VERSION: &str = "php-owned-v2";
+
 /// Directories that PHP projects keep tests of one kind in: Laravel has its
 /// tests of whole requests in `Feature` and those in a browser in `Browser`,
 /// and Symfony and Codeception theirs in `Functional` and `Acceptance`.
@@ -62,7 +66,7 @@ pub fn php_declaration() -> FrontendRunDeclaration {
     FrontendRunDeclaration {
         protocol_version: LANGUAGE_FRONTEND_PROTOCOL_VERSION,
         frontend_id: "supercov-php".into(),
-        frontend_version: "php-owned-v1".into(),
+        frontend_version: PHP_FRONTEND_VERSION.into(),
         language: "php".into(),
         structural_source: StructuralSource::OwnedProbes,
         runners: RUNNERS.map(runner).to_vec(),
