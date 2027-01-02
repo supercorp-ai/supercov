@@ -215,7 +215,8 @@ pub(crate) enum Ended {
     Failed(String, Option<String>),
     /// It ended well, without having run all that it was asked for.
     Short,
-    Late(String),
+    /// The limit reached and, when reported, the last case XCTest started.
+    Late(String, Option<String>),
 }
 
 /// What a mutant's tests say of it.
@@ -775,6 +776,30 @@ const SHORT_MS: u64 = 50;
 /// still needs all its repeats and controls at their usual deadlines.
 const QUICK_CHECK: Duration = Duration::from_secs(1);
 
+/// Only wait for a case to start if the group reported case names.
+/// A runner that buffers its output still gets a short process limit.
+#[derive(Clone, Copy)]
+enum QuickCheck {
+    FromLaunch,
+    FromCase,
+}
+
+fn first_check(running: Option<&str>) -> QuickCheck {
+    if running.is_some() {
+        QuickCheck::FromCase
+    } else {
+        QuickCheck::FromLaunch
+    }
+}
+
+fn deadlines(ordinary: Duration, quick: Option<QuickCheck>) -> (Duration, Option<Duration>) {
+    match quick {
+        None => (ordinary, None),
+        Some(QuickCheck::FromLaunch) => (ordinary.min(QUICK_CHECK), None),
+        Some(QuickCheck::FromCase) => (ordinary, Some(QUICK_CHECK)),
+    }
+}
+
 /// A short first group is worth its process only where a long selection
 /// follows it. Keep the plan's order within the group. Charge a millisecond
 /// even to tests that finished within a tick of the clock.
@@ -797,25 +822,38 @@ fn first_group(tests: &[usize], milliseconds: impl Fn(usize) -> u64) -> Vec<usiz
     short
 }
 
-/// The quickest case can itself be the one that hangs. Try at most one
-/// more in a package, where each first attempt has a short deadline.
-/// Don't repeat a short group already tried.
-fn quick_cases(number: u32, group: &[usize], tests: &[Test], package: bool) -> Vec<usize> {
+/// Try at most two cases in a package, each with a short deadline.
+/// With just two, a slow measurement of the other case must not hide
+/// its assertion. Start with the one XCTest wasn't running when it
+/// stopped. A name changes only the order, never the verdict.
+fn quick_cases(
+    number: u32,
+    group: &[usize],
+    tests: &[Test],
+    package: bool,
+    running: Option<&str>,
+) -> Vec<usize> {
     // A passing control must never become a retry of the changed code.
     if number == NONE || group.len() < 2 || !tests[group[0]].is_xctest {
         return Vec::new();
     }
     let milliseconds = |i: usize| tests[i].milliseconds;
-    if !first_group(group, milliseconds).is_empty() {
+    // A short group can stall on the same case as the full selection.
+    // A package can still check its quickest cases in separate processes.
+    if !package && !first_group(group, milliseconds).is_empty() {
         return Vec::new();
     }
+    let pair = package && group.len() == 2;
     let mut quick = group
         .iter()
         .copied()
-        .filter(|&test| milliseconds(test) <= SHORT_MS)
+        .filter(|&test| pair || milliseconds(test) <= SHORT_MS)
         .collect::<Vec<_>>();
     quick.sort_by_key(|&test| milliseconds(test));
     quick.truncate(if package { 2 } else { 1 });
+    if quick.len() == 2 && running.is_some_and(|name| tests[quick[0]].name.ends_with(name)) {
+        quick.swap(0, 1);
+    }
     quick
 }
 
@@ -853,6 +891,60 @@ fn replay_pass(tried: Said, compare: impl FnOnce() -> Said) -> Said {
         Said::Killed { .. } => compare(),
         _ => Said::Survived,
     }
+}
+
+/// A selection can pass while the full command runs out of time under
+/// load. Require two timeouts or two failures. A split needs one more
+/// attempt, and a passing command always settles it.
+fn whole_result(mut run: impl FnMut() -> Ended) -> Said {
+    let mut failed = false;
+    let mut late = false;
+    loop {
+        match run() {
+            Ended::Passed | Ended::Short => return Said::Survived,
+            Ended::Late(why, _) if late => return Said::Late(why),
+            Ended::Late(..) => late = true,
+            Ended::Failed(..) if failed => {
+                return Said::Killed {
+                    line: String::new(),
+                    by: None,
+                };
+            }
+            Ended::Failed(..) => failed = true,
+        }
+    }
+}
+
+/// A timeout cannot confirm an assertion failure, or vice versa. Stop
+/// when one result has recurred often enough or neither can still do so.
+fn retried(
+    each_time: bool,
+    mut run: impl FnMut(bool) -> Said,
+    separate: impl FnOnce(&[Said]) -> Said,
+) -> Said {
+    let mut failures = Vec::new();
+    let mut late = 0;
+    let mut other = None;
+    for left in (0..TRIED).rev() {
+        let answer = run(true);
+        match answer {
+            Said::Killed { .. } => failures.push(answer.clone()),
+            Said::Late(_) => late += 1,
+            _ => other = Some(answer.clone()),
+        }
+        let most = failures.len().max(late);
+        if most == OFTEN {
+            let always_failed = each_time && late == 0 && other.is_none();
+            if always_failed || (0..TRIED).all(|_| run(false) == Said::Survived) {
+                return answer;
+            }
+            break;
+        }
+        if most + left < OFTEN {
+            break;
+        }
+    }
+    other.unwrap_or_else(|| separate(&failures))
 }
 
 impl Trial<'_> {
@@ -972,7 +1064,7 @@ impl Trial<'_> {
             .find_map(|test| self.check_case(mutant, test, None))
     }
 
-    fn check_case(&self, mutant: &Judged, test: usize, first: Option<Duration>) -> Option<Said> {
+    fn check_case(&self, mutant: &Judged, test: usize, first: Option<QuickCheck>) -> Option<Said> {
         self.starts_of(&[test], false)
             .into_iter()
             .find_map(|start| {
@@ -1036,16 +1128,6 @@ impl Trial<'_> {
     /// is what makes them fail then: so they are to fail several times with it
     /// and never without it, unless they failed `each_time` and still do.
     fn compared(&self, mutant: &Judged, each_time: bool) -> Said {
-        let (mut noticed, mut other) = (Vec::new(), Vec::new());
-        loop {
-            match self.tried(mutant) {
-                said @ (Said::Killed { .. } | Said::Late(_)) => noticed.push(said),
-                said => other.push(said),
-            }
-            if noticed.len() == OFTEN || other.len() > TRIED - OFTEN {
-                break;
-            }
-        }
         let without = Judged {
             id: mutant.id,
             number: NONE,
@@ -1053,22 +1135,23 @@ impl Trial<'_> {
             outside: mutant.outside,
             guarded: false,
         };
-        let is_its_own = noticed.len() == OFTEN
-            && (other.len() < usize::from(each_time)
-                || (0..TRIED).all(|_| self.tried(&without) == Said::Survived));
-        // A selection that always fails with the change can also fail
-        // without it in an unrelated test. Check the named tests alone
-        // before discarding every failure of the selection.
-        if !is_its_own && other.is_empty() && mutant.tests.len() > 1 {
-            return apart(&noticed, |test, changed| {
-                let starts = self.starts_of(&[test], false);
-                starts.first().map_or(Ended::Short, |start| {
-                    self.one(start, if changed { mutant.number } else { NONE })
+        retried(
+            each_time,
+            |changed| self.tried(if changed { mutant } else { &without }),
+            |failures| {
+                // A different test can fail without the change. Check
+                // the named cases alone before dismissing the group.
+                if mutant.tests.len() < 2 {
+                    return Said::Survived;
+                }
+                apart(failures, |test, changed| {
+                    let starts = self.starts_of(&[test], false);
+                    starts.first().map_or(Ended::Short, |start| {
+                        self.one(start, if changed { mutant.number } else { NONE })
+                    })
                 })
-            });
-        }
-        let said = if is_its_own { noticed } else { other };
-        said.into_iter().next_back().unwrap_or(Said::Survived)
+            },
+        )
     }
 
     pub(crate) fn record(&self, mutant: &Judged, said: &Said, started: Instant) {
@@ -1125,7 +1208,7 @@ impl Trial<'_> {
         let mut unclear = started < mutant.tests.len();
         for start in starts {
             let mut ended = self.one(&start, mutant.number);
-            if matches!(ended, Ended::Late(_)) {
+            if let Ended::Late(_, running) = &ended {
                 // A hanging case can hide an assertion later in XCTest's
                 // order. Try to prove that failure before waiting again.
                 // Only a confirmed kill with a clean group control can
@@ -1135,10 +1218,12 @@ impl Trial<'_> {
                     &start.tests,
                     &self.tests,
                     !self.built.package.is_project,
+                    running.as_deref(),
                 );
+                let first = first_check(running.as_deref());
                 let kill = quick
                     .into_iter()
-                    .find_map(|test| self.check_case(mutant, test, Some(QUICK_CHECK)));
+                    .find_map(|test| self.check_case(mutant, test, Some(first)));
                 if let Some(kill) = kill.filter(|_| self.passes(&start)) {
                     return kill;
                 }
@@ -1148,7 +1233,7 @@ impl Trial<'_> {
                 Ended::Passed => {}
                 Ended::Short => unclear = true,
                 _ if !self.passes(&start) => unclear = true,
-                Ended::Late(why) => return Said::Late(why),
+                Ended::Late(why, _) => return Said::Late(why),
                 Ended::Failed(line, running) => {
                     let by = self.culprit(&line, running.as_deref(), &start.tests);
                     return Said::Killed { line, by };
@@ -1167,7 +1252,7 @@ impl Trial<'_> {
     #[cfg(target_os = "macos")]
     pub(crate) fn twice_late(&self, start: &Start, mutant: u32) -> Ended {
         match self.one(start, mutant) {
-            Ended::Late(_) => self.one(start, mutant),
+            Ended::Late(..) => self.one(start, mutant),
             ended => ended,
         }
     }
@@ -1192,12 +1277,13 @@ impl Trial<'_> {
         })
     }
 
-    /// Whether `by` fails again with the mutant on, by itself.
+    /// Only another failure confirms a named kill. A timeout on the
+    /// isolated retry leaves the full selection to decide.
     fn again(&self, mutant: &Judged, by: Option<usize>) -> bool {
         by.is_some_and(|test| {
             let starts = self.starts_of(&[test], false);
             let mut ended = starts.iter().map(|start| self.one(start, mutant.number));
-            ended.any(|ended| matches!(ended, Ended::Failed(..) | Ended::Late(_)))
+            ended.any(|ended| matches!(ended, Ended::Failed(..)))
         })
     }
 
@@ -1338,12 +1424,12 @@ impl Trial<'_> {
         self.one_with_limit(start, mutant, None)
     }
 
-    fn one_with_limit(&self, start: &Start, mutant: u32, deadline: Option<Duration>) -> Ended {
+    fn one_with_limit(&self, start: &Start, mutant: u32, quick: Option<QuickCheck>) -> Ended {
         #[cfg(target_os = "macos")]
         if self.built.launch.project.is_some() {
             return self.one_hosted(start, mutant);
         }
-        let limit = deadline.unwrap_or_else(|| limit(self.factor, self.took(&start.tests)));
+        let (limit, case) = deadlines(limit(self.factor, self.took(&start.tests)), quick);
         let (ended, ran) = with_room(&self.room, self.shared, self.memory, |memory| {
             let mut command = Command::new(&start.program);
             command
@@ -1353,7 +1439,7 @@ impl Trial<'_> {
                 .envs(self.environment.iter().map(|(name, value)| (name, value)))
                 .env(MUTANT_VARIABLE, mutant.to_string());
             self.starts.fetch_add(1, Ordering::Relaxed);
-            observed(&mut command, limit, memory, true)
+            observed(&mut command, limit, memory, true, case)
         });
         match ended {
             Ended::Passed if ran < start.tests.len() => Ended::Short,
@@ -1371,9 +1457,7 @@ impl Trial<'_> {
             return Said::Unclear;
         }
         let _turn = self.turn.lock().expect("no thread panics");
-        let mut late = None;
-        // It has to fail twice, as a single test has to.
-        for _ in 0..2 {
+        whole_result(|| {
             let arguments = self.arguments;
             #[cfg(target_os = "macos")]
             let again = crate::xcode_judge::results_in(self.built);
@@ -1387,22 +1471,8 @@ impl Trial<'_> {
                 .env(MUTANT_VARIABLE, mutant.to_string());
             self.starts.fetch_add(1, Ordering::Relaxed);
             let limit = limit(self.factor, self.whole);
-            match watched(&mut command, limit, u64::MAX, false).0 {
-                Ended::Passed | Ended::Short => return Said::Survived,
-                Ended::Late(why) => {
-                    late = Some(why);
-                    break;
-                }
-                Ended::Failed(..) => {}
-            }
-        }
-        match late {
-            Some(why) => Said::Late(why),
-            None => Said::Killed {
-                line: String::new(),
-                by: None,
-            },
-        }
+            watched(&mut command, limit, u64::MAX, false).0
+        })
     }
 
     /// The test, of those that were started, that a line says has failed.
@@ -1531,12 +1601,12 @@ pub(crate) fn watched(
     memory: u64,
     stops: bool,
 ) -> (Ended, usize) {
-    observed(command, limit, memory, stops).unwrap_or_else(|| out_of_memory(memory))
+    observed(command, limit, memory, stops, None).unwrap_or_else(|| out_of_memory(memory))
 }
 
 fn out_of_memory(memory: u64) -> (Ended, usize) {
     (
-        Ended::Late(format!("no end at {} MB of memory", memory >> 20)),
+        Ended::Late(format!("no end at {} MB of memory", memory >> 20), None),
         0,
     )
 }
@@ -1566,10 +1636,16 @@ fn with_room(
 /// None means the process exceeded its share of memory.
 fn observed(
     command: &mut Command,
-    limit: Duration,
+    mut limit: Duration,
     memory: u64,
     stops: bool,
+    mut case: Option<Duration>,
 ) -> Option<(Ended, usize)> {
+    enum Notice {
+        Failure,
+        CaseDeadline(Duration),
+    }
+
     let failed = |line: String| Some((Ended::Failed(line, None), 0));
     let pipe = std::io::pipe();
     let pipe = pipe.and_then(|(read, write)| write.try_clone().map(|other| (read, write, other)));
@@ -1615,7 +1691,16 @@ fn observed(
         {
             let text = String::from_utf8_lossy(&line);
             let mut heard = hears.lock().expect("no thread panics");
-            heard.running = started_in(&text).or(heard.running.take());
+            if let Some(name) = started_in(&text) {
+                heard.running = Some(name);
+                // Charge the short attempt from the first XCTest case.
+                // Further announcements cannot move the deadline back.
+                if let Some(budget) = case.take() {
+                    let _ = tell.send(Notice::CaseDeadline(
+                        started.elapsed().saturating_add(budget),
+                    ));
+                }
+            }
             heard.ran = heard.ran.max(ran_in(&text).unwrap_or_default());
             if !text.trim().is_empty() {
                 heard.last = text.trim().chars().take(300).collect();
@@ -1623,7 +1708,7 @@ fn observed(
             if stops && heard.failure.is_none() && says_failed(&text) {
                 let text = text.trim().chars().take(300).collect();
                 heard.failure = Some((text, heard.running.clone()));
-                let _ = tell.send(());
+                let _ = tell.send(Notice::Failure);
             }
             line.clear();
         }
@@ -1633,7 +1718,11 @@ fn observed(
     let status = loop {
         let mut poll = || child.try_wait().ok().flatten();
         let finished = match told.recv_timeout(LOOK) {
-            Ok(()) => break None,
+            Ok(Notice::Failure) => break None,
+            Ok(Notice::CaseDeadline(deadline)) => {
+                limit = limit.min(deadline);
+                poll()
+            }
             // Output often ends with the test. Keep polling if the test
             // closed its pipes early, without spinning on the closed channel.
             Err(mpsc::RecvTimeoutError::Disconnected) => poll().or_else(|| {
@@ -1675,7 +1764,7 @@ fn observed(
     let ended = match (heard.failure, late, status) {
         (Some((line, running)), ..) => Ended::Failed(line, running),
         (None, _, _) if exceeded => return None,
-        (None, Some(why), _) => Ended::Late(why),
+        (None, Some(why), _) => Ended::Late(why, heard.running),
         (None, None, Some(status)) if status.success() => Ended::Passed,
         (None, None, status) => {
             let how = status.map(|status| status.to_string());
@@ -1727,10 +1816,76 @@ mod tests {
                 if attempts == 1 {
                     failed()
                 } else {
-                    Ended::Late("busy".into())
+                    Ended::Late("busy".into(), None)
                 }
             }),
             None
+        );
+    }
+
+    #[test]
+    fn a_full_command_must_time_out_or_fail_twice() {
+        let failed = || Ended::Failed("issue".into(), None);
+        let late = || Ended::Late("busy".into(), None);
+        let check = |attempts: Vec<Ended>| {
+            let mut steps = attempts.into_iter();
+            let result = whole_result(|| steps.next().unwrap());
+            assert_eq!(steps.len(), 0);
+            result
+        };
+        assert_eq!(check(vec![late(), Ended::Passed]), Said::Survived);
+        assert_eq!(check(vec![failed(), Ended::Short]), Said::Survived);
+        assert_eq!(check(vec![failed(), late(), Ended::Passed]), Said::Survived);
+        assert_eq!(check(vec![late(), late()]), Said::Late("busy".into()));
+        assert_eq!(
+            check(vec![late(), failed(), Ended::Late("again".into(), None)]),
+            Said::Late("again".into())
+        );
+        let killed = Said::Killed {
+            line: String::new(),
+            by: None,
+        };
+        assert_eq!(check(vec![failed(), failed()]), killed);
+        assert_eq!(check(vec![failed(), late(), failed()]), killed);
+    }
+
+    #[test]
+    fn timeouts_and_failures_need_their_own_repeats() {
+        let failed = Said::Killed {
+            line: "issue".into(),
+            by: Some(0),
+        };
+        let late = Said::Late("busy".into());
+        let check = |each_time, sequence: &[&Said], expected, controls| {
+            let mut steps = sequence.iter();
+            let mut unchanged = 0;
+            let verdict = retried(
+                each_time,
+                |changed| {
+                    if changed {
+                        return (*steps.next().unwrap()).clone();
+                    }
+                    unchanged += 1;
+                    Said::Survived
+                },
+                |_| unreachable!(),
+            );
+            assert_eq!(steps.len(), 0);
+            assert_eq!(&verdict, expected);
+            assert_eq!(unchanged, controls);
+        };
+        let pass = Said::Survived;
+        check(false, &[&late, &late, &failed, &late], &late, TRIED);
+        check(true, &[&failed, &late, &failed, &failed], &failed, TRIED);
+        check(true, &[&pass, &failed, &failed, &failed], &failed, TRIED);
+        check(true, &[&failed, &failed, &failed], &failed, 0);
+        check(
+            false,
+            &[
+                &failed, &late, &failed, &late, &pass, &pass, &pass, &pass, &pass, &pass,
+            ],
+            &pass,
+            0,
         );
     }
 
@@ -1887,7 +2042,29 @@ mod tests {
     }
 
     #[test]
-    fn only_quick_cases_skipped_by_the_first_group_are_retried() {
+    fn a_stalled_short_group_must_not_hide_the_fastest_package_test() {
+        // The same eight cases measured on two runners. Only the slower
+        // runner had enough work left over to try a short group first.
+        let group = [0, 1, 2, 3, 4, 5, 6, 7];
+        for (costs, early) in [
+            ([12, 98, 181, 1, 12, 13, 13, 13], false),
+            ([18, 160, 293, 1, 20, 22, 20, 22], true),
+        ] {
+            let tests = costs.map(|milliseconds| Test {
+                name: String::new(),
+                id: String::new(),
+                is_xctest: true,
+                milliseconds,
+                place: None,
+            });
+            let short = first_group(&group, |i| costs[i]);
+            assert_eq!(short.contains(&0) && short.contains(&3), early);
+            assert_eq!(quick_cases(0, &group, &tests, true, None), [3, 0]);
+        }
+    }
+
+    #[test]
+    fn a_package_pair_tries_the_other_case_even_after_a_slow_measurement() {
         let mut tests = [0, 50, 100, 500, 51, 1, 2, 0].map(|milliseconds| Test {
             name: String::new(),
             id: String::new(),
@@ -1895,17 +2072,30 @@ mod tests {
             milliseconds,
             place: None,
         });
+        tests[0].name = "Shop.Sequence/testAll".into();
+        tests[2].name = "Shop.Sequence/testFirst".into();
         tests[5].is_xctest = false;
         tests[6].is_xctest = false;
-        let quick = |order: &[usize]| quick_cases(0, order, &tests, true);
-        assert!(quick_cases(NONE, &[1, 2], &tests, true).is_empty());
+        let quick = |order: &[usize]| quick_cases(0, order, &tests, true, None);
+        assert!(quick_cases(NONE, &[1, 2], &tests, true, None).is_empty());
         assert!(quick(&[5, 6]).is_empty());
         assert_eq!(quick(&[2, 1, 0]), [0, 1]);
         assert_eq!(quick(&[1, 7, 0]), [7, 0]);
-        assert_eq!(quick_cases(0, &[1, 7, 0], &tests, false), [7]);
-        assert_eq!(quick(&[1, 2]), [1]);
-        assert!(quick(&[0, 3]).is_empty());
-        assert!(quick(&[2, 4]).is_empty());
+        assert_eq!(quick_cases(0, &[1, 7, 0], &tests, false, None), [7]);
+        assert_eq!(quick_cases(0, &[1, 2], &tests, false, None), [1]);
+        assert_eq!(quick(&[1, 2]), [1, 2]);
+        let order = |running| quick_cases(0, &[0, 2], &tests, true, Some(running));
+        assert_eq!(order(".Sequence/testAll"), [2, 0]);
+        assert_eq!(order(".Sequence/testFirst"), [0, 2]);
+        assert_eq!(order(".Other/testAll"), [0, 2]);
+        assert_eq!(
+            quick_cases(0, &[0, 1, 7], &tests, true, Some(".Sequence/testAll")),
+            [7, 0]
+        );
+        assert_eq!(quick(&[0, 2, 4]), [0]);
+        assert_eq!(quick(&[0, 3]), [0, 3]);
+        assert!(quick_cases(0, &[0, 3], &tests, false, None).is_empty());
+        assert_eq!(quick(&[2, 4]), [4, 2]);
         assert!(quick(&[0]).is_empty());
         assert!(quick(&[]).is_empty());
     }
@@ -1949,7 +2139,11 @@ mod tests {
             assert_eq!(confirm(size, by, &failed, &failed, 0), None);
             assert_eq!(confirm(0, by, &failed, &failed, size), None);
         }
-        for other in [Ended::Passed, Ended::Short, Ended::Late("timeout".into())] {
+        for other in [
+            Ended::Passed,
+            Ended::Short,
+            Ended::Late("timeout".into(), None),
+        ] {
             assert_eq!(confirm(0, by, &other, &failed, 0), None);
             assert_eq!(confirm(0, by, &failed, &other, 0), None);
         }
@@ -2071,6 +2265,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn setup_does_not_use_up_the_first_isolated_case() {
+        let process = Duration::from_secs(9);
+        let quick = Some(first_check(Some(".C/blocked")));
+        assert_eq!(deadlines(process, quick), (process, Some(QUICK_CHECK)));
+        assert_eq!(
+            deadlines(process, Some(first_check(None))),
+            (QUICK_CHECK, None)
+        );
+        assert_eq!(deadlines(process, None), (process, None));
+
+        let watch = |script: &str, whole, case| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            observed(&mut command, whole, u64::MAX, true, Some(case))
+                .unwrap()
+                .0
+        };
+        let brief = Duration::from_millis(40);
+        let slow_setup =
+            "sleep 0.2; printf \"Test Case 'C.check' started\\na.swift:1: error: no\\n\"";
+        assert_eq!(
+            watch(slow_setup, process, brief),
+            Ended::Failed("a.swift:1: error: no".into(), Some(".C/check".into()))
+        );
+        let stuck = "echo \"Test Case 'C.stuck' started\"; sleep 60";
+        let since = Instant::now();
+        let Ended::Late(_, name) = watch(stuck, process, brief) else {
+            panic!("the case must time out");
+        };
+        assert_eq!(name.as_deref(), Some(".C/stuck"));
+        assert!(since.elapsed() < process);
+        // A case announcement may shorten the ordinary limit, never extend it.
+        assert_eq!(
+            watch(stuck, Duration::from_secs(1), process),
+            Ended::Late("no end after 1 s".into(), Some(".C/stuck".into()))
+        );
+        // Even a process that never announces a case has a deadline.
+        assert_eq!(
+            watch("sleep 60", Duration::ZERO, process),
+            Ended::Late("no end after 0 s".into(), None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_test_process_is_ended_once_it_has_said_enough() {
         let most = u64::MAX;
         let passed = "echo; echo 'Executed 2 tests, with 0 failures'";
@@ -2103,7 +2342,7 @@ mod tests {
             panic!("it failed");
         };
         assert_eq!(running.as_deref(), Some(".C/test"));
-        let late = |why: &str| Ended::Late(why.into());
+        let late = |why: &str| Ended::Late(why.into(), None);
         // What it started in a group of its own ends with it, and holds
         // nothing up where it is the only one that is left.
         let apart = "perl -e 'setpgrp; sleep 60' & echo $! > \"$0\"; ";
@@ -2143,6 +2382,16 @@ mod tests {
         }
         std::fs::remove_file(&place).unwrap();
         assert_eq!(sh("sleep 60", 0, most, true).0, late("no end after 0 s"));
+        assert_eq!(
+            sh(
+                "echo \"Test Case 'C.blocked' started\"; sleep 60",
+                1,
+                most,
+                true
+            )
+            .0,
+            Ended::Late("no end after 1 s".into(), Some(".C/blocked".into()))
+        );
         assert_eq!(
             sh("sleep 60", 50, 1024, true).0,
             late("no end at 0 MB of memory")

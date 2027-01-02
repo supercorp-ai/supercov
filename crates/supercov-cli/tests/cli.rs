@@ -24619,7 +24619,11 @@ fn a_go_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@1",
             "fs.create_dir_all@2",
             "fs.read@6",
-            "fs.open@1",
+            // The source and test are read at capture. Only the module
+            // file needs a separate read for its fingerprint.
+            "fs.read#source-capture.capture.read@2 => w.go",
+            "fs.read#source-capture.capture.read@3 => w_test.go",
+            "fs.open#integrity.digest-paths => go.mod",
             "fs.read_dir@3",
             "fs.read_dir@9",
             "fs.read_dir@14",
@@ -24684,7 +24688,9 @@ fn a_maven_run_whose_own_step_fails_says_so() {
             "fs.create_dir_all@1",
             "fs.create_dir_all@2",
             "fs.read@4",
-            "fs.open@1",
+            "fs.read#source-capture.capture.read@2 => W.java",
+            "fs.read#source-capture.capture.read@3 => WTest.java",
+            "fs.open#integrity.digest-paths => pom.xml",
             "fs.read_dir@10",
             "fs.create_dir_all@14",
             "fs.create_dir_all@13",

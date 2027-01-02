@@ -1072,14 +1072,18 @@ next pass builds on. Your command's tests run there without a mutant first.
 Then each mutant gets a test process of its own, with the mutant on from its
 start, that runs only the tests that reach it and ends at the first failure.
 
-A failure counts when the test that failed fails again by itself and the same
-tests pass without the mutant. A failure that also comes without a mutant now
-and then has to come back five times. One that does not come back each time
-counts when it comes in three of ten tries and in none of ten without the
-mutant: what a mutant breaks can hang on the order of a `Set`. Tests that only pass together with the
-rest of their suite run with it, and tests that need everything run as your own
-command runs them. A mutant is late
-when its tests are twice and are not without it.
+A failure counts when the test fails again on its own and the same tests pass
+without the mutant. If the isolated retry times out, Supercov retries the full
+selection. A failure that also occurs without the mutant has to recur five
+times with it. An intermittent failure counts if it occurs in three of ten
+tries with the mutant and none of ten without it. For example, a test may
+fail only for certain iteration orders of a `Set`. Supercov counts timeouts
+and failures separately throughout these retries.
+
+Tests that only pass together with the rest of their suite run with it.
+Tests that need everything run as your own command runs them. A mutant is
+late when its tests time out twice and pass without it. If the full
+command fails once and times out once, a third run decides the result.
 
 For a long selection of XCTest cases, Supercov can try a short group
 first. An early failure counts only when the same test fails alone with
@@ -1087,14 +1091,23 @@ the edit and both the group and the test alone pass without it. Otherwise
 Supercov runs the full selection, even if the short group timed out.
 
 An XCTest case can hang before the case that would fail. After the
-first timeout with the edit, Supercov can try the group's quickest
-case alone if it originally took at most 50 ms. In a Swift package,
-that case can itself hang, so Supercov can also try the next quickest
-case within the same 50 ms threshold. The first isolated attempt for
-each package test has one second to show a failure. The remaining
-checks use their usual time limits.
+first timeout with the edit, Supercov can try individual cases. In a
+Swift package with just two selected cases, it can try both, even if
+one was slow in the original run. For larger selections it can try the
+two quickest cases that took at most 50 ms each. When XCTest reports
+which case it started last, Supercov tries the other case first.
+Each package test has one second to show a failure on its first
+isolated attempt. If XCTest announced a running case in the group,
+this second starts when it announces the isolated case. Otherwise it
+starts at launch. The usual process limit still applies during setup.
+The remaining checks use their usual time limits.
+In an Xcode project Supercov can try just the quickest case, and
+only if it originally took at most 50 ms.
 
-Supercov skips these extra checks if it already tried a short group.
+In a Swift package, the same case can block both the short group and
+the full selection. Supercov still checks individual cases after that
+timeout. In an Xcode project it skips this step after a short group.
+
 One case must fail five times with the edit and pass ten times without
 it. The group must also pass without the edit. Otherwise Supercov
 retries the full group with the edit before deciding.

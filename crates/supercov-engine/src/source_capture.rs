@@ -34,7 +34,13 @@ pub fn capture(
         } else {
             root.join(&path)
         };
-        if !full.exists() {
+        // A name resolved exactly as written already passed an existence
+        // check. Compare the spelling because Path equality ignores a
+        // trailing slash, and macOS can resolve "file/" to "file".
+        // fault-site: source-capture.capture.canonicalize-simplified-2
+        let resolved = canonicalize_simplified(&full);
+        let exact = resolved.as_deref().ok().map(Path::as_os_str) == Some(full.as_os_str());
+        if !exact && !full.exists() {
             continue;
         }
         let relative = full
@@ -42,12 +48,7 @@ pub fn capture(
             .map_err(|_| format!("source input outside project: {}", full.display()))?
             .to_string_lossy()
             .replace('\\', "/");
-        if !local_path(&relative)
-            // fault-site: source-capture.capture.canonicalize-simplified-2
-            || !canonicalize_simplified(&full)
-                .map_err(|e| e.to_string())?
-                .starts_with(&root)
-        {
+        if !local_path(&relative) || !resolved.map_err(|e| e.to_string())?.starts_with(&root) {
             return Err(format!("source input outside project: {relative}"));
         }
         if inputs.files.contains_key(&relative) {
@@ -179,6 +180,11 @@ mod tests {
             captured("src/linked.js").unwrap_err(),
             "source input outside project: src/linked.js"
         );
+        symlink("a.js", root.join("src/alias.js")).unwrap();
+        assert_eq!(
+            captured("src/alias.js").unwrap().files["src/alias.js"],
+            "const a = 1;\n"
+        );
     }
 
     /// Nothing named is nothing captured; a file that is not UTF-8 or no
@@ -201,6 +207,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(captured.files.keys().collect::<Vec<_>>(), ["src/a.js"]);
+        // A trailing separator requires a directory, even when resolving
+        // the name returns the spelling of an existing regular file.
+        assert!(
+            capture(&root, "javascript", [PathBuf::from("src/a.js/")])
+                .unwrap()
+                .files
+                .is_empty()
+        );
         // A file that cannot be resolved is refused.
         assert!(
             crate::fault::during(

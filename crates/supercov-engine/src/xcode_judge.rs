@@ -243,6 +243,11 @@ impl std::fmt::Display for Line {
 /// Gives each process a plan of its own name.
 static PLANS: AtomicUsize = AtomicUsize::new(0);
 
+/// A busy or incomplete run of a bundle cannot confirm an earlier failure.
+fn confirms_failure(mutant: u32, mut run: impl FnMut(u32) -> Ended) -> bool {
+    (1..CERTAIN).all(|_| run(NONE) == Ended::Passed && matches!(run(mutant), Ended::Failed(..)))
+}
+
 impl Trial<'_> {
     fn host_of(&self, test: usize) -> Option<usize> {
         let module = self.tests[test].name.split('.').next();
@@ -297,14 +302,10 @@ impl Trial<'_> {
                 Ended::Passed => {}
                 _ if !self.passes(start) => return None,
                 Ended::Short => return None,
-                Ended::Late(why) => return Some(Said::Late(why)),
+                Ended::Late(why, _) => return Some(Said::Late(why)),
                 Ended::Failed(line, running) => {
                     // So many tests at once fail by themselves now and then.
-                    let sure = (1..CERTAIN).all(|_| {
-                        self.one_hosted(start, NONE) == Ended::Passed
-                            && self.one_hosted(start, mutant) != Ended::Passed
-                    });
-                    if !sure {
+                    if !confirms_failure(mutant, |number| self.one_hosted(start, number)) {
                         return None;
                     }
                     let by = self.culprit(&line, running.as_deref(), &start.tests);
@@ -423,7 +424,9 @@ impl Trial<'_> {
                 let running = Some(test.clone()).filter(|test| !test.is_empty());
                 Ended::Failed(format!("{test} failed"), running)
             }
-            Some(Answer::Late) => Ended::Late(format!("no end after {:.0} s", limit.as_secs_f64())),
+            Some(Answer::Late) => {
+                Ended::Late(format!("no end after {:.0} s", limit.as_secs_f64()), None)
+            }
             Some(Answer::Begun) => Ended::Failed("the process ended".into(), None),
             _ => Ended::Short,
         }
@@ -564,6 +567,36 @@ pub(crate) fn results_in(built: &Built) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bundle_has_to_repeat_its_failure_after_each_clean_run() {
+        let failed = || Ended::Failed("issue".into(), None);
+        let check = |attempts: Vec<Ended>| {
+            let mut steps = attempts.into_iter().enumerate();
+            let confirmed = confirms_failure(7, |number| {
+                let (i, outcome) = steps.next().unwrap();
+                assert_eq!(number, if i % 2 == 0 { NONE } else { 7 });
+                outcome
+            });
+            assert_eq!(steps.len(), 0);
+            confirmed
+        };
+        assert!(check(vec![
+            Ended::Passed,
+            failed(),
+            Ended::Passed,
+            failed()
+        ]));
+        assert!(!check(vec![failed()]));
+        assert!(!check(vec![Ended::Passed, Ended::Passed]));
+        assert!(!check(vec![Ended::Passed, Ended::Short]));
+        assert!(!check(vec![
+            Ended::Passed,
+            failed(),
+            Ended::Passed,
+            Ended::Late("busy".into(), None)
+        ]));
+    }
 
     #[test]
     fn a_note_says_what_a_bundle_ran_in() {

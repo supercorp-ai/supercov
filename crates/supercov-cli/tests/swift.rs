@@ -1137,6 +1137,44 @@ let package = Package(
 )
 "#;
 
+/// SwiftPM can reuse a caller containing the previous implementation even
+/// after recompiling the library where the function was edited.
+#[test]
+fn swift_tests_see_an_edit_to_a_body_compiled_into_the_caller() {
+    if !swift_is_here() {
+        return;
+    }
+    let source = "Sources/Stock/Item.swift";
+    let project = project(
+        "swift-client-edit",
+        &[
+            ("Package.swift", TESTED),
+            (
+                source,
+                "@_alwaysEmitIntoClient public func value() -> Int { 1 }\n",
+            ),
+            (
+                "Tests/StockTests/ItemTests.swift",
+                "import Stock\nimport XCTest\nfinal class ItemTests: XCTestCase {\n    func testValue() { XCTAssertEqual(Stock.value(), 1) }\n}\n",
+            ),
+            ("Tests/More-Tests/More.swift", ""),
+        ],
+    );
+    let run = || project.supercov(&["--", "swift", "test"]);
+    run().succeeds();
+    let again = run();
+    again.succeeds();
+    assert!(
+        !again.stderr().contains("Build complete!"),
+        "{}",
+        all(&again)
+    );
+    project.edit(source, "{ 1 }", "{ 2 }");
+    contains_all(&run().exits(1), &["testValue", "XCTAssertEqual failed"]);
+    project.edit(source, "{ 2 }", "{ 1 }");
+    run().succeeds();
+}
+
 /// A file filter is for the build with mutants only. Switching files on the
 /// next pass must also rebuild callers of code emitted into their module.
 #[test]
@@ -1363,6 +1401,8 @@ public func advances() -> Bool { true }
 public func complete(_ callback: () -> Void) { callback() }
 public func catchesUp() -> Bool { true }
 public func hasNext() -> Bool { true }
+public func respondsOnTime() -> Bool { true }
+public func inStock() -> Bool { true }
 "#,
             ),
             (
@@ -1433,9 +1473,33 @@ final class SequenceTests: XCTestCase {
         }
     }
     func testFirst() throws {
-        Thread.sleep(forTimeInterval: 0.02)
+        // Slower than the 50 ms cutoff for larger selections.
+        Thread.sleep(forTimeInterval: 0.125)
         if !hasNext() { _ = try attempts("firstItem") }
         XCTAssertTrue(hasNext())
+    }
+
+    // The failed assertion occurs just once. A timeout on the
+    // isolated retry cannot confirm it. All later tries pass.
+    func testResponse() throws {
+        if !respondsOnTime() {
+            let n = try attempts("response")
+            if n == 2 { Thread.sleep(forTimeInterval: 60) }
+            XCTAssertGreaterThan(n, 1)
+        }
+    }
+}
+
+// The selected case exits before finishing. Only the full command
+// reaches the check, and that command hangs just once with the edit.
+final class StockTests: XCTestCase {
+    nonisolated(unsafe) static var ready = false
+    func testA() { Self.ready = true }
+    func testAvailable() throws {
+        if !inStock() {
+            if !Self.ready { exit(0) }
+            if try attempts("whole") == 1 { Thread.sleep(forTimeInterval: 60) }
+        }
     }
 }
 
@@ -1485,16 +1549,24 @@ final class SequenceTests: XCTestCase {
             "10 RemoveSideEffects: killed",
             "11 SwapBooleanLiteral: survived",
             "12 SwapBooleanLiteral: killed",
+            "13 SwapBooleanLiteral: survived",
+            "14 SwapBooleanLiteral: survived",
         ]
     );
+    assert_eq!(std::fs::read(tries.root.join("whole")).unwrap(), b"xx");
     // The isolated assertion decides the edit before another full timeout.
     assert_eq!(std::fs::read(tries.root.join("blocked")).unwrap(), b"x");
     assert!(std::fs::read(tries.root.join("progress")).unwrap().len() >= 5);
     assert!(std::fs::read(tries.root.join("firstItem")).unwrap().len() >= 5);
+    assert!(std::fs::read(tries.root.join("response")).unwrap().len() >= 5);
     // A passing case on its own still leaves the whole group to retry.
-    for name in ["second", "inconclusive"] {
-        assert_eq!(std::fs::read(tries.root.join(name)).unwrap(), b"xx");
-    }
+    // The blocking case runs in both groups and once alone. The other
+    // case runs alone and in the second group.
+    assert_eq!(std::fs::read(tries.root.join("second")).unwrap(), b"xxx");
+    assert_eq!(
+        std::fs::read(tries.root.join("inconclusive")).unwrap(),
+        b"xx"
+    );
     // Both cases pass with the last guard reversed. Each must run in
     // the group and on its own, whichever test the plan puts first.
     for name in ["one", "two"] {

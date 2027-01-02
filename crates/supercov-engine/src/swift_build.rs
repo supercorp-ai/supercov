@@ -71,6 +71,9 @@ pub(crate) struct Package {
     /// Sources compiled without switches in a mutation build.
     #[serde(default)]
     plain: String,
+    /// Sources whose bodies Swift can compile into another module.
+    #[serde(default)]
+    clients: String,
     pub(crate) targets: Vec<Target>,
     /// What the compiler said of each configuration asked for, by its words.
     facts: BTreeMap<String, Value>,
@@ -282,6 +285,20 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     short(Sha256::new_with_prefix(bytes))
 }
 
+/// A caller can contain the implementation itself, even in a debug build.
+/// Check the attribute names without @ to allow whitespace or comments.
+fn compiled_by_clients(bytes: &[u8]) -> bool {
+    [
+        "_alwaysEmitIntoClient",
+        "inlinable",
+        "_transparent",
+        "backDeployed",
+        "_backDeploy",
+    ]
+    .iter()
+    .any(|name| memchr::memmem::find(bytes, name.as_bytes()).is_some())
+}
+
 /// `path` without the parts that lead back.
 pub(crate) fn plain(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
@@ -451,6 +468,7 @@ impl Package {
         state.update(&self.described);
         state.update(&self.around);
         state.update(&self.plain);
+        state.update(&self.clients);
         for source in self.files.values() {
             state.update(&source.of);
         }
@@ -819,12 +837,18 @@ impl Build<'_> {
         let targets = std::mem::take(&mut self.package.targets);
         let mut kept = BTreeSet::new();
         let mut plain = Sha256::new();
+        let mut clients = None;
         for target in targets.iter().filter(|target| target.is_measured()) {
             let words = target.words.join(" ");
             let configuration = configurations.iter().position(|known| *known == words);
             for path in &target.sources {
                 let bytes = self.bytes(path)?;
                 let from = digest(&bytes);
+                if compiled_by_clients(&bytes) {
+                    let state = clients.get_or_insert_with(Sha256::new);
+                    state.update(digest(path.as_bytes()));
+                    state.update(&from);
+                }
                 if self
                     .mutants
                     .as_ref()
@@ -868,6 +892,7 @@ impl Build<'_> {
         if self.mutants.is_some() {
             self.package.plain = short(plain);
         }
+        self.package.clients = clients.map(short).unwrap_or_default();
         // Where the compiler refused edits of a file before, it may again.
         self.leaves &= !files.iter().any(|(path, ..)| {
             let refused = self.package.refused.get(path);
@@ -980,10 +1005,16 @@ impl Build<'_> {
             let names = targets.map(|target| &target.name).collect::<Vec<_>>();
             serde_json::to_string(&names).expect("names serialize")
         };
+        // SwiftPM can miss a body-only change in another module. Make that
+        // change an input to the compiler for callers, including the tests.
+        let clients = match self.package.clients.as_str() {
+            "" => String::new(),
+            key => format!(r#", "-D__SUPERCOV_CLIENT_{key}""#),
+        };
         let added = format!(
             r#"{ADDED}for target in package.targets where {all}.contains(target.name) {{
   target.dependencies += ["SupercovProbes", "SupercovRuntime"]
-  target.swiftSettings = (target.swiftSettings ?? []) + [.unsafeFlags(["-no-warnings-as-errors", "-index-ignore-system-modules", "-index-ignore-clang-modules"])]
+  target.swiftSettings = (target.swiftSettings ?? []) + [.unsafeFlags(["-no-warnings-as-errors", "-index-ignore-system-modules", "-index-ignore-clang-modules"{clients}])]
 }}
 for target in package.targets where {tests}.contains(target.name) {{
   target.dependencies += ["SupercovTests"]
@@ -2492,6 +2523,37 @@ mod tests {
         let first = state(b"let value = 1");
         assert_eq!(first, state(b"let value = 1"));
         assert_ne!(first, state(b"let value = 2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_body_used_by_callers_changes_their_compiler_inputs() {
+        let work = Work::new("client-body", "", "");
+        let mut build = work.build(Package {
+            targets: vec![target("A", "library", &["other.swift", "local.swift"])],
+            ..Package::default()
+        });
+        build.mutants = Some(BTreeSet::from(["selected.swift".to_owned()]));
+        let manifest = build.directory.join(MANIFEST);
+        write(&manifest, b"var package = Package(name: \"A\")\n").unwrap();
+        let mut settings = |body: &str, local: &str| {
+            write(&work.root.join("other.swift"), body.as_bytes()).unwrap();
+            write(&work.root.join("local.swift"), local.as_bytes()).unwrap();
+            build.rewrite(Path::new("unused")).unwrap();
+            build.furnish().unwrap();
+            fs::read_to_string(&manifest).unwrap()
+        };
+        let plain = settings("let n = 1", "let a = 1");
+        assert!(!plain.contains("-D__SUPERCOV_CLIENT_"));
+        let first = "@inlinable public func f() -> Int { 1 }";
+        let original = settings(first, "let a = 1");
+        assert!(original.contains("-D__SUPERCOV_CLIENT_"));
+        assert_eq!(original, settings(first, "let a = 2"));
+        assert_ne!(
+            original,
+            settings("@inlinable public func f() -> Int { 2 }", "let a = 2")
+        );
+        assert_eq!(plain, settings("let n = 2", "let a = 2"));
     }
 
     /// The rewriter's answer is checked, and so is what it is said to have

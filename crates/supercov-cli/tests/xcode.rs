@@ -145,6 +145,77 @@ fn an_xcode_app_is_measured_by_its_own_command() {
     contains_all(&summary(&project), &["Passed      3", "Failed      1"]);
 }
 
+/// Both switches run as the app starts. A hosted bundle fails on one
+/// switch every time. On the other it fails just once and then times out.
+/// Running the original command resolves the second case.
+#[test]
+fn an_xcode_bundle_must_repeat_an_app_startup_failure() {
+    if !xcode_is_here() {
+        return;
+    }
+    let project = app("xcode-startup");
+    project.write(
+        "Shop/ShopApp.swift",
+        r#"import SwiftUI
+
+@main
+struct ShopApp: App {
+    init() {
+        Price.ready = true
+        Price.inStock = true
+    }
+    var body: some Scene {
+        WindowGroup { Text("Shop") }
+    }
+}
+"#,
+    );
+    project.write(
+        "Shop/Price.swift",
+        r#"enum Price {
+    nonisolated(unsafe) static var ready: Bool?
+    nonisolated(unsafe) static var inStock: Bool?
+}
+"#,
+    );
+    project.write(
+        "ShopTests/ShopTests.swift",
+        r#"import XCTest
+@testable import Shop
+
+final class StockTests: XCTestCase {
+    func testReady() {
+        XCTAssertEqual(Price.ready, true)
+    }
+    func testStock() throws {
+        if Price.inStock == false, let plan = ProcessInfo.processInfo.environment["SUPERCOV_SWIFT_PLAN"] {
+            let folder = URL(fileURLWithPath: plan).deletingLastPathComponent()
+            let mark = folder.appendingPathComponent("first-stock-attempt")
+            if FileManager.default.fileExists(atPath: mark.path) {
+                Thread.sleep(forTimeInterval: 60)
+            }
+            try Data().write(to: mark)
+            XCTFail("unavailable")
+        }
+    }
+}
+"#,
+    );
+    let words = [&["mutants"], &tested(MAC, &[])[..]].concat();
+    project.supercov(&words).succeeds();
+    let result = project
+        .supercov(&["runs", "latest", "mutants", "--json"])
+        .json();
+    let edits = result["data"]["mutants"].as_array().unwrap();
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0]["strong"]["status"], "killed");
+    assert_eq!(
+        edits[0]["strong"]["killedBy"],
+        "ShopTests::ShopTests.StockTests/testReady"
+    );
+    assert_eq!(edits[1]["strong"]["status"], "survived");
+}
+
 /// Built by one command and tested by another, in places of the user's own.
 #[test]
 fn an_xcode_build_and_its_tests_may_be_two_commands() {

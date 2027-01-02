@@ -400,7 +400,7 @@ fn digest_files(
     root: &Path,
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Result<String, IntegrityError> {
-    digest_paths(root, paths, false)
+    digest_paths(root, paths, false, None)
 }
 
 /// Digest a set of files the way this module digests any set of files.
@@ -431,7 +431,7 @@ fn digest_manifests(
     root: &Path,
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Result<String, IntegrityError> {
-    digest_paths(root, paths, true)
+    digest_paths(root, paths, true, None)
 }
 
 /// The digest of a set of files, each by its name in the project and what it
@@ -469,6 +469,7 @@ fn digest_paths(
     root: &Path,
     paths: impl IntoIterator<Item = PathBuf>,
     manifests: bool,
+    captured: Option<&Files>,
 ) -> Result<String, IntegrityError> {
     let paths = paths.into_iter().collect::<BTreeSet<_>>();
     let mut labeled = paths
@@ -489,7 +490,9 @@ fn digest_paths(
             .then(|| fs::read(&path).ok())
             .flatten()
             .and_then(|bytes| meaning(&path, &bytes));
-        if let Some(said) = said {
+        if let Some(text) = captured.and_then(|files| files.get(&label)) {
+            digest.holds(text.as_bytes());
+        } else if let Some(said) = said {
             digest.holds(&said);
         } else {
             // fault-site: integrity.digest-paths
@@ -1208,18 +1211,55 @@ pub(crate) fn explicit_run_integrity(
     inputs: &ExplicitIntegrityInputs,
     frontend: &FrontendIntegrityInputs,
 ) -> Result<RunIntegrity, IntegrityError> {
+    fingerprint_inputs(root, inputs, frontend, None)
+}
+
+/// Read the source text once for a new run. Only this call can reuse its
+/// own capture. A later check of the run always opens the current files.
+pub(crate) fn capture_run_inputs(
+    root: &Path,
+    inputs: &ExplicitIntegrityInputs,
+    frontend: &FrontendIntegrityInputs,
+) -> Result<(Inputs, RunIntegrity), String> {
+    let paths = inputs.assertion_paths();
+    // Capture uses slash-separated display names. If a literal backslash
+    // or a lossy conversion can give two files the same name, read each
+    // by its original path for the fingerprint.
+    let distinct = paths
+        .iter()
+        .all(|path| path.to_str().is_some_and(|s| !s.contains('\\')));
+    let sources = crate::source_capture::capture(root, &frontend.language, paths)?;
+    let integrity = fingerprint_inputs(root, inputs, frontend, distinct.then_some(&sources.files))
+        .map_err(|error| error.to_string())?;
+    Ok((sources, integrity))
+}
+
+fn fingerprint_inputs(
+    root: &Path,
+    inputs: &ExplicitIntegrityInputs,
+    frontend: &FrontendIntegrityInputs,
+    captured: Option<&Files>,
+) -> Result<RunIntegrity, IntegrityError> {
     if !valid_sha256(&frontend.engine_instrumenter_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("instrumenter engine"));
     }
     if !valid_sha256(&frontend.engine_execution_sha256) {
         return Err(IntegrityError::InvalidEngineDigest("execution engine"));
     }
-    let source = digest_files(root, inputs.source_files.iter().map(|path| root.join(path)))?;
+    let digest = |paths: &[PathBuf]| {
+        digest_paths(
+            root,
+            paths.iter().map(|path| root.join(path)),
+            false,
+            captured,
+        )
+    };
+    let source = digest(&inputs.source_files)?;
     // Rust's are the same files: any source may hold tests.
     let tests = if inputs.test_files == inputs.source_files {
         source.clone()
     } else {
-        digest_files(root, inputs.test_files.iter().map(|path| root.join(path)))?
+        digest(&inputs.test_files)?
     };
     let dependencies = digest_manifests(
         root,
@@ -1717,7 +1757,7 @@ mod tests {
         ));
         // So does the digest of a file that is not there any more.
         assert!(matches!(
-            digest_paths(&root, [root.join("absent.txt")], false),
+            digest_paths(&root, [root.join("absent.txt")], false, None),
             Err(IntegrityError::Io { .. })
         ));
         assert!(matches!(
@@ -2015,6 +2055,79 @@ mod tests {
     fn inputs(root: &Path) -> Result<JavascriptInputs, IntegrityError> {
         let project = discover_coverage_project(root, &BTreeMap::new(), &[]).unwrap();
         JavascriptInputs::read(root, &project, ProjectFiles::of(root)?)
+    }
+
+    #[test]
+    fn a_run_fingerprints_the_text_it_captured_and_reopens_files_for_a_later_check() {
+        let root = directory("capture-once");
+        let frontend = FrontendIntegrityInputs::embedded_rust();
+        write(&root, "src/lib.rs", "fn a() {}\n");
+        write(&root, "tests/check.rs", "#[test] fn check() {}\n");
+        let mut inputs = ExplicitIntegrityInputs {
+            source_files: vec!["src/lib.rs".into(), "src/lib.rs".into()],
+            test_files: vec!["tests/check.rs".into()],
+            dependency_files: vec![],
+            configuration_files: vec![],
+            execution_configuration: vec![],
+        };
+        let current = |inputs: &ExplicitIntegrityInputs| {
+            explicit_run_integrity(&root, inputs, &frontend)
+                .unwrap()
+                .fingerprint
+        };
+        let capture =
+            |inputs: &ExplicitIntegrityInputs| capture_run_inputs(&root, inputs, &frontend);
+        let open = "fs.open#integrity.digest-paths";
+        let (sources, run) = crate::fault::during(open, || capture(&inputs)).unwrap();
+        assert_eq!(sources.files["src/lib.rs"], "fn a() {}\n");
+        assert_eq!(run.fingerprint, current(&inputs));
+        assert!(
+            crate::fault::during(open, || explicit_run_integrity(&root, &inputs, &frontend))
+                .is_err()
+        );
+        write(&root, "src/lib.rs", "fn changed() {}\n");
+        assert_ne!(run.fingerprint.source, current(&inputs).source);
+        assert_eq!(run.fingerprint.tests, current(&inputs).tests);
+        inputs.test_files = inputs.source_files.clone();
+        let (_, inline) = capture(&inputs).unwrap();
+        assert_eq!(inline.fingerprint, current(&inputs));
+        assert_eq!(inline.fingerprint.source, inline.fingerprint.tests);
+        fs::write(root.join("src/lib.rs"), [0xfe, 0xfd]).unwrap();
+        let (binary, next) = capture(&inputs).unwrap();
+        assert!(binary.files.is_empty());
+        assert_eq!(next.fingerprint, current(&inputs));
+        assert_ne!(next.fingerprint.source, inline.fingerprint.source);
+        assert!(crate::fault::during(open, || capture(&inputs)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_display_name_collision_cannot_substitute_another_files_bytes() {
+        let root = directory("capture-names");
+        write(&root, "src/a.rs", "fn normal() {}\n");
+        write(&root, "src\\a.rs", "fn other() {}\n");
+        let frontend = FrontendIntegrityInputs::embedded_rust();
+        let mut inputs = ExplicitIntegrityInputs {
+            source_files: vec!["src/a.rs".into()],
+            test_files: vec!["src\\a.rs".into()],
+            dependency_files: vec![],
+            configuration_files: vec![],
+            execution_configuration: vec![],
+        };
+        let capture =
+            |inputs: &ExplicitIntegrityInputs| capture_run_inputs(&root, inputs, &frontend);
+        let (_, run) = capture(&inputs).unwrap();
+        let expected = explicit_run_integrity(&root, &inputs, &frontend).unwrap();
+        assert_eq!(run.fingerprint, expected.fingerprint);
+        write(&root, "src\\a.rs", "fn edited() {}\n");
+        let (_, changed) = capture(&inputs).unwrap();
+        assert_eq!(run.fingerprint.source, changed.fingerprint.source);
+        assert_ne!(run.fingerprint.tests, changed.fingerprint.tests);
+        std::os::unix::fs::symlink("a.rs", root.join("src/link.rs")).unwrap();
+        inputs.test_files = vec!["src/link.rs".into()];
+        assert!(capture(&inputs).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// The fingerprint of a JavaScript run is the one a list of the same

@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     frontend_protocol::validate_frontend_report_request,
     integrity::{
-        FrontendIntegrityInputs, GitBeside, create_explicit_run_integrity, explicit_run_integrity,
+        FrontendIntegrityInputs, GitBeside, capture_run_inputs, create_explicit_run_integrity,
     },
     jvm_project::{
         JvmBuild, PreparedJvmProject, Refusal, Refused, detect_build, gradle_tasks,
@@ -3260,14 +3260,11 @@ pub fn run_direct_jvm(
             &mut integrity_inputs.execution_configuration,
             source_roots.as_deref(),
         );
-        let source_inputs =
-            crate::source_capture::capture(&root, "jvm", integrity_inputs.assertion_paths())?;
-        let mut integrity = explicit_run_integrity(
+        let (source_inputs, mut integrity) = capture_run_inputs(
             &root,
             &integrity_inputs,
             &FrontendIntegrityInputs::embedded_jvm(),
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
 
         let workspace_started = Instant::now();
         recover_cached_workspace(&root, &lock).map_err(|error| error.to_string())?;
