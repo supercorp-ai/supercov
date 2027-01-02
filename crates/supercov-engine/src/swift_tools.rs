@@ -335,6 +335,8 @@ impl Toolchain {
                 arguments.extend([
                     "-Onone",
                     "-wmo",
+                    "-num-threads",
+                    "2",
                     "-suppress-warnings",
                     "-module-name",
                     "SupercovRewriter",

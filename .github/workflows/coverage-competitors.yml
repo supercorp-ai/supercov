@@ -186,6 +186,7 @@ jobs:
         env:
           SPEED_PROJECT: ${{ matrix.project }}
           SPEED_NATIVE: "1"
+          SPEED_FIRST_ROUNDS: "8"
           SPEED_SCORE: ${{ runner.temp }}/score-${{ matrix.project }}.json
           SPEED_ROUNDS: ${{ inputs.rounds || '3' }}
           SPEED_DIAGNOSE: ${{ inputs.diagnose }}
