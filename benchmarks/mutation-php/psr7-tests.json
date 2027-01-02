@@ -1,0 +1,165 @@
+{
+  "sources": {
+    "src/UriNormalizer.php": "57bfb7854a699dbee0ec615bdb16158914da0c4c0a4fadc7ca5b19083fcdc220",
+    "src/Idna.php": "23e7074afe8602e8af091e90266bda7871b90843255b58471d4b81d371fafb2b",
+    "tests/UriNormalizerTest.php": "cb53302a56a27318aab60f4025a306410bbf05a0ebc15fda954ba1a2a5d1bc47",
+    "tests/IdnaTest.php": "2ba04f1c5e22856f343f42563b5502543c5c2969be7c23008f268ca16f8008af"
+  },
+  "cases": [
+    {
+      "file": "src/Idna.php",
+      "at": 1294,
+      "end": 1324,
+      "change": "protected static function toAscii",
+      "operator": "PublicVisibility",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"empty host\"",
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"reg-name\""
+      ]
+    },
+    {
+      "file": "src/Idna.php",
+      "at": 1387,
+      "end": 1416,
+      "change": "self::hasNonAsciiData($host)",
+      "operator": "LogicalNot",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"empty host\"",
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"uppercase reg-name\""
+      ]
+    },
+    {
+      "file": "src/Idna.php",
+      "at": 1432,
+      "end": 1445,
+      "change": "",
+      "operator": "ReturnRemoval",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"empty host\"",
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"uppercase reg-name\""
+      ]
+    },
+    {
+      "file": "src/Idna.php",
+      "at": 4826,
+      "end": 4890,
+      "change": "preg_match('/[\\x80-\\xFF]|%[89A-Fa-f][0-9A-Fa-f]/', $value) === 0",
+      "operator": "NotIdentical",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"empty host\"",
+        "GuzzleHttp\\Tests\\Psr7\\IdnaTest::testToAsciiReturnsHostsWithoutNonAsciiDataUnchanged with data set \"uppercase reg-name\""
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 8434,
+      "end": 8467,
+      "change": "$flags | self::CONVERT_EMPTY_PATH",
+      "operator": "BitwiseAnd",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInForeignUserInfo"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 8434,
+      "end": 8493,
+      "change": "$flags & self::CONVERT_EMPTY_PATH || $uri->getPath() === ''",
+      "operator": "LogicalAnd",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInForeignUserInfo"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 8434,
+      "end": 8572,
+      "change": "$flags & self::CONVERT_EMPTY_PATH && $uri->getPath() === ''\n            || ($uri->getScheme() === 'http' || $uri->getScheme() === 'https')",
+      "operator": "LogicalAnd",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInForeignUserInfo"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 8434,
+      "end": 8572,
+      "change": "!($flags & self::CONVERT_EMPTY_PATH && $uri->getPath() === ''\n            && ($uri->getScheme() === 'http' || $uri->getScheme() === 'https'))",
+      "operator": "LogicalAndNegation",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncoding",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharacters with data set #0"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 15784,
+      "end": 15811,
+      "change": "!str_starts_with($host, '[')",
+      "operator": "LogicalOrSingleSubExprNegation",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInHost"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 15784,
+      "end": 15840,
+      "change": "!(str_starts_with($host, '[') || !str_contains($host, '%'))",
+      "operator": "LogicalOrNegation",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInHost"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 15784,
+      "end": 15840,
+      "change": "!str_starts_with($host, '[') || str_contains($host, '%')",
+      "operator": "LogicalOrAllSubExprNegation",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInHost"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 15815,
+      "end": 15840,
+      "change": "str_contains($host, '%')",
+      "operator": "LogicalNot",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testDecodeUnreservedCharactersInHost"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 15984,
+      "end": 16005,
+      "change": "$normalized !== $host",
+      "operator": "Identical",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingSkipsUnchangedForeignHost"
+      ]
+    },
+    {
+      "file": "src/UriNormalizer.php",
+      "at": 16340,
+      "end": 16377,
+      "change": "$candidate->getHost() === $normalized",
+      "operator": "NotIdentical",
+      "tests": [
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingInForeignHost",
+        "GuzzleHttp\\Tests\\Psr7\\UriNormalizerTest::testCapitalizePercentEncodingPreservesLowercasingForeignHost"
+      ]
+    }
+  ]
+}
