@@ -629,6 +629,80 @@ fn a_cpp_run_whose_own_step_fails_says_so() {
     }
 }
 
+/// The link time must be there for the next build. If the run cannot save
+/// it, say which file was in the way and recover on the next run.
+#[test]
+fn a_cpp_run_records_the_time_of_the_program() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project("cpp-link", &[]);
+    let command = ["--", "make", "test"];
+    project.supercov(&command).succeeds();
+    let name = project.root.file_name().unwrap().to_string_lossy();
+    let copies = project.root.join(".supercov/workspaces/workspace");
+    let link = copies.join(format!(".{name}.cpp/last-link.json"));
+    #[cfg(unix)]
+    {
+        let program = copies.join(name.as_ref()).join("w_test");
+        let time = std::fs::metadata(program).unwrap().modified().unwrap();
+        let seconds = time
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), seconds.to_string());
+    }
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir(&link).unwrap();
+    let ran = project.supercov(&command);
+    assert_ne!(ran.code(), 0);
+    assert!(ran.stderr().contains("last-link.json"), "{}", ran.stderr());
+    std::fs::remove_dir(&link).unwrap();
+    project.supercov(&command).succeeds();
+
+    // A copy made before the link time was recorded cannot vouch for
+    // its switches, even when it still has the list of programs to run.
+    let shard = ["mutants", "--shard", "1/2", "--", "make", "test"];
+    project.supercov(&shard).succeeds();
+    std::fs::remove_file(&link).unwrap();
+    let again = project.supercov(&["runs", "latest", "mutants", "test"]);
+    assert!(
+        again.stderr().contains("instrumenting"),
+        "{}",
+        again.stderr()
+    );
+    again.succeeds();
+    assert!(link.is_file());
+}
+
+/// A verdict from a program that might have lacked switches is no proof.
+/// Measure and test again once, then keep the new run.
+#[test]
+fn a_cpp_run_replaces_verdicts_from_before_the_link_check() {
+    if !has(&MAKE) {
+        return;
+    }
+    let project = project("cpp-upgrade", &[]);
+    let command = ["mutants", "--", "make", "test"];
+    project.supercov(&command).succeeds();
+    let first = project.latest();
+    let file = format!(".supercov/runs/{first}/run.json");
+    let mut run: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+    let old = "supercov-cpp-cpp-owned-v1";
+    assert_ne!(run["integrity"]["instrumenterVersion"], old);
+    run["integrity"]["instrumenterVersion"] = old.into();
+    project.write(&file, &run.to_string());
+
+    let fresh = project.supercov(&command).succeeds();
+    assert!(!fresh.contains("kept from"), "{fresh}");
+    assert!(!fresh.contains("ran 0 mutant(s)"), "{fresh}");
+    let second = project.latest();
+    assert_ne!(first, second);
+    let again = project.supercov(&command).succeeds();
+    assert!(again.contains("ran 0 mutant(s)"), "{again}");
+    assert_eq!(project.latest(), second);
+}
+
 /// A run refuses source roots that name nothing, lead elsewhere or are links,
 /// and a limit that is no number, before it runs anything.
 #[test]

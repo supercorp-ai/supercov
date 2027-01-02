@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::cpp_evidence::Program;
 use crate::cpp_judge::judge;
 use crate::cpp_project::{State, discover_cpp_files};
-use crate::cpp_run::{InCopy, digests_of, state_of};
+use crate::cpp_run::{InCopy, digests_of, has_link_time, state_of};
 use crate::fault_fs as fs;
 use crate::lifecycle::ProjectLock;
 use crate::strong_driver::StrongPass;
@@ -228,7 +228,7 @@ fn prepared(
     let roots = crate::source_discovery::configured_source_roots(&environment);
     let files = discover_cpp_files(root, roots.is_some())?;
     let again = state.json::<Again>(AGAIN);
-    if again.is_of(&pass.command, &digests_of(root, &files)) {
+    if has_link_time(&state) && again.is_of(&pass.command, &digests_of(root, &files)) {
         return Ok((workspace, state, again));
     }
     let program = std::env::current_exe().unwrap_or_default();

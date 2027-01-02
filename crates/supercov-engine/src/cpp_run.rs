@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::cpp_build::{Says, builds, configured_in, environment, is_built, recording};
 use crate::cpp_compiler::{Place, make_tools};
 use crate::cpp_evidence::{
-    CppRecorded, Declared, Naming, changes, cpp_coverage_model, cpp_declaration, credit, declared,
-    everything, listed, name_kinds, of_automake, read_processes,
+    CppRecorded, Declared, Naming, Program, changes, cpp_coverage_model, cpp_declaration, credit,
+    declared, everything, listed, name_kinds, of_automake, read_processes,
 };
 use crate::cpp_manifest::{Measured, compiled, measure};
 use crate::cpp_mutants::{BuiltMutants, of_the_build};
@@ -377,7 +377,13 @@ impl InCopy<'_> {
             },
             || files_below(&previous, &old),
         );
-        let mut reused = carried(root, &previous, made, &configured, current, &left);
+        // An older copy can have a switched object and an executable that
+        // still has no switches. Rebuild that copy once, even on a repeat.
+        let mut reused = if has_link_time(&state) {
+            carried(root, &previous, made, &configured, current, &left)
+        } else {
+            Vec::new()
+        };
         // The copy a link is in is replaced: it is made again, not moved.
         let links = reused
             .extract_if(.., |path| previous.join(path).is_symlink())
@@ -620,6 +626,7 @@ impl InCopy<'_> {
             tests: project.files.tests.len(),
         };
         let mut recorded = credit(processes, tests, &naming, &measured, exit_code);
+        remember_link(&state, &recorded.programs)?;
         if self.mutates {
             // Nothing asks a run's record how to run its programs again.
             let mut programs = std::mem::take(&mut recorded.programs);
@@ -842,26 +849,65 @@ fn declared_in(build: &Path) -> BTreeMap<String, Declared> {
     tests
 }
 
-/// Waits for the second to end in which something was last compiled. Some
-/// builds tell what is newer by whole seconds, and would keep what they made
-/// of a source before it changed.
+const LAST_LINK: &str = "last-link.json";
+
+pub(crate) fn has_link_time(state: &State) -> bool {
+    state.json::<Option<u64>>(LAST_LINK).is_some()
+}
+
+/// The link can finish after the last compiler mark or run again after an
+/// edit to the tests alone. A run that reuses a program must not advance
+/// its time. Keep just the second, never the command line.
+fn remember_link(state: &State, programs: &[Program]) -> Result<(), String> {
+    let paths = programs
+        .iter()
+        .filter_map(|program| {
+            let name = program.arguments.first()?;
+            Some(program.directory.join(name))
+        })
+        .collect::<BTreeSet<_>>();
+    let linked = paths
+        .iter()
+        .filter_map(|path| {
+            let time = fs::metadata(path).and_then(|entry| entry.modified()).ok()?;
+            Some(since_epoch(time).as_secs())
+        })
+        .max()
+        // Some launchers do not name a file. The link still happened
+        // before the test command returned.
+        .unwrap_or_else(|| since_epoch(SystemTime::now()).as_secs());
+    state.keep_json(LAST_LINK, &linked)
+}
+
+fn since_epoch(time: SystemTime) -> Duration {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// Some builds compare times in whole seconds. A new object and the old
+/// executable can then look equally old, and make skips the link.
 fn wait_out(state: &State) {
-    let second = |time: SystemTime| {
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-    };
+    let last = last_build(state);
+    if let Some(left) = wait_for_link(last, since_epoch(SystemTime::now())) {
+        std::thread::sleep(left);
+    }
+}
+
+fn last_build(state: &State) -> Option<u64> {
+    // Include compiler marks from older workspaces and interrupted builds.
     // fault-site: cpp-run.wait-out
     let marks = fs::read_dir(state.marks()).into_iter().flatten().flatten();
     let written = marks.filter_map(|mark| {
         let metadata = mark.metadata();
         metadata.and_then(|metadata| metadata.modified()).ok()
     });
-    let last = written.map(|time| second(time).as_secs()).max();
-    let now = second(SystemTime::now());
-    if last == Some(now.as_secs()) {
-        let left = 1_000_000_000 - now.subsec_nanos();
-        std::thread::sleep(std::time::Duration::from_nanos(left.into()));
-    }
+    let compiled = written.map(|time| since_epoch(time).as_secs()).max();
+    compiled.max(state.json::<Option<u64>>(LAST_LINK))
+}
+
+fn wait_for_link(last: Option<u64>, now: Duration) -> Option<Duration> {
+    (last == Some(now.as_secs()))
+        .then(|| Duration::from_secs(1) - Duration::from_nanos(now.subsec_nanos().into()))
 }
 
 /// Why a command that ran left nothing to publish.
@@ -879,6 +925,42 @@ fn nothing_recorded(command: &str, exit_code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_can_finish_in_the_next_second() {
+        let root = directory("relink", &["marks/compile", "program"]);
+        let state = State(root.clone());
+        let compiled = last_build(&state).unwrap();
+        let linked = compiled + 1;
+        let after = Duration::from_secs(linked) + Duration::from_millis(250);
+        assert_eq!(wait_for_link(last_build(&state), after), None);
+        let program = Program {
+            arguments: vec!["program".into(), "test".into()],
+            directory: root.clone(),
+            ..Program::default()
+        };
+        let executable = std::fs::File::create(root.join("program")).unwrap();
+        executable
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(linked))
+            .unwrap();
+        drop(executable);
+        let programs = [program.clone(), Program::default(), program];
+        remember_link(&state, &programs).unwrap();
+        assert_eq!(
+            wait_for_link(last_build(&state), after),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(
+            wait_for_link(last_build(&state), Duration::from_secs(linked + 1)),
+            None
+        );
+        // A launcher that names no file leaves an upper bound on the link.
+        std::fs::remove_file(root.join("program")).unwrap();
+        let before = since_epoch(SystemTime::now()).as_secs();
+        remember_link(&state, &programs).unwrap();
+        assert!(last_build(&state).unwrap() >= before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn what_names_the_project_names_the_copy() {
