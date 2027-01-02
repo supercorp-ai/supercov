@@ -1,0 +1,1 @@
+- Python does less work to prepare coverage when a file is first imported or its source changes.

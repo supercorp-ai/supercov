@@ -182,6 +182,11 @@ class _Inserter(ast.NodeTransformer):
         # Tests of `if` and `while` statements whose outcome their branches
         # record: the expression is left as the program wrote it.
         self.branch_tests: set[int] = set()
+        # Only expressions starting on these lines can match a decision,
+        # one of its conditions or a single-condition probe.
+        self._starts = {
+            key[0] for group in (probes.leaves, probes.decisions, probes.singles) for key in group
+        }
         self._visitors: dict = {}
         # Decisions whose vector the function being visited keeps in a local:
         # its name, by the decision. `None` outside a function, where a local
@@ -220,13 +225,17 @@ class _Inserter(ast.NodeTransformer):
 
     def visit(self, node: ast.AST) -> ast.AST:
         branch_test = id(node) in self.branch_tests
-        # As `NodeVisitor.visit` finds it, once for each kind of node.
+        # Names and constants have no child expressions. They can still
+        # be conditions themselves, so check their spans below.
         kind = type(node)
-        visitor = self._visitors.get(kind)
-        if visitor is None:
-            visitor = self._visitors[kind] = getattr(self, "visit_" + kind.__name__, self.generic_visit)
-        node = visitor(node)
+        if kind is not ast.Name and kind is not ast.Constant:
+            visitor = self._visitors.get(kind)
+            if visitor is None:
+                visitor = self._visitors[kind] = getattr(self, "visit_" + kind.__name__, self.generic_visit)
+            node = visitor(node)
         if not isinstance(node, ast.expr) or not hasattr(node, "end_col_offset"):
+            return node
+        if node.lineno not in self._starts:
             return node
         span = self._span(node)
         # Innermost first: a test that is its own single condition becomes
@@ -626,9 +635,13 @@ class _Inserter(ast.NodeTransformer):
         return node
 
     def generic_visit(self, node: ast.AST) -> ast.AST:
-        for field, value in _fields(node):
+        fields = node.__dict__
+        for field in node._fields:
+            value = fields.get(field)
             if isinstance(value, list):
-                if value and all(isinstance(item, ast.stmt) for item in value):
+                if not value:
+                    continue
+                if all(isinstance(item, ast.stmt) for item in value):
                     setattr(node, field, self._body(value))
                 else:
                     setattr(
@@ -665,7 +678,9 @@ class _Inserter(ast.NodeTransformer):
             head = self.probes.entry_heads.get(k)
             if not self._heads(anchor, head):
                 body.insert(position, self._hit(k, anchor.lineno, anchor.col_offset))
-        if (self.askers or 0) > 1 and self.deepest <= MOST_BLOCKS:
+        # Only a loop can have repeated hits. Both for and while enter a
+        # block, so a function with no blocks needs no second walk.
+        if (self.askers or 0) > 1 and 0 < self.deepest <= MOST_BLOCKS:
             self._hold(body, position)
         self.askers, self.blocks, self.deepest = around
         return node

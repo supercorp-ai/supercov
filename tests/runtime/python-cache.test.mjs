@@ -196,6 +196,37 @@ print(json.dumps(values, default=repr, sort_keys=True))
     for _ in range(2): assert child(driver, root, env) == expected
 `));
 
+test('a condition on a later line still observes names, constants and short circuits', { skip }, () => run(fixture + `
+source = """def choose(flag):
+    return "yes" if (
+        flag and
+        1
+    ) else "no"
+"""
+decision = file_plan('choice')['decisions'][0]
+decision['span'] = [[3, 8], [4, 9]]
+decision['conditions'][0]['span'] = [[3, 8], [3, 12]]
+decision['conditions'][1]['span'] = [[4, 8], [4, 9]]
+fp = probes.FileProbes('choice.py', {'decisions': [decision]}, probes.SLOT_HEADER)
+fp._finish()
+seen = []
+def observe(d, index, value, inverted):
+    seen.append((index, value))
+    return bool(value)
+probes.condition_probe = observe
+with tempfile.TemporaryDirectory() as cache:
+    for _ in range(2):
+        probing = probes.Probing({}, lambda path: None, cache)
+        names = {'__supercov_probes__': probes}
+        exec(probing.compile(source, 'choice.py', fp), names)
+        seen.clear()
+        assert names['choose'](False) == 'no'
+        assert seen == [(0, False)], seen
+        seen.clear()
+        assert names['choose'](True) == 'yes'
+        assert seen == [(0, True), (1, 1)], seen
+`));
+
 test('compiled caches replay per-obligation limitations and recover from malformed entries', { skip }, () => run(fixture + `
 if sys.version_info < (3,11): sys.exit(0)
 source = 'try:\\n    raise ExceptionGroup("g", [ValueError()])\\nexcept* ValueError:\\n    pass\\nexcept* TypeError:\\n    pass\\n'
