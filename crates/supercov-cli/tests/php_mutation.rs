@@ -285,6 +285,25 @@ return [
         "{results:?}"
     );
     assert_eq!(those(&results, "killed").len(), 3, "{results:?}");
+
+    // Even on the same files, earlier runs could have credited a kill
+    // to the test that ran without its setup. Check again just once.
+    let first = project.latest();
+    let file = format!(".supercov/runs/{first}/run.json");
+    let mut run: serde_json::Value = serde_json::from_str(&project.read(&file)).unwrap();
+    let old = "supercov-php-php-owned-v1";
+    assert_ne!(run["integrity"]["instrumenterVersion"], old);
+    run["integrity"]["instrumenterVersion"] = old.into();
+    project.write(&file, &run.to_string());
+    let fresh = project.supercov_with(&command, &[("SUPERCOV_STRONG_JOBS", "1")]);
+    contains_all(&fresh.stderr(), &["PHP mutant(s) in 1 file(s)"]);
+    assert!(!fresh.succeeds().contains("kept from"));
+    let second = project.latest();
+    assert_ne!(first, second);
+    assert_eq!(verdicts(&project), results);
+    let again = project.supercov(&command).succeeds();
+    assert!(again.contains("ran 0 mutant(s)"), "{again}");
+    assert_eq!(project.latest(), second);
 }
 
 /// Every mutant has the verdict its tests give it, whether PHP forks for each
