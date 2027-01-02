@@ -1,1 +1,0 @@
-- Rust coverage runs with many assertion events can now save smaller archives by storing repeated coverage IDs once.

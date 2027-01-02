@@ -1,1 +1,0 @@
-- Swift package tests now see edits to functions compiled into their callers. A test could pass using the previous version of a function even after SwiftPM rebuilt its library.

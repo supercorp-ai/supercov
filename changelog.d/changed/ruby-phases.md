@@ -1,1 +1,0 @@
-- Ruby uses less CPU to match coverage to test phases and sort the hits in each phase.

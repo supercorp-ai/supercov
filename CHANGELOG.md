@@ -1,5 +1,70 @@
 # Changelog
 
+## 5.4.4
+
+**Changed**
+
+- `runs <id> minimize` spends less time scanning large coverage reports. It chooses the same tests in the same order and keeps the same search limit.
+- C and C++ runs skip redundant scans of CMake and Meson build directories when reusing a workspace.
+- C++ debug builds with GCC and Clang can share the branch recorder across template instantiations, reducing the work needed to compile instrumented code.
+- C# mutation workers allocate less memory at startup by comparing type names directly in assembly metadata.
+- C# mutation testing checks how much processor time long-running tests use before starting more workers.
+- Dart and Flutter spend less time preparing large test files. Supercov can locate the start of a test file’s main function without parsing the tests inside it.
+- Go starts workers to assign probe numbers only for files that need new ones. When every file is unchanged, it also skips copying the saved instrumentation.
+- Java and Kotlin write test coverage in the compact form they already keep in memory. This cuts the size of the temporary files a test process writes.
+- Repeat builds spend less time checking timestamps in build directories moved into the new workspace.
+- Go, Java, Kotlin, C#, Dart, PHP and Swift reuse the order of each test's recorded hits when adding the branches it took.
+- Coverage reports can take less space on suites that record the same decisions in many tests.
+- Saving a packed coverage report takes less CPU by sharing test phases and skipping lookups for strings that cannot be coverage IDs.
+- Python coverage looks up each recorded decision directly and combines repeated hits before decoding their condition values.
+- Python functions with a single coverage probe inside a loop can reuse the same recording slot for the rest of the function.
+- Ruby uses less CPU to match coverage to test phases and sort the hits in each phase.
+- Rust coverage uses less CPU to match repeated hits and decision outcomes to the assertions that witnessed them.
+- Rust coverage runs with many assertion events can now save smaller archives by storing repeated coverage IDs once.
+- Rust coverage checks for generated WebAssembly files while listing each directory. It skips Git objects and build outputs when applying ignore rules.
+- Rust coverage reuses the saved list of compiled files without scanning Cargo's target directory again. Each run still checks which conditional code its tests exercised.
+- With `SUPERCOV_PHASE_TIMING=1`, Swift reports how long each build step takes and how long the package waits for Supercov's source rewriter.
+- When an XCTest hangs during mutation testing, Supercov can confirm a failure in another test before waiting for a second timeout.
+- Swift mutation testing now adds mutation switches only to files in the test plan. Changing the selection of files starts a fresh mutation build so callers that include code from those files pick up the changes.
+- Swift mutation testing checks for an exit as soon as a test closes its output. A test that keeps running still has to finish within its time and memory limits.
+- Large test queries can return a shorter page of results without reading the coverage index again.
+- Vitest worker threads can reuse the code Node compiled for Supercov earlier in the same coverage run.
+- Supercov compares the files present before and after a test command in path order, with fewer copies of file names and fewer lookups. C and C++ mutation runs skip this check when rebuilding in a private copy.
+
+**Fixed**
+
+- When a script checks the output of a C or C++ program, Supercov keeps the script in charge of judging its mutants even if the system reuses a pipe from an earlier command.
+- C++ now measures both empty and nonempty range-based loops when `#if` and `#else` each supply a single expression statement. Coverage includes the statement the compiler selected.
+- C# mutation testing now rechecks a failure in a clean copy when the exception points to another test class. A callback left by a previous mutation could make a surviving change look killed.
+- C# mutation testing checks whether the right side of `??` ran before reporting changes inside it as reached.
+- C# coverage records when arguments to base and chained constructors run. Mutation testing can now distinguish skipped arguments from changes that survived the tests.
+- Dart mutation testing keeps a mutation active in child programs and isolates when confirming a failure. An incomplete check for child processes no longer rules out testing the mutation there.
+- Dart mutation testing now reports an assertion that failed before a test stopped responding. The result names the failing test even if a callback never ran.
+- Dart and Flutter now report tests with the same title in one file separately. Each gets credit for its own coverage and the mutations it catches.
+- In files where a test ran, `dart test` now counts skips after applying name and tag filters and selecting the shard. Tests with a shared title keep their numbers when filtered.
+- A test’s coverage details remain available when a decision it reached was later marked unmeasured. The test and phase now list only the decisions in the report.
+- In JavaScript, TypeScript, C and C++ runs, filenames with quotes or newlines no longer cause Git to hide changes to unrelated files in the test workspace.
+- Go keeps each call’s conditions together when goroutines evaluate the same expression at once. If tests overlap, their completed decisions still count in the run totals.
+- Go tests now report failures and skips from cleanup and parallel subtests. A test that fails before it skips is recorded as failed, as it is in `go test`.
+- JavaScript and TypeScript coverage measures simple getters and setters when code converts a property value to a string. Reading the accessor function from a property descriptor keeps its original source.
+- Java and Kotlin coverage reports now list tests in disabled JUnit classes as skipped, including tests in nested classes.
+- Keep the tests needed for branch coverage when a branch ID and an outcome ID contain colons that make two branches sort alike.
+- Node.js keeps tests from separate files distinct when a library calls a shared test helper asynchronously. Repeated setup hooks at the same location also keep separate evidence.
+- Node tests using Undici directly now get credit for requests to a shared HTTP/1 server on loopback in the same process, even when tests run together. No headers are added to those requests.
+- Python now keeps the conditions of each expression together when two tasks or generators pause and resume inside the same decision.
+- Python records tests that use `unittest.IsolatedAsyncioTestCase` and credits each test with its own coverage under both unittest and pytest.
+- Python mutation reports distinguish a failure while loading or collecting tests from a crash in the first test. If the changed code prevents the tests from starting, the report shows zero tests run and leaves the killing test empty. The next pass rechecks older results where that distinction was unclear.
+- Ruby coverage now records skipped RSpec declarations and examples blocked by a failing context setup. It also distinguishes expected failures from unexpected passes in pending examples.
+- Ruby mutation analysis leaves calls on custom objects to Ruby. Measuring a call could previously raise an error if its receiver lacked or overrode `class` or `public_send`. Supercov reports an unknown value comparison when trying an alternative would call user code.
+- Ruby coverage now records the correct branch of `&.` when its receiver overrides `nil?` or has no such method. Measuring the call could previously raise a `NoMethodError` on a `BasicObject`.
+- Swift package tests now see edits to functions compiled into their callers. A test could pass using the previous version of a function even after SwiftPM rebuilt its library.
+- Swift mutation testing keeps tests that ran the affected code during coverage even when they take another path in the next run. A missed callback could otherwise look like a surviving change.
+- Swift mutation testing now confirms failures and timeouts separately. An assertion that failed once and then hung could make an edit look caught. A single slow run of the full test command could also count as a timeout.
+- In a Swift package, when one of two selected XCTest cases hangs, Supercov now checks the other case even if it originally took more than 50 ms. A failing assertion there could otherwise go unnoticed.
+- When one XCTest case blocks both the short group and the full selection in a Swift package, Supercov can still check the quickest cases individually.
+- Slow XCTest setup could consume the entire first retry before the test began. When XCTest reports case starts, the short retry now gives the case its full second within the usual process limit.
+- Swift mutation testing can now identify a failing XCTest case hidden behind a timeout in the same group. The case must fail five times on its own and pass ten times without the edit.
+
 ## 5.4.3
 
 **Changed**

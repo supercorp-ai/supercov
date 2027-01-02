@@ -1,1 +1,0 @@
-- Dart and Flutter spend less time preparing large test files. Supercov can locate the start of a test file’s main function without parsing the tests inside it.

@@ -1,1 +1,0 @@
-- Go, Java, Kotlin, C#, Dart, PHP and Swift reuse the order of each test's recorded hits when adding the branches it took.

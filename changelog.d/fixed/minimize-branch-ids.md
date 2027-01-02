@@ -1,1 +1,0 @@
-- Keep the tests needed for branch coverage when a branch ID and an outcome ID contain colons that make two branches sort alike.

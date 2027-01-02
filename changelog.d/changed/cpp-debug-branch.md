@@ -1,1 +1,0 @@
-- C++ debug builds with GCC and Clang can share the branch recorder across template instantiations, reducing the work needed to compile instrumented code.
